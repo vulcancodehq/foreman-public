@@ -191,6 +191,19 @@ fn format_rfc_section(brief: &RefineBriefPayload) -> String {
     format!("\n\n## Cited RFCs{section}")
 }
 
+fn brief_assignments(brief: &RefineBriefPayload) -> RefineAssignmentTemplates {
+    let fill = |template: &str| {
+        template
+            .replace("{{main}}", &brief.main)
+            .replace("{{draft}}", &brief.draft_path)
+    };
+    RefineAssignmentTemplates {
+        drafter: fill(DRAFTER_ASSIGNMENT),
+        verifier: fill(VERIFIER_ASSIGNMENT),
+        correction: fill(CORRECTION_ASSIGNMENT),
+    }
+}
+
 /// Generates a read-only drafting brief for an issue (`refine.brief`).
 pub async fn handle_refine_brief(
     core: &Arc<DaemonCore>,
@@ -239,16 +252,7 @@ pub async fn handle_refine_brief(
     };
     let brief = build_brief(core, &repo, issue, context).await?;
     let rendered = format_brief_human(&brief);
-    let fill_assignment = |template: &str| {
-        template
-            .replace("{{main}}", &brief.main)
-            .replace("{{draft}}", &brief.draft_path)
-    };
-    let assignments = RefineAssignmentTemplates {
-        drafter: fill_assignment(DRAFTER_ASSIGNMENT),
-        verifier: fill_assignment(VERIFIER_ASSIGNMENT),
-        correction: fill_assignment(CORRECTION_ASSIGNMENT),
-    };
+    let assignments = brief_assignments(&brief);
     let visual_qa = cfg.visual_qa.as_ref().map(serde_json::to_value);
     let visual_qa = visual_qa.transpose()?;
     let context = RefineBriefContext {
@@ -260,6 +264,7 @@ pub async fn handle_refine_brief(
         design: cfg.design.is_some(),
         visual_qa,
         unsupported_commands: cfg.lanes.unsupported_commands.clone(),
+        production_effect_paths: cfg.lanes.production_effect_paths.clone(),
         initial_draft_sha256: None,
         repo,
     };

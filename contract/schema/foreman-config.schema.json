@@ -371,6 +371,16 @@
           },
           "default": []
         },
+        "production_effect_paths": {
+          "description": "Globs whose touches need a founder-authored Production effects section before refinement applies.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "default": []
+        },
         "review_round_alert": {
           "type": "integer",
           "minimum": 1,

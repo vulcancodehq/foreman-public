@@ -1,5 +1,5 @@
 //! Contract fixture, schema, and example verification suite.
-//! Exercises all 66 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
+//! Exercises all 67 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
 //! all `contract/examples/*.json`, and every documented rule in `contract/CONTRACT.md`.
 
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ fn lint_warns_about_each_retired_role_setting() {
 }
 
 #[test]
-fn all_66_contract_fixtures_match_expected_findings_and_schema() {
+fn all_67_contract_fixtures_match_expected_findings_and_schema() {
     let fixtures_dir = contract_dir().join("fixtures");
     let mut files: Vec<PathBuf> = fs::read_dir(&fixtures_dir)
         .expect("read contract/fixtures")
@@ -64,8 +64,8 @@ fn all_66_contract_fixtures_match_expected_findings_and_schema() {
     files.sort();
     assert_eq!(
         files.len(),
-        66,
-        "expected exactly 66 YAML fixtures in contract/fixtures"
+        67,
+        "expected exactly 67 YAML fixtures in contract/fixtures"
     );
 
     let loaded: Vec<(String, String)> = files
@@ -135,7 +135,7 @@ fn all_66_contract_fixtures_match_expected_findings_and_schema() {
 
     let elapsed = start.elapsed();
     eprintln!(
-        "66 contract fixtures parsed + schema-validated + linted in {:.2}ms",
+        "67 contract fixtures parsed + schema-validated + linted in {:.2}ms",
         elapsed.as_secs_f64() * 1000.0
     );
 

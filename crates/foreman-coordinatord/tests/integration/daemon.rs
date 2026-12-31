@@ -954,6 +954,8 @@ fn other_preview_refusals_spend_no_repair() {
         gaps(&["performance-grant-missing"]),
         gaps(&["scope-amendment-unauthorized"]),
         gaps(&["done-when-decision"]),
+        gaps(&["production-effects-undeclared"]),
+        gaps(&["evidence-plan", "production-effects-undeclared"]),
         gaps(&["evidence-plan", "unheard-of"]),
         gaps(&["draft-stale", "unheard-of"]),
         findings("open questions: record a decision"),

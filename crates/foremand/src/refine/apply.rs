@@ -6,7 +6,8 @@ use super::edit::{
     has_spec_label, no_config, promote_labels, publish_body, record_gap_findings,
 };
 use super::evidence::{
-    draft_structural_gaps, is_bug, preflight_warnings, refinement_path, touch_scope,
+    draft_structural_gaps, is_bug, preflight_warnings, production_effects_gap, refinement_path,
+    touch_scope,
 };
 use super::lane::is_lane_base;
 use super::live_checks::{
@@ -355,6 +356,11 @@ impl ApplyReview<'_> {
         let structural = draft_structural_gaps(self.draft, bug, policy, &owns);
         result.gaps.extend(structural);
         result.gaps.extend(visual_gaps);
+        result.gaps.extend(production_effects_gap(
+            &self.draft.lane.touches,
+            &live_issue.body,
+            &self.cfg.lanes.production_effect_paths,
+        ));
         if let Some(policy) = policy {
             let touches = &self.draft.lane.touches;
             result.gaps.extend(acceptance_scope_gaps(touches, policy));

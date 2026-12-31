@@ -3,6 +3,7 @@ use super::coverage::coverage_gaps;
 use super::draft::{ParsedDraft, is_valid_dated_decision_heading, parse_draft};
 use super::evidence::{
     draft_structural_gaps, is_bug, lane_path_checks, lane_tree_paths, preflight_warnings,
+    production_effects_gap,
 };
 use super::visual::is_design_directory;
 use crate::body::{heading_matches, headings};
@@ -96,6 +97,11 @@ pub fn validate_draft(
                 policy.as_ref(),
                 &is_owned_design,
             );
+            gaps.extend(production_effects_gap(
+                &draft.lane.touches,
+                &context.body,
+                &context.production_effect_paths,
+            ));
             match pinned_tree(&lane_tree_paths(draft)) {
                 Ok(tree) => {
                     let (missing, unverified, _) = lane_path_checks(draft, &context.main, &tree);
@@ -416,6 +422,89 @@ mod tests {
                 );
             }
             assert_eq!(result.warnings.len(), designs, "{name}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_gated_touch_needs_production_effects_that_only_the_issue_can_state() {
+        let text = draft("", "").replace("docs/a.md", "./db/x/../a.sql#t");
+        let undeclared = "production-effects-undeclared";
+        let sign_off = "production-effects-sign-off";
+        let gated = json!(["db/**"]);
+        let intake = format!("<!-- foreman-intake: {} -->", "a".repeat(64));
+        let stated = |text: &str| format!("\n## Production effects\n{text}\n");
+        let hidden = |text: &str| format!("\n<!--{}-->\n", stated(text));
+        let absent = String::new();
+        for (section, globs, copied, expected) in [
+            (absent.clone(), &gated, false, &[undeclared][..]),
+            (stated(" \n"), &gated, false, &[undeclared]),
+            (stated("-\n"), &gated, false, &[undeclared, sign_off]),
+            (stated(&intake), &gated, false, &[undeclared]),
+            (
+                stated("<!-- Name the\neffects. -->"),
+                &gated,
+                false,
+                &[undeclared],
+            ),
+            (hidden("Describe it."), &gated, false, &[undeclared]),
+            (
+                hidden("Describe it.") + &stated("None."),
+                &gated,
+                false,
+                &[],
+            ),
+            (stated(&format!("None.\n\n{intake}")), &gated, false, &[]),
+            (
+                stated(&format!("Runs SQL.\n\n{intake}")),
+                &gated,
+                false,
+                &[sign_off],
+            ),
+            (stated("None."), &gated, false, &[]),
+            (stated("- None."), &gated, false, &[]),
+            (
+                stated("EXPLAIN on M4 before merge."),
+                &gated,
+                false,
+                &[sign_off],
+            ),
+            (absent.clone(), &json!(["docs/**"]), false, &[]),
+            (absent.clone(), &json!([]), false, &[]),
+            (absent, &gated, true, &["Production effects", undeclared]),
+        ] {
+            let name = format!("{section:?} {globs} {copied}");
+            let body = format!("{BODY}{section}");
+            let mut context = json!({
+                "repo": "acme/app", "issue": 1, "issue_type": "Bug", "body": body,
+                "body_revision": sha256_hex(body.as_bytes()), "main": MAIN, "design": false,
+                "visual_qa": null, "unsupported_commands": [], "initial_draft_sha256": null
+            });
+            if globs != &json!([]) {
+                context["production_effect_paths"] = globs.clone();
+            }
+            let parsed = parse_brief_context(context.to_string().as_bytes()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), context, "{name}");
+            let own = if copied {
+                stated("None.")
+            } else {
+                String::new()
+            };
+            let result = validate_draft(&parsed, &format!("{text}{own}"), |paths| {
+                Ok(paths.iter().map(|path| (path.clone(), false)).collect())
+            })
+            .unwrap();
+            let mut found = result.findings.clone();
+            found.retain(|text| !text.contains("lane-path-missing"));
+            found.extend(result.warnings.clone());
+            assert_eq!(found.len(), expected.len(), "{name}: {result:?}");
+            for rule in expected {
+                assert!(
+                    found.iter().any(|text| text.contains(rule)),
+                    "{name}: {found:?}"
+                );
+            }
+            let refused = result.gaps.iter().any(|gap| gap.rule == undeclared);
+            assert_eq!(refused, expected.contains(&undeclared), "{name}");
         }
     }
 }

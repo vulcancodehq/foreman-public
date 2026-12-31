@@ -985,6 +985,7 @@ async fn refine_brief_scaffolds_a_draft_from_the_issue() {
         assert_eq!(context.body_revision, sha256_hex(body.as_bytes()));
         assert_eq!(context.issue_type.as_deref(), Some(issue_type));
         assert!(context.visual_qa.is_some());
+        assert!(json!(context).get("production_effect_paths").is_none());
         let brief = result.brief.unwrap();
         assert_eq!(context.main, VISUAL_BASE);
         assert_eq!(brief.main, VISUAL_BASE[..7]);
@@ -1745,10 +1746,12 @@ async fn refine_apply_saves_lane_paths_as_the_planner_compares_them() {
 }
 
 #[tokio::test]
-async fn refine_apply_warns_about_work_a_lane_cannot_finish() {
+async fn refine_apply_reports_work_a_lane_cannot_finish() {
     let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
     let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
-    let config = format!("{TEST_CONFIG_YAML}lanes:\n  unsupported_commands: [docker]\n");
+    let config = format!(
+        "{TEST_CONFIG_YAML}lanes:\n  unsupported_commands: [docker]\n  production_effect_paths: ['src/gated/**']\n"
+    );
     repo.config_sha = Some(sha256_hex(config.as_bytes()));
     repo.config_yaml = Some(config.clone());
     core.store.upsert_repo(repo).await.unwrap();
@@ -1760,6 +1763,7 @@ async fn refine_apply_warns_about_work_a_lane_cannot_finish() {
     let workflow = "workflow-founder-push: ";
     let sign_off = "production-effects-sign-off: ";
     let unsupported = "unsupported-command: ";
+    let undeclared = "production-effects-undeclared: ";
     for (touch, section, choices, expected) in [
         ("src/a.rs", "", "", None),
         ("src/a.rs", none, limit, None),
@@ -1768,16 +1772,31 @@ async fn refine_apply_warns_about_work_a_lane_cannot_finish() {
         ("./.github/workflows/ci.yml", "", "", Some(workflow)),
         ("src/a.rs", effects, "", Some(sign_off)),
         ("src/a.rs", "", command, Some(unsupported)),
+        ("./src/gated/a.rs#run", "", "", Some(undeclared)),
+        ("src/x/../gated/a.rs", "", "", Some(undeclared)),
+        ("src/gated/a.rs", none, "", None),
+        ("src/gated/a.rs", effects, "", Some(sign_off)),
     ] {
         let body = format!("{VISUAL_ISSUE_BODY}{section}");
         seed_draft_issue(&core, &writer, "Task", &body).await;
         let request = visual_apply_request_with_choices(true, touch, choices);
         let result = apply_verified(&core, request).await.unwrap();
-        assert_eq!(result.action, RefineAction::Applied, "{touch}: {result:?}");
+        let is_gap = result
+            .gaps
+            .iter()
+            .any(|gap| gap.message.starts_with(undeclared));
+        assert_eq!(is_gap, expected == Some(undeclared), "{touch}: {result:?}");
+        let applied = result.action == RefineAction::Applied;
+        assert_eq!(applied, !is_gap, "{touch}: {result:?}");
         let mut found = vec![workflow, sign_off, unsupported];
         found.retain(|rule| result.warnings.iter().any(|text| text.starts_with(rule)));
+        found.extend(is_gap.then_some(undeclared));
         assert_eq!(found, Vec::from_iter(expected), "{touch}: {result:?}");
     }
+    let params = open_pr_brief(None);
+    let brief = handle_refine_brief(&core, params).await.unwrap();
+    let context = brief.context.unwrap();
+    assert_eq!(context.production_effect_paths, ["src/gated/**"]);
 }
 
 const OPEN_PR_HEAD: &str = "1111111111111111111111111111111111111111";

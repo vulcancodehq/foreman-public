@@ -368,6 +368,8 @@ pub struct RefineBriefContext {
     #[serde(deserialize_with = "Option::deserialize")]
     pub visual_qa: Option<Value>,
     pub unsupported_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub production_effect_paths: Vec<String>,
     /// SHA-256 of the draft that an earlier attempt left. Only the CLI sets it.
     #[serde(deserialize_with = "Option::deserialize")]
     pub initial_draft_sha256: Option<String>,

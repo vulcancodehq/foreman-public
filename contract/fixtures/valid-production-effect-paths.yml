@@ -1,0 +1,14 @@
+description: A repository can list the paths whose lanes need declared production effects.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  lanes:
+    production_effect_paths: ['engine/internal/compute/**', 'db/{schema,views}/*.sql']
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+expect: []

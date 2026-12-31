@@ -363,6 +363,8 @@ pub struct LanesConfig {
     pub soft_doc_touches: Vec<String>,
     #[serde(default)]
     pub unsupported_commands: Vec<String>,
+    #[serde(default)]
+    pub production_effect_paths: Vec<String>,
     #[serde(default = "default_review_round_alert")]
     pub review_round_alert: u64,
     #[serde(default = "default_disarmed_alert_minutes")]
@@ -637,6 +639,11 @@ pub fn explain_config_rows(
         ),
         field(
             "lanes",
+            "production_effect_paths",
+            json!(lanes.production_effect_paths),
+        ),
+        field(
+            "lanes",
             "stalled_alert_minutes",
             json!(lanes.stalled_alert_minutes),
         ),
@@ -854,7 +861,31 @@ pub fn parse_config(text: &str) -> Result<ForemanConfig, ConfigError> {
     JsRegex::compile(&parsed.milestones.pattern)
         .map_err(|e| ConfigError(format!("invalid milestones.pattern: {e}")))?;
     validate_soft_doc_touches(&parsed)?;
+    validate_production_effect_paths(&parsed.lanes)?;
     Ok(parsed)
+}
+
+fn validate_production_effect_paths(lanes: &LanesConfig) -> Result<(), ConfigError> {
+    for glob in &lanes.production_effect_paths {
+        let is_relative = glob == glob.trim()
+            && !glob.contains('#')
+            && !glob.split('/').any(|part| matches!(part, "" | "." | ".."));
+        if !is_relative || !is_valid_glob(glob) {
+            return Err(ConfigError(format!(
+                "lanes.production_effect_paths entry {glob:?} needs a valid repository-relative path or glob, without surrounding whitespace, `#`, or empty, `.` or `..` segments"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The empty alternative matches the empty path only if [`matches_glob`] accepts every branch.
+fn is_valid_glob(glob: &str) -> bool {
+    globset::GlobBuilder::new(glob)
+        .empty_alternates(true)
+        .build()
+        .is_ok()
+        && matches_glob("", &format!("{{,{glob}}}"))
 }
 
 macro_rules! default_fns {
@@ -945,6 +976,42 @@ mod tests {
             ("`pnpm test`", &[]),
         ] {
             assert_eq!(lanes.unsupported_commands_in(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn production_effect_paths_accept_only_globs_that_can_match_a_touch() {
+        let base = "contract: 2\nareas: [core]\nmerge: {required_checks: [CI]}\n";
+        let too_many = "{a,b}".repeat(9);
+        for (glob, valid) in [
+            ("engine/internal/compute/**", true),
+            ("db/{schema,{seed,views}}/*.sql", true),
+            ("src/[a-c]?.rs", true),
+            (".github/foreman.yml", true),
+            ("", false),
+            (" ", false),
+            (" engine/**", false),
+            ("./engine/**", false),
+            ("/engine/**", false),
+            ("engine/", false),
+            ("a/../engine/**", false),
+            ("engine/a.go#Run", false),
+            ("src/[unclosed", false),
+            ("src/{a,b", false),
+            ("a}{b", false),
+            (too_many.as_str(), false),
+        ] {
+            let list = serde_json::json!([glob]);
+            let yaml = format!("{base}lanes: {{production_effect_paths: {list}}}\n");
+            let parsed = parse_config(&yaml);
+            assert_eq!(parsed.is_ok(), valid, "{glob:?}: {parsed:?}");
+            if let Ok(config) = parsed {
+                let rows = explain_config_rows(&config, Some(&yaml), "repo");
+                let mut rows = rows.iter();
+                let row = rows.find(|row| row.key == "lanes.production_effect_paths");
+                let row = row.unwrap();
+                assert_eq!((&row.value, row.source.as_str()), (&list, "repo"));
+            }
         }
     }
 

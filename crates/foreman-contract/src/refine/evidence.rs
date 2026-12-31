@@ -9,6 +9,7 @@ use crate::config::{LanesConfig, VisualQaPolicy};
 use crate::glob::matches_glob;
 use foreman_protocol::refine_measure::unwrap_path;
 use foreman_protocol::{RefineDraftGap, RefineGapSection, validate_repo_path};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn is_bug(issue_type: Option<&str>) -> bool {
@@ -175,8 +176,8 @@ pub fn lane_path_checks<'a>(
     (gaps, warnings, present)
 }
 
-/// Matches the paths that `foreman-relayd` refuses in `createCommitOnBranch`, in any spelling.
-fn is_workflow_path(entry: &str) -> bool {
+/// Resolves an entry's path from the repository root, without its anchor.
+fn resolved_segments(entry: &str) -> Vec<&str> {
     let path = entry.split('#').next().unwrap_or(entry).trim();
     let mut segments: Vec<&str> = Vec::new();
     for segment in path.split(['/', '\\']) {
@@ -185,22 +186,72 @@ fn is_workflow_path(entry: &str) -> bool {
             ".." => {
                 segments.pop();
             }
-            _ => segments.push(
-                segment
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches(['.', ' ']),
-            ),
+            _ => segments.push(segment),
         }
     }
+    segments
+}
+
+/// Matches the paths that `foreman-relayd` refuses in `createCommitOnBranch`, in any spelling.
+fn is_workflow_path(entry: &str) -> bool {
+    let segments: Vec<_> = resolved_segments(entry)
+        .into_iter()
+        .map(|segment| {
+            let name = segment.split(':').next().unwrap_or("");
+            name.trim_end_matches(['.', ' '])
+        })
+        .collect();
     matches!(segments.as_slice(), [top, next, ..]
         if top.eq_ignore_ascii_case(".github") && next.eq_ignore_ascii_case("workflows"))
 }
 
+/// Drops the HTML comments that GitHub hides, but not those shown in fenced code or code spans.
+fn without_comments(body: &str) -> Cow<'_, str> {
+    static_regex!(
+        r"(?ms)(^[ \t]*```.*?(?:^[ \t]*```|\z)|^[ \t]*~~~.*?(?:^[ \t]*~~~|\z)|`[^`\n]+`)|^ {0,3}<!--.*?(?:-->|\z)|<!--.*?-->"
+    )
+    .replace_all(body, "${1}")
+}
+
+fn production_effects_text(body: &str) -> Option<String> {
+    section(&without_comments(body), "Production effects").map(|section| section.content)
+}
+
+fn needs_production_effects(entry: &str, globs: &[String]) -> bool {
+    let path = resolved_segments(entry).join("/");
+    globs.iter().any(|glob| {
+        let below = glob.strip_prefix(&path);
+        matches_glob(&path, glob) || below.is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Refuses touches under `lanes.production_effect_paths` until the issue `body` states its
+/// production effects, which may be `None.`.
+pub fn production_effects_gap(
+    touches: &[String],
+    body: &str,
+    globs: &[String],
+) -> Option<RefineDraftGap> {
+    let matched: Vec<_> = touches
+        .iter()
+        .filter(|entry| needs_production_effects(entry, globs))
+        .map(String::as_str)
+        .collect();
+    let is_stated =
+        production_effects_text(body).is_some_and(|text| text.contains(char::is_alphanumeric));
+    (!matched.is_empty() && !is_stated).then(|| RefineDraftGap {
+        section: RefineGapSection::Foreman,
+        rule: "production-effects-undeclared".to_owned(),
+        message: format!(
+            "production-effects-undeclared: touches {} match lanes.production_effect_paths; a founder must author ## Production effects on the issue, with the concrete effects or None.",
+            matched.join(", ")
+        ),
+    })
+}
+
 fn declares_production_effects(body: &str) -> bool {
-    section(body, "Production effects").is_some_and(|section| {
-        let text = section.content.trim();
+    production_effects_text(body).is_some_and(|text| {
+        let text = text.trim();
         let text = text.strip_prefix("- ").unwrap_or(text);
         let text = text.trim_matches(|c: char| c.is_whitespace() || "*_`.".contains(c));
         !text.is_empty() && !text.eq_ignore_ascii_case("none")
@@ -660,7 +711,7 @@ fn visual_gaps(
 mod tests {
     use super::{
         TouchScope, classify, declared_new_files, declares_production_effects, is_workflow_path,
-        touch_scope,
+        production_effects_gap, touch_scope,
     };
 
     #[test]
@@ -684,6 +735,31 @@ mod tests {
     }
 
     #[test]
+    fn production_effect_paths_match_every_spelling_of_a_touch() {
+        let globs = ["engine/internal/compute/**", "db/*.sql"].map(str::to_owned);
+        for (touch, expected) in [
+            ("engine/internal/compute/foo.go", true),
+            ("./engine/internal/compute/foo.go#Bar", true),
+            ("a/../engine/internal/compute/foo.go", true),
+            ("../engine//internal/./compute/foo.go", true),
+            ("engine\\internal\\compute\\foo.go", true),
+            ("engine/internal/compute", true),
+            ("engine/", true),
+            ("db/a.sql", true),
+            ("db/sub/a.sql", false),
+            ("engine/internal/computed/foo.go", false),
+            ("engine/internal/compute/../foo.go", false),
+            ("eng", false),
+        ] {
+            let touches = ["docs/a.md".to_owned(), touch.to_owned()];
+            let gap = production_effects_gap(&touches, "", &globs);
+            assert_eq!(gap.is_some(), expected, "{touch}");
+            assert!(gap.is_none_or(|gap| gap.message.contains(touch)), "{touch}");
+            assert_eq!(production_effects_gap(&touches, "", &[]), None, "{touch}");
+        }
+    }
+
+    #[test]
     fn production_effects_need_sign_off_only_when_declared() {
         for (section, expected) in [
             ("", false),
@@ -692,6 +768,34 @@ mod tests {
             ("\n## Production effects\n- **none**\n", false),
             ("\n## Production effects\nNone until launch.\n", true),
             ("\n## Production effects\n- Runs a migration.\n", true),
+            ("\n## Production effects\nNone. <!-- hint -->\n", false),
+            (
+                "\n## Production effects\n<!--\n```\nRuns SQL.\n```\n-->\nNone.\n",
+                false,
+            ),
+            (
+                "\n## Production effects\n<!-- a --><!-- b --> Runs SQL.\n",
+                true,
+            ),
+            (
+                "\n## Production effects\n```\n<!-- Runs SQL. -->\n```\n",
+                true,
+            ),
+            ("\n## Production effects\n<!--\n```\n-->\nNone.\n", false),
+            ("\n<!--\n## Production effects\nRuns SQL.\n", false),
+            (
+                "\nStrip `<!--` marks.\n\n## Production effects\nRuns SQL.\n",
+                true,
+            ),
+            (
+                "\nStrip <!-- marks.\n\n## Production effects\nRuns SQL.\n",
+                true,
+            ),
+            (
+                "\n~~~\n<!--\n~~~\n\n## Production effects\nRuns SQL.\n",
+                true,
+            ),
+            ("\n```md\n## Production effects\nRuns SQL.\n```\n", false),
         ] {
             let body = format!("## Goal\nShip.\n{section}\n## Out of scope\nNone.\n");
             assert_eq!(declares_production_effects(&body), expected, "{section}");

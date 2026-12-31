@@ -6,7 +6,7 @@ Pair's standalone assessment reviews the pinned scenario and independently retai
 pair qa-assess --input <assessment-request.json> --json
 ```
 
-`pair qa-assess` dispatches assessment requests to the founder-only `foreman-qad` socket (`/var/run/foreman/qa/qa-founder.sock`) and never publishes a GitHub check or comment (use `pair qa-publish` and `pair qa-gate` for publication and gate evaluation). The legacy Node `bin/qa-assess.mjs` runner was retired in Foreman v2.
+`pair qa-assess` dispatches assessment requests to the founder-only `foreman-qad` socket (`/var/run/foreman/qa/qa-founder.sock`) and never publishes a GitHub check or comment (use `pair qa-publish` and `pair qa-gate` for publication and gate evaluation).
 
 Exit 0 means a verdict and report were produced, including a failed, blocked or inconclusive verdict. Exit 1 means refusal, such as invalid provenance, unsupported reviewer selection or invalid stored output. Exit 2 means usage or runtime failure. JSON output has `version: 1`, `verdict`, absolute `result` and `report` paths. `validate` returns `version`, `ok: true` and `verdict` after checking schema, stored provenance, image digests and acceptance coverage. Human output prints the verdict and report path.
 

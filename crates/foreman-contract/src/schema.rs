@@ -3,7 +3,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use chrono::DateTime;
 use jsonschema::error::ValidationErrorKind;
 use jsonschema::{Registry, Resource, Validator};
 use serde_json::Value;
@@ -104,49 +103,6 @@ impl JsRegex {
     }
 }
 
-/// Checks whether `value` is a valid ledger/command timestamp compatible with JS
-/// `Date.parse` (RFC 3339, ISO-8601 date-time with or without seconds, fractional
-/// seconds, `Z`/`±HH:MM`/`±HHMM` offsets, space or `T` separator, date-only `YYYY-MM-DD`,
-/// and RFC 2822) while rejecting invalid calendar dates/times and arbitrary strings.
-pub fn is_valid_timestamp(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if DateTime::parse_from_rfc3339(trimmed).is_ok() {
-        return true;
-    }
-    if DateTime::parse_from_rfc2822(trimmed).is_ok() {
-        return true;
-    }
-    if is_valid_calendar_date(trimmed) {
-        return true;
-    }
-    parse_iso8601_relaxed(trimmed)
-}
-
-fn parse_iso8601_relaxed(s: &str) -> bool {
-    if !s.is_ascii() {
-        return false;
-    }
-    let Some(caps) = static_regex!(
-        r"^([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]+)?)?(?:[Zz]|[+-]([0-9]{2}):?([0-9]{2}))?$"
-    )
-    .captures(s) else {
-        return false;
-    };
-    let in_range = |idx: usize, max: u32| {
-        caps.get(idx)
-            .is_none_or(|m| m.as_str().parse::<u32>().is_ok_and(|v| v <= max))
-    };
-    is_valid_calendar_date(&caps[1])
-        && in_range(2, 23)
-        && in_range(3, 59)
-        && in_range(4, 60)
-        && in_range(5, 23)
-        && in_range(6, 59)
-}
-
 fn shared_registry() -> Result<&'static Registry<'static>, String> {
     static REG: OnceLock<Result<Registry<'static>, String>> = OnceLock::new();
     REG.get_or_init(|| {
@@ -172,7 +128,6 @@ fn shared_registry() -> Result<&'static Registry<'static>, String> {
 fn build_validator(schema: &Value) -> Result<Validator, String> {
     jsonschema::options()
         .should_validate_formats(true)
-        .with_format("timestamp", is_valid_timestamp)
         .with_registry(shared_registry()?)
         .build(schema)
         .map_err(|e| format!("failed to compile JSON schema: {e}"))

@@ -7,7 +7,6 @@
 - [Testing](testing.md): critical paths, test boundaries and deterministic patterns.
 - [Portable distributions](distributions.md): independent installation and rollback.
 - [Releases](releases.md): versions, compatibility, signing and publication.
-- [Eval cases](eval.md): retirement note for the legacy v1 synthetic skill evaluation harness.
 - [Repository setup](setup.md): guided setup, identities and troubleshooting.
 - [Unattended hosts](unattended.md): the optional supervisor, its judge account, budgets and emergency stop, the host observer and the pane bridge.
 - [Skills and coordinator sessions](skills.md): session options, delegation and request routing.

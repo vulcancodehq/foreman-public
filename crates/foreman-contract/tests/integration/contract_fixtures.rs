@@ -700,51 +700,6 @@ fn foreman_block_accepts_only_lowercase_sha256_spec_hashes() {
 }
 
 #[test]
-fn timestamp_format_accepts_date_parse_compatible_iso_without_seconds_and_rejects_invalid() {
-    let make_attempt = |started_at: &str| {
-        serde_json::json!({
-            "attempt": 1,
-            "run_id": "11111111-2222-3333-4444-555555555555",
-            "started_at": started_at,
-            "finished_at": null,
-            "fingerprint": null,
-            "status": null,
-            "reason": null
-        })
-    };
-
-    for valid in [
-        "2026-09-27T10:12Z",
-        "2026-09-27T10:12+02:00",
-        "2026-09-27T10:12-0500",
-        "2026-09-27 10:12Z",
-        "2026-09-27T10:12:00Z",
-        "2026-09-27T10:12:34.567Z",
-        "2026-09-27",
-    ] {
-        validate_command_result("VisualQaLedgerAttempt", &make_attempt(valid))
-            .unwrap_or_else(|e| panic!("expected timestamp {valid:?} to be valid: {e}"));
-    }
-
-    for invalid in [
-        "",
-        "later",
-        "not-a-timestamp",
-        "2026-13-01T10:12Z",
-        "2026-09-27T25:00Z",
-        "2026-09-27T10:60Z",
-        "2026-09-27T10:12+25:00",
-        "2026-09-27T10:12.5Z",
-        "2026-09-27T10:12+1é0",
-    ] {
-        assert!(
-            validate_command_result("VisualQaLedgerAttempt", &make_attempt(invalid)).is_err(),
-            "expected timestamp {invalid:?} to be rejected"
-        );
-    }
-}
-
-#[test]
 fn milestone_pattern_supports_js_lookahead_and_rejects_invalid_regex() {
     let fixture = r#"description: milestone lookahead pattern
 config: |

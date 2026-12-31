@@ -104,6 +104,13 @@ impl AdmissionContext {
         Some(lane.into())
     }
 
+    pub(super) fn touches(&self, issue: u64) -> Vec<String> {
+        self.issue_body(issue)
+            .and_then(valid_foreman_block)
+            .and_then(|block| Some(block.lane?.touches))
+            .unwrap_or_default()
+    }
+
     fn sequential_lanes(
         &self,
         cfg: &ForemanConfig,

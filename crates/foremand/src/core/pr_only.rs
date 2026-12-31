@@ -2,6 +2,7 @@
 //! lanes start only while `foreman-relayd` confirms that it refuses both too.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Duration;
 
 use foreman_contract::config::parse_config;
@@ -13,6 +14,7 @@ use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION, RelayPolicy};
 use foreman_protocol::{LaneState, MergeableLocal, NoticeKind, PrAttentionReason, SocketEndpoint};
 use foreman_store::{LaneRecord, NoticeRecord, PullRecord, RepoRecord};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{DaemonCore, LoadedRepoState};
@@ -23,7 +25,7 @@ use crate::ingress::{required_checks, verification_blocks_parking};
 use crate::lifecycle::linked_pull;
 use crate::tracker_ops::approved_at_head;
 
-const POLICY_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const POLICY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Ends the stored exit cause of a lane that left nothing but the merge to the founder.
 pub(crate) const FOUNDER_HAND_BACK: &str = "hand_back (founder_step), left to the founder";
 const RELAY_NOTICE: &str = "pr-only-relay:";
@@ -184,12 +186,16 @@ impl DaemonCore {
         })
     }
 
-    async fn confirm_relay_policy(&self) -> Result<(), String> {
-        let path = &self.sidecar_endpoints.relay;
-        let uid = resolve_sidecar_expected_peer_uid(path, SocketEndpoint::Relay, None)
+    pub(super) async fn sidecar_call<T: DeserializeOwned>(
+        &self,
+        endpoint: SocketEndpoint,
+        path: &Path,
+        op: &str,
+    ) -> Result<T, String> {
+        let uid = resolve_sidecar_expected_peer_uid(path, endpoint, None)
             .map_err(|error| format!("its account is unknown: {error}"))?;
-        let relay = UnixRpcPool::new(
-            path.clone(),
+        let pool = UnixRpcPool::new(
+            path.to_path_buf(),
             UnixRpcPoolConfig {
                 max_idle: 1,
                 timeout: POLICY_TIMEOUT,
@@ -197,16 +203,26 @@ impl DaemonCore {
                 ..UnixRpcPoolConfig::default()
             },
         );
-        let policy: RelayPolicy = relay
-            .call_typed(RELAY_POLICY_OP, Value::Null)
+        pool.call_typed(op, Value::Null)
             .await
-            .map_err(|error| format!("{RELAY_POLICY_OP} failed: {error}"))?;
+            .map_err(|error| format!("{op} failed: {error}"))
+    }
+
+    pub(super) async fn relay_policy(&self) -> Result<RelayPolicy, String> {
+        let path = &self.sidecar_endpoints.relay;
+        let relay = SocketEndpoint::Relay;
+        let policy: RelayPolicy = self.sidecar_call(relay, path, RELAY_POLICY_OP).await?;
         if policy.policy_version != RELAY_POLICY_VERSION {
             return Err(format!(
                 "it reports policy version {} instead of {RELAY_POLICY_VERSION}",
                 policy.policy_version
             ));
         }
+        Ok(policy)
+    }
+
+    async fn confirm_relay_policy(&self) -> Result<(), String> {
+        let policy = self.relay_policy().await?;
         if !policy.pr_only {
             return Err("it runs without --pr-only".to_owned());
         }

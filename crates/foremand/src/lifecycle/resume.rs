@@ -1558,7 +1558,7 @@ impl LaneLifecycle {
                     };
                     (tag, SpawnFailure::NotSpawned(failure.error))
                 })?;
-            let minted = match self.mint_lane_cap(&lane, attempt_id).await {
+            let minted = match self.mint_lane_cap(&lane, attempt_id, None).await {
                 Ok(minted) => minted,
                 Err(err) => {
                     let tmpdir = files.and_then(|files| files.tmpdir);

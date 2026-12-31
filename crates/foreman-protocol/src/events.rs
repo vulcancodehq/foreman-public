@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 use uuid::Uuid;
 
-use crate::capability::LaneAccount;
+use crate::capability::{LaneAccount, WorkflowFileGrant};
 use crate::gates::GateStatus;
 use crate::scheduler::PressureLevel;
 use crate::types::PrAttentionReason;
@@ -50,6 +50,18 @@ pub enum WatchEvent {
         issue: u64,
         attempt_id: Uuid,
         reason: LaneResumeReason,
+        ts_unix: i64,
+    },
+    /// The workflow authority that an issue's `touches` or a resumed lane's stored grants led to.
+    WorkflowScopeDecided {
+        repo: String,
+        issue: u64,
+        attempt_id: Uuid,
+        granted: Vec<WorkflowFileGrant>,
+        refused: Vec<WorkflowRefusal>,
+        /// Set when the whole host was refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<WorkflowRefusalReason>,
         ts_unix: i64,
     },
     LaneStalled {
@@ -355,6 +367,7 @@ impl WatchEvent {
             | Self::LaneExited { ts_unix, .. }
             | Self::LaneParkedArmed { ts_unix, .. }
             | Self::LaneResumed { ts_unix, .. }
+            | Self::WorkflowScopeDecided { ts_unix, .. }
             | Self::LaneStalled { ts_unix, .. }
             | Self::LaneOverdue { ts_unix, .. }
             | Self::QueuedLaunchHeld { ts_unix, .. }

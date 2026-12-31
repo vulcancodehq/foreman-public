@@ -34,6 +34,7 @@ pub(crate) mod reconcile_guide;
 mod repositories;
 mod review_provenance;
 pub(crate) mod wakes;
+pub(crate) mod workflow;
 
 pub use auth::PendingRevocation;
 pub(crate) use auth::{

@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::broker::{MintLaneCapRequest, MintedLaneCapability};
 use crate::config::{DaemonConfig, WorkspaceProvisioningMode};
 use crate::core::notice_event;
+use crate::core::workflow::WorkflowScope;
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::{
     FOREMAN_RESULT_FILENAME, HOMEBREW_RUSTUP_BIN, LaneRole, LaneRoleChoices, LaneRouteTarget,
@@ -247,6 +248,7 @@ struct PlannedLane {
     id: Uuid,
     workspace: PathBuf,
     plan: PlannedIssueLaunch,
+    workflow_scope: WorkflowScope,
 }
 
 enum LaunchFailure {
@@ -424,11 +426,15 @@ impl LaneLifecycle {
             .join(c.name())
             .join(format!("issue-{issue}-{attempt_id}"))
     }
+    /// Mints a capability with the grants stored on `lane` that the host still allows. `launch`
+    /// carries the refusals already decided at launch, which this reports with its own.
     pub(super) async fn mint_lane_cap(
         &self,
         lane: &LaneRecord,
         attempt_id: Uuid,
+        launch: Option<WorkflowScope>,
     ) -> ForemandResult<MintedLaneCapability> {
+        let workflow_grants = self.core.narrow_workflows(lane, attempt_id, launch).await?;
         let req = MintLaneCapRequest {
             aud: CapabilityAudience::Relay,
             repo: lane.repo.clone(),
@@ -436,6 +442,7 @@ impl LaneLifecycle {
             attempt_id,
             account: lane.account,
             ttl_secs: self.core.config.lane_capability_ttl_secs,
+            workflow_grants,
         };
         let minted = self.core.broker.mint_capability(req).await?;
         self.core.register_minted_capability(&minted);
@@ -490,6 +497,9 @@ impl LaneLifecycle {
             return Ok(self.describe_launch(&slug, &req, &admitted.context, plans));
         }
         let permit = self.start_permit()?;
+        let touches = req.issues.iter().map(|&n| admitted.context.touches(n));
+        let scopes = self.core.request_workflows(repo, touches.collect()).await;
+        let plans = plans.into_iter().zip(scopes).collect();
         let mut in_flight = self.in_flight_attempts.lock().await;
         let (reserved, prepared) = self
             .reserve_batch(&slug, &req.issues, plans, started_at)
@@ -768,13 +778,13 @@ impl LaneLifecycle {
         &self,
         slug: &RepoSlug,
         issues: &[u64],
-        plans: Vec<NewLanePlan>,
+        plans: Vec<(NewLanePlan, WorkflowScope)>,
         started_at: i64,
     ) -> ForemandResult<(Vec<LaneRecord>, Vec<PlannedLane>)> {
         let (reservations, prepared) = issues
             .iter()
             .zip(plans)
-            .map(|(&issue, plan)| {
+            .map(|(&issue, (plan, workflow_scope))| {
                 let NewLanePlan {
                     spawn,
                     skill,
@@ -794,7 +804,7 @@ impl LaneLifecycle {
                     workspace_path: Some(workspace.to_string_lossy().into_owned()),
                     capability_id: None,
                     started_at,
-                    workflow_grants: Vec::new(),
+                    workflow_grants: workflow_scope.granted.clone(),
                 };
                 (
                     reservation,
@@ -802,6 +812,7 @@ impl LaneLifecycle {
                         id,
                         workspace,
                         plan: spawn,
+                        workflow_scope,
                     },
                 )
             })
@@ -1054,7 +1065,7 @@ impl LaneLifecycle {
         rollback: &mut StartRollback,
     ) -> Result<PreparedLane, LaunchFailure> {
         let minted = self
-            .mint_lane_cap(lane, planned.id)
+            .mint_lane_cap(lane, planned.id, Some(planned.workflow_scope.clone()))
             .await
             .map_err(LaunchFailure::Mint)?;
         rollback.capability = Some((minted.cap_id, minted.claims.exp_unix));
@@ -2277,7 +2288,10 @@ mod tests {
         let attempt_id = Uuid::new_v4();
         let lane = starting_lane(&attempt_id.to_string(), "acme/app", 1, 1);
 
-        let minted = lifecycle.mint_lane_cap(&lane, attempt_id).await.unwrap();
+        let minted = lifecycle
+            .mint_lane_cap(&lane, attempt_id, None)
+            .await
+            .unwrap();
 
         assert_eq!(minted.claims.exp_unix, now + ttl_secs);
     }

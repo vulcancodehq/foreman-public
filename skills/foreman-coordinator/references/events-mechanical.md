@@ -1,8 +1,9 @@
 ## Mechanical and informational events
 
-Mechanical and informational events (`lane_started`, `lane_parked_armed`, `lane_resumed`, `lane_stalled`, `lane_overdue`, `queued_launch_held`, `queued_launch_fired`, `pr_linked`, `pr_merged`, `checks_passed`, `pr_head_changed`, `pr_closed`, `pr_base_changed`, `pr_behind`, `approval_armed`, `gate_cleared`, `became_ready`, `refinable_changed`, `paused`, `resumed`, `release_changed`, `pr_check_started`, `pr_check_held`, `visual_qa_started`, `visual_qa_result`, `visual_default_result`, `visual_qa_held`, `acceptance_gate_held`) wake `foreman reconcile`. Read the owed actions at startup and on each wake.
+Mechanical and informational events (`lane_started`, `lane_parked_armed`, `lane_resumed`, `workflow_scope_decided`, `lane_stalled`, `lane_overdue`, `queued_launch_held`, `queued_launch_fired`, `pr_linked`, `pr_merged`, `checks_passed`, `pr_head_changed`, `pr_closed`, `pr_base_changed`, `pr_behind`, `approval_armed`, `gate_cleared`, `became_ready`, `refinable_changed`, `paused`, `resumed`, `release_changed`, `pr_check_started`, `pr_check_held`, `visual_qa_started`, `visual_qa_result`, `visual_default_result`, `visual_qa_held`, `acceptance_gate_held`) wake `foreman reconcile`. Read the owed actions at startup and on each wake.
 
 - On `lane_started`, `lane_resumed`, or `lane_parked_armed`, refresh lane capacity. A parked lane releases its coding slot after arming auto-merge and stays under daemon supervision.
+- On `workflow_scope_decided`, compare `granted` with the workflow files the issue touches. A refused path is founder work for that attempt; report it with its reason, and the host-wide `reason` when there is one.
 - On `lane_stalled`, use the reported attempt, age and limit with the [Stuck-lane ladder](playbook-stuck-lane-ladder.md#stuck-lane-ladder). On `lane_overdue`, include age, bound, p90, PR and command activity in the next update.
 - On `queued_launch_held`, inspect the hold reason. On `queued_launch_fired`, refresh the lane's state.
 - On `pr_linked`, refresh ownership and overlap evidence. On `pr_merged`, follow [Post-merge checks](post-merge-checks.md#post-merge-checks).

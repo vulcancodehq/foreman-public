@@ -58,6 +58,7 @@ use crate::harness::{ApproveMergePlan, names_account_path};
 
 mod observability;
 mod pr_only;
+mod workflow_grants;
 
 const CFG_YAML: &str = "contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 3\nhotspots:\n  - src/hot/*\nserial_resources:\n  - name: db-migrate\n    paths: [migrations/*]\n";
 const CFG_ONE: &str = "contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 1\nhotspots:\n  - src/hot/*\nserial_resources:\n  - name: db-migrate\n    paths: [migrations/*]\n";
@@ -177,7 +178,7 @@ impl BrokerClient for RecordingBroker {
                 attempt_id: r.attempt_id,
                 account: r.account,
                 exp_unix: 1_800_000_000,
-                workflow_grants: Vec::new(),
+                workflow_grants: r.workflow_grants,
             };
             let token = match &self.signing_secret {
                 Some(secret) => sign_capability(secret, &claims).unwrap(),
@@ -4959,6 +4960,7 @@ async fn resumed_lane_rejects_its_previous_capability_before_spawn() {
                 attempt_id,
                 account: LaneAccount::Primary,
                 ttl_secs: 3600,
+                workflow_grants: Vec::new(),
             })
             .await
             .unwrap();

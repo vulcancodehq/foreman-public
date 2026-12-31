@@ -18,7 +18,9 @@ use foreman_protocol::{BrokerPingGeneration, BrokerPingStatus, CapabilitySecret,
 pub use foreman_protocol::{
     BrokerPingResult, DEFAULT_BROKER_MAX_FRAME_BYTES, MAX_CAPABILITY_TTL_SECS,
 };
-use foreman_protocol::{CapClaims, CapabilityAudience, LaneAccount, ProtocolError};
+use foreman_protocol::{
+    CapClaims, CapabilityAudience, LaneAccount, ProtocolError, WorkflowFileGrant,
+};
 use foreman_runtime::BoxFuture;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -55,6 +57,7 @@ pub struct MintLaneCapRequest {
     pub attempt_id: Uuid,
     pub account: LaneAccount,
     pub ttl_secs: i64,
+    pub workflow_grants: Vec<WorkflowFileGrant>,
 }
 
 pub trait BrokerClient: Send + Sync {
@@ -150,6 +153,18 @@ fn map_broker_ipc_err(err: IpcError) -> ForemandError {
     }
 }
 
+/// Omits an empty grant list, which an older broker would not know.
+fn mint_params(req: &MintLaneCapRequest) -> Value {
+    let mut params = json!({
+        "aud": req.aud, "repo": req.repo, "issue": req.issue,
+        "attempt_id": req.attempt_id, "account": req.account, "ttl_secs": req.ttl_secs,
+    });
+    if !req.workflow_grants.is_empty() {
+        params["workflow_grants"] = json!(req.workflow_grants);
+    }
+    params
+}
+
 impl BrokerClient for UnixBrokerClient {
     fn control_plane_token<'a>(
         &'a self,
@@ -195,13 +210,9 @@ impl BrokerClient for UnixBrokerClient {
         req: MintLaneCapRequest,
     ) -> BoxFuture<'_, ForemandResult<MintedLaneCapability>> {
         Box::pin(async move {
-            let p = json!({
-                "aud": req.aud, "repo": req.repo, "issue": req.issue,
-                "attempt_id": req.attempt_id, "account": req.account, "ttl_secs": req.ttl_secs,
-            });
             let m: WireMintedCap = self
                 .rpc
-                .call_typed("broker.capability.mint", p)
+                .call_typed("broker.capability.mint", mint_params(&req))
                 .await
                 .map_err(map_broker_ipc_err)?;
             Ok(MintedLaneCapability {
@@ -255,6 +266,7 @@ pub struct InMemoryBrokerClient {
     clock: Arc<dyn Clock>,
     minted: Mutex<Vec<CapClaims>>,
     revoked: Mutex<Vec<Uuid>>,
+    workflow_support: Mutex<(bool, Vec<String>)>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -289,7 +301,17 @@ impl InMemoryBrokerClient {
             clock,
             minted: Mutex::new(Vec::new()),
             revoked: Mutex::new(Vec::new()),
+            workflow_support: Mutex::new((true, Vec::new())),
         }
+    }
+
+    /// Sets the `workflow_claims_supported` and `workflow_app_repos` that `ping` reports.
+    pub fn set_workflow_support(&self, claims_supported: bool, app_repo: &str) {
+        *self.workflow_support.lock().unwrap() = (claims_supported, vec![app_repo.to_owned()]);
+    }
+
+    pub fn minted_claims(&self) -> Vec<CapClaims> {
+        self.minted.lock().unwrap().clone()
     }
 }
 
@@ -309,7 +331,7 @@ impl BrokerClient for InMemoryBrokerClient {
                 attempt_id: req.attempt_id,
                 account: req.account,
                 exp_unix: self.clock.now_unix().saturating_add(req.ttl_secs.max(1)),
-                workflow_grants: Vec::new(),
+                workflow_grants: req.workflow_grants,
             };
             let token = sign_capability(&self.secret, &claims)
                 .map_err(|e| ForemandError::Broker(e.to_string()))?;
@@ -341,19 +363,44 @@ impl BrokerClient for InMemoryBrokerClient {
 
     fn ping(&self) -> BoxFuture<'_, ForemandResult<BrokerPingResult>> {
         Box::pin(async {
+            let (workflow_claims_supported, app_repos) =
+                self.workflow_support.lock().unwrap().clone();
+            let telemetry = [("workflow_app_repos".to_owned(), json!(app_repos))];
             Ok(BrokerPingResult {
                 ping: BrokerPingStatus {
                     status: "ok".to_owned(),
                     generation: BrokerPingGeneration::Number(1.into()),
                     role: "founder".to_owned(),
-                    workflow_claims_supported: true,
+                    workflow_claims_supported,
                 },
-                telemetry: Default::default(),
+                telemetry: telemetry.into_iter().collect(),
             })
         })
     }
 
     fn rate_limit_snapshot(&self) -> BoxFuture<'_, ForemandResult<Value>> {
         Box::pin(async move { Ok(json!({ "collected_at_unix": 0, "buckets": [] })) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mint_request_names_workflow_grants_only_when_it_has_some() {
+        let grants = json!([{ "path": ".github/workflows/ci.yml", "tier": "tier1_safe_ci" }]);
+        let mut request = MintLaneCapRequest {
+            aud: CapabilityAudience::Relay,
+            repo: "acme/app".to_owned(),
+            issue: 7,
+            attempt_id: Uuid::nil(),
+            account: LaneAccount::Primary,
+            ttl_secs: 60,
+            workflow_grants: Vec::new(),
+        };
+        assert!(mint_params(&request).get("workflow_grants").is_none());
+        request.workflow_grants = serde_json::from_value(grants.clone()).unwrap();
+        assert_eq!(mint_params(&request)["workflow_grants"], grants);
     }
 }

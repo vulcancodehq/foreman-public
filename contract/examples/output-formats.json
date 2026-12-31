@@ -44,6 +44,18 @@
       "ts_unix": 103
     },
     {
+      "type": "workflow_scope_decided",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt_id": "11111111-2222-4333-8444-555555555555",
+      "granted": [],
+      "refused": [
+        { "path": ".github/workflows/ci.yml", "reason": "reviewer_not_ready" }
+      ],
+      "reason": "reviewer_not_ready",
+      "ts_unix": 103
+    },
+    {
       "type": "lane_stalled",
       "repo": "fixture/repo",
       "issue": 4,

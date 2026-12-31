@@ -206,6 +206,52 @@
     {
       "type": "object",
       "properties": {
+        "type": { "const": "workflow_scope_decided" },
+        "repo": { "type": "string" },
+        "issue": { "type": "integer", "minimum": 1 },
+        "attempt_id": { "type": "string" },
+        "granted": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string" },
+              "tier": { "enum": ["tier1_safe_ci", "tier2_pr_only"] }
+            },
+            "required": ["path", "tier"],
+            "additionalProperties": false
+          }
+        },
+        "refused": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string" },
+              "reason": { "$ref": "#/$defs/workflow-refusal-reason" }
+            },
+            "required": ["path", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "reason": { "$ref": "#/$defs/workflow-refusal-reason" },
+        "ts_unix": { "type": "integer" }
+      },
+      "required": [
+        "type",
+        "repo",
+        "issue",
+        "attempt_id",
+        "granted",
+        "refused",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
         "type": {
           "const": "lane_stalled"
         },
@@ -1300,6 +1346,23 @@
     }
   ],
   "$defs": {
+    "workflow-refusal-reason": {
+      "enum": [
+        "invalid_path",
+        "too_many_paths",
+        "path_denied",
+        "path_not_allowed",
+        "tier2_requires_pr_only",
+        "tier_raised",
+        "relay_policy_unavailable",
+        "publication_disabled",
+        "workflow_app_missing",
+        "broker_not_ready",
+        "relay_not_ready",
+        "reviewer_not_ready",
+        "qa_not_ready"
+      ]
+    },
     "review-diff-growth": {
       "type": "object",
       "properties": {

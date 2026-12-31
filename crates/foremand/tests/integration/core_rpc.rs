@@ -3625,6 +3625,7 @@ async fn verify_lane_capability_fails_closed_when_pending_revocations_read_fails
             attempt_id,
             account: LaneAccount::Primary,
             ttl_secs: 3600,
+            workflow_grants: Vec::new(),
         })
         .await
         .unwrap();

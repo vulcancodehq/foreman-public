@@ -33,6 +33,35 @@ pub struct LaneResultQuestion {
     pub recommendation: String,
 }
 
+/// A requested or stored workflow path that got no grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRefusal {
+    pub path: String,
+    pub reason: WorkflowRefusalReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowRefusalReason {
+    /// Not one exact workflow file: a glob, a `path#symbol` or a nested path, for example.
+    InvalidPath,
+    TooManyPaths,
+    PathDenied,
+    PathNotAllowed,
+    Tier2RequiresPrOnly,
+    /// The host now allows only a higher tier than the lane was granted.
+    TierRaised,
+    RelayPolicyUnavailable,
+    /// The relay's policy does not list the repository.
+    PublicationDisabled,
+    /// The broker's `workflow_app` does not cover the repository.
+    WorkflowAppMissing,
+    BrokerNotReady,
+    RelayNotReady,
+    ReviewerNotReady,
+    QaNotReady,
+}
+
 /// Reason a parked or stopped lane was resumed.
 #[derive(
     Debug,

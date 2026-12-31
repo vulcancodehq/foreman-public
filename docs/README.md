@@ -18,3 +18,10 @@
 - [Design record 0004](design/0004-container-lane-backend.md): container lane backend on llm-box, comparison and spike plan.
 - [Private visual assessment](pilot/visual-assessment.md): regional vision review, evidence integrity and local reports.
 - [Visual QA scenarios](pilot/visual-qa-scenarios.md): versioned pilot inputs and read-only validation.
+
+## RFCs
+
+Checked-in canonical specifications for Epics live under `docs/rfcs/` (immutable once merged; amendments go in a new dated file). Because this tree is mirrored publicly, RFCs omit private repository identifiers, hostnames and local paths.
+
+- [RFC 2026-12-30: Pane bridge logos and issue-centric naming](rfcs/2026-12-30-pane-bridge-logos-and-names.md): Epic #2281 canonical plan for dynamic OSC 7501 harness/model logos and clean pane naming.
+- [RFC 2026-12-30: Pair review hill-climb plan](rfcs/2026-12-30-pair-review-hill-climb.md): Epic #2286 canonical plan for non-blocking low advisories, boundary-audit removal and 2-concern split review.

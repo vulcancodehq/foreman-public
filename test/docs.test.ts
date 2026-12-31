@@ -147,7 +147,10 @@ test("doc CLI validator rejects unknown root flags, short flags, chains, and tra
 test("live documentation foreman and pair CLI spans exist in Rust CLIs", () => {
   const files = [
     "README.md",
-    ...docs.filter((file) => !file.startsWith("docs/design/")),
+    ...docs.filter(
+      (file) =>
+        !file.startsWith("docs/design/") && !file.startsWith("docs/rfcs/"),
+    ),
   ];
   for (const file of files) {
     const text = readFileSync(resolve(root, file), "utf8");

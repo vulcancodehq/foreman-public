@@ -185,15 +185,21 @@ impl SidecarEntry {
         with(&format!("{job} {outcome}"), self.row.error.as_deref())
     }
 
-    pub(super) fn view(&self) -> AgentView {
+    /// `fallback_issue` names the pane if the job itself tells no issue.
+    pub(super) fn view(&self, fallback_issue: Option<u64>) -> AgentView {
         let row = &self.row;
+        let issue = row.origin_issue.or(row.corr_issue).or(fallback_issue);
         let (role, slug, what) = match row.status {
-            SidecarStatus::Review { .. } => (
+            SidecarStatus::Review {
+                is_discussion,
+                round,
+                ..
+            } => (
                 AgentRole::Review,
-                review_slug(&row.repo, row.pr, row.id),
+                review_slug(&row.repo, is_discussion, issue, row.pr, round),
                 "review",
             ),
-            SidecarStatus::Qa { .. } => (AgentRole::Qa, qa_slug(&row.repo, row.pr, row.id), "QA"),
+            SidecarStatus::Qa { .. } => (AgentRole::Qa, qa_slug(&row.repo, issue, row.pr), "QA"),
         };
         let name = row.repo.rsplit('/').next().unwrap_or(&row.repo);
         let pr = row.pr.map_or(String::new(), |pr| format!(" PR #{pr}"));

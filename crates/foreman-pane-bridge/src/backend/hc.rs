@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -14,6 +15,8 @@ const MIRROR_LABEL: &str = "foreman_mirror=1";
 const SPACE_LABEL: &str = "herdr.space";
 const COORDINATOR_LABEL: &str = "foreman_coordinator";
 const MAX_NAME_BYTES: usize = 32;
+/// Names to try for one terminal: the slug, then the slug with `-2` up to this number.
+const MAX_NAMES: u32 = 16;
 const EXIT_POLL: Duration = Duration::from_millis(100);
 /// Looks at a terminal while its follower ends by itself, and again after `hc kill`.
 const SHUTDOWN_LOOKS: u32 = 20;
@@ -252,11 +255,10 @@ impl HcBackend {
     }
 
     fn place(&self, launch: &Launch, placement: &Placement) -> Result<Target, BackendError> {
-        let other = format!("{}-b", launch.slug);
-        let has_other = launch.replaces.is_some() && other.len() <= MAX_NAME_BYTES;
-        for name in [Some(&launch.slug), has_other.then_some(&other)] {
-            let Some(name) = name else { continue };
-            match self.run(launch, placement, Some(name)) {
+        let suffixed = (2..=MAX_NAMES).map(|n| format!("{}-{n}", launch.slug));
+        let names = iter::once(launch.slug.clone()).chain(suffixed);
+        for name in names.filter(|name| name.len() <= MAX_NAME_BYTES) {
+            match self.run(launch, placement, Some(&name)) {
                 Err(error) if error.code() == Some("name_taken") => {}
                 target => return target,
             }

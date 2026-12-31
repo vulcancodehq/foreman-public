@@ -232,8 +232,89 @@ fn a_job_shows_the_app_that_its_summary_names() {
                 model,
                 ..row
             };
-            assert_eq!(SidecarEntry::new(row).view().app, app);
+            assert_eq!(SidecarEntry::new(row).view(None).app, app);
         }
+    }
+}
+
+#[test]
+fn job_names_prefer_the_issue_and_never_cut_the_round() {
+    let (none, max) = (None::<u64>, Some(u64::MAX));
+    let reviewing = |is_discussion, round| SidecarStatus::Review {
+        is_discussion,
+        round,
+        state: ReviewState::Running,
+        phase: None,
+        verdict: None,
+    };
+    let qa = || qa(1, AssessmentStatus::Running).status;
+    for (status, [origin_issue, corr_issue, pr], slug) in [
+        (
+            reviewing(false, 2),
+            [Some(3), Some(4), Some(9)],
+            "pros-review-3-2",
+        ),
+        (
+            reviewing(false, 2),
+            [none, Some(4), Some(9)],
+            "pros-review-4-2",
+        ),
+        (
+            reviewing(false, 2),
+            [none, none, Some(9)],
+            "pros-review-pr9-2",
+        ),
+        (reviewing(false, 2), [none; 3], "pros-review-2"),
+        (
+            reviewing(true, 1),
+            [Some(3), none, Some(9)],
+            "pros-discuss-3-1",
+        ),
+        (
+            reviewing(true, 1),
+            [none, none, Some(9)],
+            "pros-discuss-pr9-1",
+        ),
+        (reviewing(true, 1), [none; 3], "pros-discuss-1"),
+        (qa(), [none, Some(4), Some(9)], "pros-qa-4"),
+        (qa(), [none, none, Some(9)], "pros-qa-pr9"),
+        (qa(), [none; 3], "pros-qa"),
+        (
+            reviewing(false, u32::MAX),
+            [max; 3],
+            "pros-review-551615-4294967295",
+        ),
+        (
+            reviewing(false, u32::MAX),
+            [none, none, max],
+            "pros-review-pr1615-4294967295",
+        ),
+        (
+            reviewing(true, u32::MAX),
+            [max; 3],
+            "pros-discuss-51615-4294967295",
+        ),
+        (
+            reviewing(true, u32::MAX),
+            [none, none, max],
+            "pros-discuss-pr615-4294967295",
+        ),
+        (qa(), [max; 3], "pros-qa-18446744073709551615"),
+        (qa(), [none, none, max], "pros-qa-pr8446744073709551615"),
+    ] {
+        let mut rig = Rig::with_sidecars();
+        rig.list(&[SidecarRow {
+            repo: "vulcancodehq/prospector".to_owned(),
+            pr,
+            origin_issue,
+            corr_issue,
+            status,
+            ..review(1, ReviewState::Running)
+        }]);
+        let views = rig.observer.views(rig.now);
+        let slugs: Vec<_> = views.values().map(|view| view.slug.as_str()).collect();
+        assert_eq!(slugs, [slug]);
+        assert!(slug.len() <= 29, "{slug}");
     }
 }
 
@@ -471,13 +552,19 @@ fn a_job_that_is_not_listed_any_more_ends_as_unknown_after_ten_minutes() {
 fn lanes_reviews_and_assessments_share_the_places_of_ended_panes() {
     let mut rig = Rig::with_sidecars();
     rig.send(Input::EventsEnded(rig.stream));
-    rig.send(snapshot(10, running(&[1, 2, 3, 4])));
+    let mut lanes = running(&[1, 2, 3, 4]);
+    lanes[3].pr = Some(9);
+    rig.send(snapshot(10, lanes));
     let jobs = |state, status| -> Vec<SidecarRow> {
         let reviews = (1..=4).map(|n| review(n, state));
         reviews.chain((1..=4).map(|n| qa(n, status))).collect()
     };
     rig.list(&jobs(ReviewState::Running, AssessmentStatus::Running));
     assert_eq!(rig.panes(), 12);
+    let slug = rig.observer.views(rig.now)[&AgentId::review(attempt(1))]
+        .slug
+        .clone();
+    assert_eq!(slug, "app-review-4-2", "the lane of PR #9 has the issue");
     rig.now += 1;
     rig.list(&[review(1, ReviewState::Failed)]);
     for (seq, n) in (11..).zip(1..=4) {
@@ -493,6 +580,7 @@ fn lanes_reviews_and_assessments_share_the_places_of_ended_panes() {
     let history = &rig.observer.ledger().history;
     assert_eq!(history[0].id, AgentId::review(attempt(1)));
     assert_eq!(history[0].message, "review failed");
+    assert_eq!(history[0].slug, slug);
     let reads = |effect: &Effect| matches!(effect, Effect::Ask(Query::Transcript { .. }));
     let is_mirror =
         |e: &Effect| reads(e) || matches!(e, Effect::Show(..) | Effect::Unfollow { .. });

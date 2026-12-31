@@ -202,7 +202,7 @@ async function mirrorSidecars(
 
   const holdReview = async () => {
     await until("the review to start", isReviewing, { intervalMs: 5 });
-    await held("review:", `-r${String(number)}-`);
+    await held("review:", `-review-pr${String(number)}-`);
   };
 
   const [verdict] = await Promise.all([reviewPull(stage, pull), holdReview()]);
@@ -214,7 +214,7 @@ async function mirrorSidecars(
   );
   if (status !== "running")
     throw new PublicFailure("Visual QA ended before it was mirrored");
-  await held(`qa:${String(id)}`, `-q${String(number)}-`);
+  await held(`qa:${String(id)}`, `-qa-pr${String(number)}`);
 
   return verdict;
 }
@@ -249,7 +249,7 @@ export const reviewMirrored = (
 
     const verdict = await withLane(stage, lane, () =>
       stage.withCompanion(command, options, async ({ isRunning, stop }) => {
-        await shown(`lane:${lane.attemptId}`, `-${String(issue.number)}-`);
+        await shown(`lane:${lane.attemptId}`, `-lane-${String(issue.number)}`);
         const seen = await mirrorSidecars(stage, pull, shown);
         const code = isRunning() ? await stop() : "ended early";
         check("panes: the bridge ends with 0", code === 0, code);

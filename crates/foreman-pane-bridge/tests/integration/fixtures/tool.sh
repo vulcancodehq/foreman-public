@@ -51,7 +51,7 @@ hc_run() {
     shift
   done
   shift
-  [ -z "$given" ] || [ ! -f "$dir/name_taken" ] || fail name_taken
+  [ -z "$given" ] || ! grep -qx -e "$given" -e "[*]" "$dir/names_taken" 2>/dev/null || fail name_taken
   number=$(($(cat "$dir/last_terminal") + 1))
   echo "$number" >"$dir/last_terminal"
   address=t$number

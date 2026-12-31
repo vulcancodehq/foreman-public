@@ -31,6 +31,8 @@ const MAX_ENDED: usize = 64;
 const MAX_UNRESOLVED: usize = 64;
 /// How long a warning waits for the attempt that it names.
 const UNRESOLVED_MS: i64 = 5_000;
+/// How long an unseen lane waits for its row, which tells whether it is a designer.
+const UNSEEN_MS: i64 = 2_000;
 /// How long missed events may take to arrive before the next snapshot counts.
 const SETTLE_MS: i64 = 2_000;
 const RECHECK_MS: i64 = 1_000;
@@ -148,6 +150,14 @@ struct Unresolved {
     deadline: i64,
 }
 
+/// A lane that started or resumed unseen, and has no pane and no log reader yet.
+struct Unseen {
+    repo: String,
+    deadline: i64,
+    /// An answer without the lane was asked for again.
+    is_retried: bool,
+}
+
 /// A lanes query whose answer is awaited.
 struct AskedLanes {
     repo: String,
@@ -170,6 +180,7 @@ pub struct Observer {
     snapshots: Snapshots,
     follows: Follows,
     unresolved: Vec<Unresolved>,
+    unseen: BTreeMap<AgentId, Unseen>,
     /// Attempts whose end was seen, so that an older answer cannot bring them back.
     ended: VecDeque<Uuid>,
     asked_lanes: Vec<AskedLanes>,
@@ -201,6 +212,7 @@ impl Observer {
             snapshots: Snapshots::default(),
             follows: Follows::default(),
             unresolved: Vec::new(),
+            unseen: BTreeMap::new(),
             ended: VecDeque::new(),
             asked_lanes: Vec::new(),
             health: None,
@@ -229,12 +241,13 @@ impl Observer {
 
     /// Everything that should have a pane now.
     pub fn views(&self, now_ms: i64) -> BTreeMap<AgentId, AgentView> {
-        let lanes = self.ledger.entries.values().map(Entry::view);
+        let lanes = self.placed_entries().map(|(_, entry)| entry.view());
         let coordinator = self.health.as_ref().zip(self.config.coordinator.as_ref());
         let coordinator = coordinator.zip(self.coordinator_repo());
         let coordinator = coordinator
             .map(|((health, (id, _)), repo)| health::view(id.clone(), repo, health, now_ms / 1000));
-        let sidecars = self.ledger.sidecars.values().map(SidecarEntry::view);
+        let sidecars = self.ledger.sidecars.values();
+        let sidecars = sidecars.map(|entry| self.sidecar_view(entry));
         lanes
             .chain(sidecars)
             .chain(coordinator)
@@ -242,8 +255,20 @@ impl Observer {
             .collect()
     }
 
+    /// The lanes that get a pane and a log reader now.
+    fn placed_entries(&self) -> impl Iterator<Item = (&AgentId, &Entry)> {
+        let entries = self.ledger.entries.iter();
+        entries.filter(|(id, _)| !self.unseen.contains_key(*id))
+    }
+
+    fn sidecar_view(&self, entry: &SidecarEntry) -> AgentView {
+        let row = &entry.row;
+        entry.view(self.ledger.unique_tracked_issue(&row.repo, row.pr))
+    }
+
     pub fn handle(&mut self, input: Input, now: i64) -> Vec<Effect> {
         self.unresolved.retain(|warning| warning.deadline > now);
+        self.unseen.retain(|_, unseen| unseen.deadline > now);
         match input {
             Input::Tick => {}
             Input::Status(snapshot) => self.on_status(snapshot, now),
@@ -390,9 +415,7 @@ impl Observer {
 
     fn follow_entries(&mut self, now: i64) {
         let missing: Vec<_> = self
-            .ledger
-            .entries
-            .iter()
+            .placed_entries()
             .filter(|(id, _)| self.follows.wants_start(id, now))
             .map(|(id, entry)| (id.clone(), entry.repo.clone(), entry.attempt))
             .collect();
@@ -437,7 +460,8 @@ impl Observer {
                 return;
             };
             let lane = self.ledger.entries.get(&oldest).map(Entry::view);
-            let sidecar = || self.ledger.sidecars.get(&oldest).map(SidecarEntry::view);
+            let sidecar = || self.ledger.sidecars.get(&oldest);
+            let sidecar = || sidecar().map(|entry| self.sidecar_view(entry));
             let Some(view) = lane.or_else(sidecar) else {
                 return;
             };
@@ -459,6 +483,7 @@ impl Observer {
         self.ledger.entries.remove(id);
         self.ledger.sidecars.remove(id);
         self.polls.remove(id);
+        self.unseen.remove(id);
         self.gaps.remove(id);
         self.effects.extend(self.follows.remove(id));
     }
@@ -585,6 +610,7 @@ impl Observer {
             self.effects.extend(self.follows.restart(&id));
         }
         entry.enrich(row);
+        self.unseen.remove(&id);
         if !live && entry.is_live() {
             entry.end_as(row, now);
         }
@@ -601,10 +627,33 @@ impl Observer {
             self.ask_lanes(repo);
             return;
         }
-        for row in rows.iter().flatten() {
-            self.adopt(row, false, now);
+        if let Some(rows) = rows {
+            for row in &rows {
+                self.adopt(row, false, now);
+            }
+            self.retry_unseen(repo, &rows);
+        } else {
+            let unseen = &mut self.unseen;
+            unseen.retain(|_, unseen| !unseen.repo.eq_ignore_ascii_case(repo));
         }
         self.resolve();
+    }
+
+    /// Asks again for lanes that started after the answered query was sent.
+    fn retry_unseen(&mut self, repo: &str, rows: &[LaneRow]) {
+        let mut is_omitted = false;
+        for (id, unseen) in &mut self.unseen {
+            if !unseen.is_retried
+                && unseen.repo.eq_ignore_ascii_case(repo)
+                && !rows.iter().any(|row| AgentId::lane(row.attempt) == *id)
+            {
+                unseen.is_retried = true;
+                is_omitted = true;
+            }
+        }
+        if is_omitted {
+            self.ask_lanes(repo);
+        }
     }
 
     fn ask_lanes(&mut self, repo: &str) {
@@ -692,7 +741,7 @@ impl Observer {
     fn apply(&mut self, repo: &str, event: ObserverEvent, is_missed: bool, now: i64) {
         match event {
             ObserverEvent::LaneStarted { attempt, issue } => {
-                self.run(repo, (attempt, issue), None, is_missed);
+                self.run(repo, (attempt, issue), None, (is_missed, now));
             }
             ObserverEvent::LaneResumed {
                 attempt,
@@ -700,7 +749,7 @@ impl Observer {
                 reason,
             } => {
                 let reason = reason.unwrap_or_else(|| "resumed".to_owned());
-                self.run(repo, (attempt, issue), Some(reason), is_missed);
+                self.run(repo, (attempt, issue), Some(reason), (is_missed, now));
             }
             ObserverEvent::LaneExited {
                 attempt,
@@ -736,13 +785,14 @@ impl Observer {
         }
     }
 
-    /// Handles a start or a resume. A missed event creates no pane.
+    /// Handles a start or a resume. A missed event creates no pane, and a new lane waits for its
+    /// row before it gets one.
     fn run(
         &mut self,
         repo: &str,
         (attempt, issue): (Uuid, u64),
         resumed: Option<String>,
-        is_missed: bool,
+        (is_missed, now): (bool, i64),
     ) {
         let id = AgentId::lane(attempt);
         self.ended.retain(|ended| *ended != attempt);
@@ -750,8 +800,16 @@ impl Observer {
             self.outdate_lanes(repo);
         }
         self.ask_lanes(repo);
-        if is_missed && !self.ledger.entries.contains_key(&id) {
-            return;
+        if !self.ledger.entries.contains_key(&id) {
+            if is_missed {
+                return;
+            }
+            let unseen = Unseen {
+                repo: repo.to_owned(),
+                deadline: now + UNSEEN_MS,
+                is_retried: false,
+            };
+            self.unseen.insert(id.clone(), unseen);
         }
         let entry = self
             .ledger

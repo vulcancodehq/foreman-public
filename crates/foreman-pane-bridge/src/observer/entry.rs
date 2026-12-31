@@ -353,7 +353,7 @@ impl Entry {
         AgentView {
             id: self.id(),
             repo: self.repo.clone(),
-            slug: lane_slug(&self.repo, self.issue, self.attempt),
+            slug: lane_slug(&self.repo, self.issue, self.designer),
             role: if self.designer {
                 AgentRole::Design
             } else {

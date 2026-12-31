@@ -22,7 +22,7 @@ fn launch(host: &Host, nonce: &str) -> Launch {
         repo: REPO.to_owned(),
         role: ROLE,
         nonce: format!("{OWNER}{nonce}"),
-        slug: "fm-pros-1-a1b2c3".to_owned(),
+        slug: "pros-lane-1".to_owned(),
         socket: host.root.join("a.sock"),
         replaces: None,
     }
@@ -104,18 +104,12 @@ fn address(target: &Target) -> &str {
 }
 
 #[test]
-fn hc_drops_a_taken_name_and_replaces_what_an_interrupted_launch_left() {
+fn hc_replaces_what_an_interrupted_launch_left() {
     let mut host = Host::new();
-    host.write("name_taken", "");
     host.write("no_follower", "");
     let backend = hc(&host);
     let first = opened(backend.create(&launch(&host, "01")).unwrap());
-    let calls = host
-        .calls
-        .call("hc run --bg --no-notify --outlive-parent --parent t2b2 --label");
-    assert_eq!(calls.len(), 2, "{calls:#?}");
-    assert!(calls[0].contains("--name fm-pros-1-a1b2c3"));
-
+    host.rest_of_calls();
     let second = opened(backend.create(&launch(&host, "02")).unwrap());
     assert!(!host.has_terminal(address(&first)));
     let calls = host.calls.call("hc rm");
@@ -334,23 +328,48 @@ fn hc_keeps_the_replaced_pane_whatever_comes_of_its_replacement() {
     }
 }
 
+/// The names from `slug` to its suffix `last`, and then none if they were all refused.
+fn numbered(slug: &str, last: u32, is_given_up: bool) -> Vec<Option<String>> {
+    let suffixed = (2..=last).map(|n| format!("{slug}-{n}"));
+    let names = std::iter::once(slug.to_owned()).chain(suffixed);
+    names.map(Some).chain(is_given_up.then_some(None)).collect()
+}
+
 #[test]
-fn hc_names_a_replacement_beside_the_pane_it_replaces() {
+fn hc_numbers_a_taken_name_and_gives_up_after_sixteen() {
     let mut host = Host::new();
-    host.write("name_taken", "");
     host.write("no_follower", "");
-    for (slug, tried) in [("a".to_owned(), 3), ("a".repeat(31), 2)] {
-        let replacement = Launch {
-            replaces: Some(format!("{OWNER}01")),
-            slug: slug.clone(),
+    let [widest, without_suffix, too_long] = [29, 31, 33].map(|len| "a".repeat(len));
+    for (slug, replaces, taken, tried) in [
+        ("a", None, "", numbered("a", 1, false)),
+        ("a", None, "a", numbered("a", 2, false)),
+        ("a", Some("01"), "a", numbered("a", 2, false)),
+        ("a", None, "a\na-2\na-3", numbered("a", 4, false)),
+        (&widest, None, "*", numbered(&widest, 16, true)),
+        (
+            &without_suffix,
+            None,
+            "*",
+            numbered(&without_suffix, 1, true),
+        ),
+        (&too_long, None, "", vec![None]),
+    ] {
+        host.write("names_taken", taken);
+        let launch = Launch {
+            replaces: replaces.map(|nonce| format!("{OWNER}{nonce}")),
+            slug: slug.to_owned(),
             ..launch(&host, "02")
         };
-        hc(&host).create(&replacement).unwrap();
+        hc(&host).create(&launch).unwrap();
         let calls = host.rest_of_calls();
-        let runs: Vec<_> = calls.iter().filter(|c| c.starts_with("hc run")).collect();
-        assert_eq!(runs.len(), tried);
-        let other = format!("--name {slug}-b ");
-        assert_eq!(runs.iter().any(|run| run.contains(&other)), tried == 3);
+        let runs = calls.iter().filter(|call| call.starts_with("hc run "));
+        let names: Vec<_> = runs
+            .map(|run| {
+                let (_, rest) = run.split_once(" --name ")?;
+                rest.split(' ').next().map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(names, tried, "{slug} {taken:?}");
     }
 }
 
@@ -429,7 +448,7 @@ fn hc_nests_a_lane_in_any_spelling_under_its_own_coordinator() {
 
 #[test]
 fn hc_falls_back_only_from_a_parent_that_it_found_itself() {
-    for (name_taken, space, lost, expected, deferred) in [
+    for (is_name_taken, space, lost, expected, deferred) in [
         (false, None, "t3\n", &["t3", "t6"][..], false),
         (false, None, "t3\nt6\n", &["t3", "t6"], true),
         (
@@ -443,8 +462,8 @@ fn hc_falls_back_only_from_a_parent_that_it_found_itself() {
     ] {
         let mut host = coordinated_host();
         host.write("lost_parents", lost);
-        if name_taken {
-            host.write("name_taken", "");
+        if is_name_taken {
+            host.write("names_taken", "pros-lane-1");
         }
         let created = placed_hc(&host, None, space)
             .create(&launch(&host, "01"))

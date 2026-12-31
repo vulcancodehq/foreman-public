@@ -50,6 +50,10 @@ fn running(lanes: &[u8]) -> Vec<LaneRow> {
     lanes.iter().map(|&n| row(n, LaneState::Running)).collect()
 }
 
+fn lanes(rows: Option<Vec<LaneRow>>) -> Input {
+    Input::Lanes(REPO.to_owned(), rows)
+}
+
 fn started(n: u8) -> ObserverEvent {
     ObserverEvent::LaneStarted {
         attempt: attempt(n),
@@ -309,6 +313,7 @@ fn one_snapshot_gives_the_lanes_and_the_start_of_the_events() {
     rig.event(10, exited(1, "failed", None));
     assert_eq!(rig.shown(1), working("implementing (default)"));
     rig.event(11, started(2));
+    rig.send(lanes(Some(running(&[1, 2]))));
     assert_eq!((rig.panes(), rig.seq()), (2, Some(11)));
 }
 
@@ -406,22 +411,120 @@ fn a_snapshot_older_than_the_applied_events_is_asked_for_again() {
     assert_eq!(rig.wait(MINUTE), [Effect::Ask(Query::Status)]);
     rig.event(11, started(2));
     rig.send(snapshot(10, vec![]));
-    assert_eq!((rig.panes(), rig.seq()), (2, Some(11)));
+    assert_eq!((rig.panes(), rig.seq()), (1, Some(11)));
     assert_eq!(rig.wait(RECHECK_MS), [Effect::Ask(Query::Status)]);
 
     rig.event(12, exited(2, "failed", None));
-    let rows = Input::Lanes(REPO.to_owned(), Some(running(&[1, 2])));
-    rig.send(rows);
+    rig.send(lanes(Some(running(&[1, 2]))));
+    rig.wait(UNSEEN_MS);
     assert_eq!(rig.shown(2).unwrap().0, AgentState::Error);
+}
+
+#[test]
+fn an_unseen_lane_gets_its_pane_and_log_reader_once_its_row_is_known_or_overdue() {
+    let designer = || LaneRow {
+        skill: Some("pair:design".to_owned()),
+        ..row(1, LaneState::Running)
+    };
+    let is_read = |effect: &Effect| matches!(effect, Effect::Follow { .. });
+    for (unseen, begin) in [("start", started(1)), ("resume", resumed(1))] {
+        for (release, input, slug) in [
+            ("its row", lanes(Some(vec![designer()])), "app-design-1"),
+            ("a snapshot", snapshot(11, vec![designer()]), "app-design-1"),
+            (
+                "a failed query",
+                Input::Lanes(REPO.to_uppercase(), None),
+                "app-lane-1",
+            ),
+            ("the deadline", Input::Tick, "app-lane-1"),
+        ] {
+            let what = format!("{unseen}, {release}");
+            let mut rig = Rig::with_lanes(&[]);
+            let mut effects = rig.event(11, begin.clone());
+            effects.extend(rig.send(snapshot(10, vec![designer()])));
+            effects.extend(rig.send(Input::Lanes("acme/other".to_owned(), None)));
+            effects.extend(rig.wait(UNSEEN_MS - 1));
+            assert!(!effects.iter().any(is_read), "{what}: {effects:?}");
+            assert_eq!(rig.panes(), 0, "{what}");
+
+            rig.now += i64::from(input == Input::Tick);
+            assert!(rig.send(input).iter().any(is_read), "{what}");
+            let views = rig.observer.views(rig.now);
+            let slugs: Vec<_> = views.values().map(|view| view.slug.as_str()).collect();
+            assert_eq!(slugs, [slug], "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_without_a_waiting_lane_is_asked_for_once_more_before_its_deadline() {
+    let ask = [Effect::Ask(Query::Lanes(REPO.to_owned()))];
+    let mut rig = Rig::with_lanes(&[]);
+    assert_eq!(rig.event(11, started(1)), ask);
+    assert_eq!(rig.event(12, started(2)), [], "one query at a time");
+    let effects = rig.send(lanes(Some(running(&[1]))));
+    assert!(effects.contains(&ask[0]), "{effects:?}");
+    assert_eq!(rig.send(lanes(Some(running(&[1])))), [], "only once");
+    assert_eq!((rig.panes(), rig.shown(2)), (1, None));
+
+    assert_eq!(rig.event(13, started(3)), ask);
+    for (seq, outdated) in (14..).zip([None, Some(running(&[3]))]) {
+        assert_eq!(rig.event(seq, resumed(3)), []);
+        assert_eq!(rig.send(lanes(outdated)), ask, "it is from before");
+        assert_eq!(rig.shown(3), None);
+    }
+    assert_eq!(rig.send(lanes(Some(vec![]))), ask, "a re-read is no retry");
+    assert_eq!(rig.send(lanes(Some(vec![]))), []);
+    assert_eq!(rig.shown(3), None);
+
+    let mut rig = Rig::with_lanes(&[]);
+    rig.event(11, started(1));
+    rig.now += UNSEEN_MS;
+    let effects = rig.send(lanes(Some(vec![])));
+    assert!(!effects.contains(&ask[0]), "{effects:?}");
+    assert_eq!(rig.panes(), 1);
+}
+
+#[test]
+fn lane_names_tell_the_repository_the_role_and_the_issue() {
+    for (repo, skill, issue, slug) in [
+        ("vulcancodehq/prospector", None, 3576, "pros-lane-3576"),
+        ("a/x-Y", Some("pair:design"), 7, "xy-design-7"),
+        ("a/___", None, 1, "repo-lane-1"),
+        ("a/Ünï.X", None, 0, "nx-lane-0"),
+        (
+            "a/prospector",
+            None,
+            u64::MAX,
+            "pros-lane-8446744073709551615",
+        ),
+        (
+            "a/prospector",
+            Some("pair:design"),
+            u64::MAX,
+            "pros-design-46744073709551615",
+        ),
+    ] {
+        let mut rig = Rig::new(Ledger::default());
+        rig.send(Input::Tick);
+        let lane = LaneRow {
+            repo: repo.to_owned(),
+            issue,
+            skill: skill.map(str::to_owned),
+            ..row(1, LaneState::Running)
+        };
+        rig.send(snapshot(10, vec![lane]));
+        let view = &rig.observer.views(rig.now)[&AgentId::lane(attempt(1))];
+        assert_eq!(view.slug, slug);
+        assert!(slug.len() <= 29, "{slug}");
+    }
 }
 
 #[test]
 fn a_warning_waits_five_seconds_for_its_attempt() {
     let mut rig = Rig::with_lanes(&[]);
-    let lanes = Effect::Ask(Query::Lanes(REPO.to_owned()));
-    assert!(rig.event(11, started(1)).contains(&lanes));
+    rig.event(11, started(1));
     rig.event(12, stalled(1, 1));
-    assert_eq!(rig.shown(1), working("implementing"));
     rig.now += UNRESOLVED_MS - 1;
     rig.send(Input::Lanes(REPO.to_owned(), Some(running(&[1]))));
     let view = &rig.observer.views(rig.now)[&AgentId::lane(attempt(1))];
@@ -888,6 +991,7 @@ fn an_approval_that_names_an_issue_reaches_only_its_one_running_attempt() {
         *issue = 1;
     }
     rig.event(13, second);
+    rig.send(lanes(Some(vec![retry(2)])));
     rig.event(14, approval());
     assert_eq!((rig.shown(1), rig.shown(2)), (blocked.clone(), armed));
     for (seq, event) in (15..).zip([

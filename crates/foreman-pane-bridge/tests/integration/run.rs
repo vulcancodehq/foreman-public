@@ -86,7 +86,7 @@ fn one_reader_feeds_both_multiplexers() {
         .find(|call| call.starts_with("hc run"))
         .unwrap();
     let expected = "hc run --bg --no-notify --outlive-parent --parent t9 \
-        --name fm-pros-3576-a1b2c3 --label foreman_mirror=1 --label foreman_id=lane:";
+        --name pros-lane-3576 --label foreman_mirror=1 --label foreman_id=lane:";
     assert!(run.starts_with(expected), "{run}");
     let split = calls
         .iter()
@@ -192,10 +192,10 @@ fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
     let runs: Vec<_> = calls.iter().filter(|c| c.starts_with("hc run")).collect();
     let coordinator = host.owned_terminal_of("coord:");
     assert!(
-        runs[0].contains(" --no-parent --name fm-pros-coord "),
+        runs[0].contains(" --no-parent --name pros-coord "),
         "{runs:#?}"
     );
-    let nested = format!(" --parent {coordinator} --name fm-pros-3576-a1b2c3 ");
+    let nested = format!(" --parent {coordinator} --name pros-lane-3576 ");
     assert!(runs[1].contains(&nested), "{runs:#?}");
     let helper = "sudo -n /usr/local/libexec/vps-observe";
     for request in [

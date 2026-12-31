@@ -135,7 +135,7 @@ fn a_pane_that_connects_gets_the_current_status_with_the_fleet() {
     assert!(greeting[1].starts_with("◌ DRAINING"), "{greeting:?}");
     assert_eq!(
         greeting[2],
-        "  ● app#1 · fm-app-1-a1b2c3 · working · implementing (default)"
+        "  ● app#1 · app-lane-1 · working · implementing (default)"
     );
     assert_eq!(rig.greeting(), greeting, "each reconnect gets it");
     let lane = AgentId::lane(attempt(1));

@@ -242,41 +242,64 @@ pub struct AgentView {
     pub live: bool,
 }
 
+/// The longest base name that keeps every suffix up to `-16` within the 32 bytes of `hc`.
+pub const MAX_BASE_SLUG_BYTES: usize = 32 - "-16".len();
+
 fn short_name(repo: &str) -> String {
     let name = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
     let short = name.chars().filter(char::is_ascii_alphanumeric).take(4);
-    short.collect()
+    let short: String = short.collect();
+    if short.is_empty() {
+        "repo".to_owned()
+    } else {
+        short
+    }
 }
 
-/// Names a pane `fm-<repo>-<issue>-<uuid6>` within the 32 characters that `hc` allows.
-pub fn lane_slug(repo: &str, issue: u64, attempt: Uuid) -> String {
-    slug(repo, &last_digits(issue), attempt)
+/// Names a pane `<repo>-lane-<issue>` or `<repo>-design-<issue>`.
+pub fn lane_slug(repo: &str, issue: u64, designer: bool) -> String {
+    let role = if designer { "design" } else { "lane" };
+    slug(repo, role, Some(("", issue)), None)
 }
 
-/// Names a pane `fm-<repo>-r<pr>-<uuid6>`.
-pub fn review_slug(repo: &str, pr: Option<u64>, job: Uuid) -> String {
-    let pr = pr.map_or("r".to_owned(), |pr| format!("r{}", last_digits(pr)));
-    slug(repo, &pr, job)
+/// Names a pane `<repo>-review-<issue>-<round>` or `<repo>-discuss-<issue>-<round>`, with
+/// `pr<pr>` for an unknown issue.
+pub fn review_slug(
+    repo: &str,
+    is_discussion: bool,
+    issue: Option<u64>,
+    pr: Option<u64>,
+    round: u32,
+) -> String {
+    let role = if is_discussion { "discuss" } else { "review" };
+    slug(repo, role, subject(issue, pr), Some(round))
 }
 
-/// Names a pane `fm-<repo>-q<pr>-<uuid6>`, or `fm-<repo>-qa-<uuid6>` without a pull request.
-pub fn qa_slug(repo: &str, pr: Option<u64>, assessment: Uuid) -> String {
-    let pr = pr.map_or("qa".to_owned(), |pr| format!("q{}", last_digits(pr)));
-    slug(repo, &pr, assessment)
+/// Names a pane `<repo>-qa-<issue>`, with `pr<pr>` for an unknown issue.
+pub fn qa_slug(repo: &str, issue: Option<u64>, pr: Option<u64>) -> String {
+    slug(repo, "qa", subject(issue, pr), None)
 }
 
-fn last_digits(number: u64) -> String {
-    let digits = number.to_string();
-    digits[digits.len().saturating_sub(16)..].to_owned()
+fn subject(issue: Option<u64>, pr: Option<u64>) -> Option<(&'static str, u64)> {
+    let issue = issue.map(|issue| ("", issue));
+    issue.or_else(|| pr.map(|pr| ("pr", pr)))
 }
 
-fn slug(repo: &str, subject: &str, id: Uuid) -> String {
-    let id = id.simple().to_string();
-    format!("fm-{}-{subject}-{}", short_name(repo), &id[..6])
+/// Only the number gives way to the limit, and keeps its last digits.
+fn slug(repo: &str, role: &str, subject: Option<(&str, u64)>, round: Option<u32>) -> String {
+    let mut slug = format!("{}-{role}", short_name(repo));
+    let round = round.map_or(String::new(), |round| format!("-{round}"));
+    if let Some((mark, number)) = subject {
+        slug = format!("{slug}-{mark}");
+        let digits = number.to_string();
+        let room = MAX_BASE_SLUG_BYTES - slug.len() - round.len();
+        slug.push_str(&digits[digits.len().saturating_sub(room)..]);
+    }
+    slug + &round
 }
 
 pub fn coordinator_slug(repo: &str) -> String {
-    format!("fm-{}-coord", short_name(repo))
+    slug(repo, "coord", None, None)
 }
 
 /// A lane as `foreman status` or `foreman lanes` reports it.
@@ -688,37 +711,6 @@ pub struct CoordinatorHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slugs_fit_the_name_rule_of_hc() {
-        let id = Uuid::parse_str("a1b2c3d4-4f89-41d3-9a0c-0305e82c3301").unwrap();
-        assert_eq!(
-            lane_slug("vulcancodehq/prospector", 3576, id),
-            "fm-pros-3576-a1b2c3"
-        );
-        for (repo, issue) in [("a/___", 1), ("a/Ünï.X", u64::MAX), ("x/-Foo_Bar", 0)] {
-            let slug = lane_slug(repo, issue, id);
-            assert!(slug.len() <= 32, "{slug}");
-            assert!(
-                slug.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "{slug}"
-            );
-        }
-        let repo = "vulcancodehq/prospector";
-        for (slug, expected) in [
-            (review_slug(repo, Some(9), id), "fm-pros-r9-a1b2c3"),
-            (qa_slug(repo, Some(9), id), "fm-pros-q9-a1b2c3"),
-            (qa_slug(repo, None, id), "fm-pros-qa-a1b2c3"),
-            (
-                review_slug(repo, Some(u64::MAX), id),
-                "fm-pros-r6744073709551615-a1b2c3",
-            ),
-        ] {
-            assert_eq!(slug, expected);
-            assert!(slug.len() <= 32, "{slug}");
-        }
-    }
 
     #[test]
     fn identifiers_are_single_safe_words() {

@@ -331,6 +331,22 @@ Herdr Desktop has no DeepSeek logo of its own. To add one, save an SVG as `~/.co
 }
 ```
 
+In `hc`, a pane is named after the first four letters or digits of the repository name (`repo` if it has none), what runs in it and the issue:
+
+| Pane              | Name                              | Example            |
+| ----------------- | --------------------------------- | ------------------ |
+| Implementer lane  | `<repo4>-lane-<issue>`            | `pros-lane-3576`   |
+| Designer          | `<repo4>-design-<issue>`          | `pros-design-3576` |
+| Review            | `<repo4>-review-<issue>-<round>`  | `pros-review-7-2`  |
+| Review discussion | `<repo4>-discuss-<issue>-<round>` | `pros-discuss-7-2` |
+| Visual QA         | `<repo4>-qa-<issue>`              | `pros-qa-7`        |
+| Coordinator       | `<repo4>-coord`                   | `pros-coord`       |
+
+- A review, discussion or assessment takes the issue that its job records, or else the issue of the tracked lanes with its pull request, if they agree on one. Without an issue its name has `pr<pr>` instead, such as `pros-review-pr9-2`. Without a pull request too, only the role and the round remain: `pros-review-2` or `pros-qa`.
+- If `hc` already has a terminal with that name, the bridge tries `-2` up to `-16` at the end, such as `pros-lane-3576-2`. If all 16 names are taken, the terminal gets no name. The bridge recognizes its terminals by their labels, never by their names.
+- Names without a suffix have at most 29 bytes, so that every suffix fits the 32 bytes that `hc` allows. A longer issue or pull request number keeps only its last digits; the round is never cut.
+- `hc` cannot rename a terminal. A lane that starts or resumes unseen therefore gets its pane and its log reader only when Foreman's lane list tells whether it is a designer, when that list cannot be read, or after 2 seconds.
+
 Herdr Desktop hides an `hc` terminal that has neither a space nor a parent in one. The bridge therefore nests the pane of a lane, designer, review or assessment under the first of these that is live:
 
 1. The terminal given with `--parent`. If it is gone, no pane is created.

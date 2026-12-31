@@ -248,7 +248,7 @@ fn one_reader_shows_a_review_and_its_last_output_in_both_multiplexers() {
         .iter()
         .find(|call| call.starts_with("hc run"));
     let run = run.unwrap();
-    assert!(run.contains(" --name fm-pros-r9-a1b2c3 "), "{run}");
+    assert!(run.contains(" --name pros-review-pr9-2 "), "{run}");
     assert!(
         run.contains(&format!("foreman_id=review:{ATTEMPT}")),
         "{run}"

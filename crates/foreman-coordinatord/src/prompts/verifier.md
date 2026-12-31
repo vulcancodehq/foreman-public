@@ -15,6 +15,7 @@ Check `draft_markdown` against the issue and the code at `main`:
 5. The evidence plan names a command that would prove the change. For a bug, it would fail at `main` for the reported reason.
 6. Every kept choice is verbatim, and every removed one is declared with a reason.
 7. No statement is invented. An unsettled point is an open question.
+8. The draft fits the blast radius, sibling and invariant expectations of every RFC in `brief.rfc_paths`, read with `git show <main>:<path>`. Investigate each `rfc-path-missing` or `rfc-lookup-unavailable` entry in `brief.rfc_warnings` before you pass the draft.
 
 If the context has `perf_cycle`, an open pull request already implements the issue, and a benchmark found its improvement missing or too small. Its `files` are a bounded part of the diff, which `main` does not contain. Check also:
 

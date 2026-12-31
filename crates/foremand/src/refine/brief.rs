@@ -8,7 +8,7 @@ use super::evidence::is_bug;
 use super::lane::{is_lane_base, render_yaml_scalar_quoted};
 use super::snapshot::{
     VisualTree, check_goal_scope, draft_path_for, issue_refusal, load_snapshot_and_running,
-    resolve_today, short_sha, validate_open_pr,
+    pinned_paths, resolve_today, short_sha, validate_open_pr,
 };
 use super::visual::{MAX_SCENARIO_BYTES, is_design_directory, scenario_owned_by};
 use crate::core::DaemonCore;
@@ -27,7 +27,7 @@ use foreman_protocol::{
     RefineBriefParams, RefineBriefPayload, RefineBriefResult, RefineRunningRow, RefineUnlinkedPr,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -145,6 +145,8 @@ fn format_brief_human(brief: &RefineBriefPayload) -> String {
         obj.remove("template");
         obj.remove("lane_note");
         obj.remove("production_gates");
+        obj.remove("rfc_paths");
+        obj.remove("rfc_warnings");
     }
     let lane_note_section = brief
         .lane_note
@@ -164,12 +166,29 @@ fn format_brief_human(brief: &RefineBriefPayload) -> String {
             )
         })
         .unwrap_or_default();
+    let rfc_section = format_rfc_section(brief);
     let ctx_json = serde_json::to_string_pretty(&ctx).unwrap_or_else(|_| "{}".to_owned());
     format!(
-        "{}{lane_note_section}{prod_section}\n\n## Context\n\n```json\n{ctx_json}\n```\n\n## Draft template\n\n{}",
+        "{}{lane_note_section}{prod_section}{rfc_section}\n\n## Context\n\n```json\n{ctx_json}\n```\n\n## Draft template\n\n{}",
         brief.instructions.trim(),
         brief.template
     )
+}
+
+fn format_rfc_section(brief: &RefineBriefPayload) -> String {
+    let mut section = String::new();
+    for (field, rows) in [
+        ("rfc_paths", &brief.rfc_paths),
+        ("rfc_warnings", &brief.rfc_warnings),
+    ] {
+        if !rows.is_empty() {
+            section.push_str(&format!("\n\n`{field}`:\n\n- {}", rows.join("\n- ")));
+        }
+    }
+    if section.is_empty() {
+        return section;
+    }
+    format!("\n\n## Cited RFCs{section}")
 }
 
 /// Generates a read-only drafting brief for an issue (`refine.brief`).
@@ -289,6 +308,7 @@ async fn build_brief(
     let blockers = issue_blockers(core, repo, issue, &open_by_num).await?;
     let (lane_note, production_gates) =
         repository_guidance(core, repo, snapshot.default_branch_sha.as_deref()).await?;
+    let (rfc_paths, rfc_warnings) = resolve_rfcs(core, snapshot, family.rfc_citations).await;
     let draft_path = draft_path_for(core, repo, issue.number);
     let evidence_repeat = cfg
         .pair
@@ -327,6 +347,8 @@ async fn build_brief(
         siblings_complete: family.complete,
         blockers,
         production_gates,
+        rfc_paths,
+        rfc_warnings,
         main,
         lane: lane.as_ref().map(serde_json::to_value).transpose()?,
         changed_files: comparison.map(|c| c.files.clone()).unwrap_or_default(),
@@ -335,11 +357,7 @@ async fn build_brief(
         running: running_rows,
         unlinked_prs,
         hotspots: cfg.hotspots.clone(),
-        serial_resources: cfg
-            .serial_resources
-            .iter()
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect(),
+        serial_resources: brief_serial_resources(cfg),
         evidence_repeat,
         design: cfg
             .design
@@ -351,6 +369,36 @@ async fn build_brief(
         template,
         lane_note,
     })
+}
+
+/// Splits the cited RFCs into the files at the pinned commit and a warning for each other one.
+async fn resolve_rfcs(
+    core: &DaemonCore,
+    snapshot: &Snapshot,
+    cited: BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    if cited.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    match pinned_paths(core, snapshot, &cited).await {
+        Ok(found) => {
+            let (present, missing): (Vec<_>, Vec<_>) = cited
+                .into_iter()
+                .partition(|path| found.get(path) == Some(&false));
+            let warnings = missing
+                .iter()
+                .map(|path| format!("rfc-path-missing: {path}"))
+                .collect();
+            (present, warnings)
+        }
+        Err(error) => {
+            let warnings = cited
+                .iter()
+                .map(|path| format!("rfc-lookup-unavailable: {path} ({error})"))
+                .collect();
+            (Vec::new(), warnings)
+        }
+    }
 }
 
 async fn brief_visual_qa(
@@ -434,6 +482,13 @@ async fn visual_brief_evidence(
         );
     }
     Ok(context)
+}
+
+fn brief_serial_resources(cfg: &ForemanConfig) -> Vec<Value> {
+    let resources = cfg.serial_resources.iter();
+    resources
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .collect()
 }
 
 fn brief_performance(cfg: &ForemanConfig) -> Option<Value> {

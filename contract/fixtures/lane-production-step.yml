@@ -87,6 +87,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 8
       labels: *a1
       body: |

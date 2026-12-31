@@ -8,6 +8,10 @@ You work without a person and without network access. Your input is this text an
 
 Answer with the JSON object that the schema requires. Put the complete draft in `draft_markdown`.
 
+## Cited RFCs
+
+Read every path in `brief.rfc_paths` with `git show <main>:<path>` before you draft, and check the draft against the RFC's blast radius, sibling and invariant expectations. Investigate each `rfc-path-missing` or `rfc-lookup-unavailable` entry in `brief.rfc_warnings`, and raise an open question when the missing RFC could change the design. Keep these paths out of `reads` unless the lane depends on the file.
+
 ## The draft
 
 Follow `brief.template`. The draft has these level-two sections, in this order: `## Foreman`, `## Choices made`, and, only when they apply, `## Decisions` and `## Open questions`.

@@ -3,7 +3,7 @@
 //! scope amendments, and verification markers (contract §3, §6).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -976,6 +976,126 @@ pub fn outside_fences(body: &str) -> String {
         .join("\n")
 }
 
+/// Returns the sorted, unique repository-relative `docs/rfcs/**/*.md` paths cited outside
+/// fenced code. A leading `./`, `#fragment` and `?query` are dropped; URLs, paths under
+/// another root, traversal and globs are ignored.
+pub fn extract_rfc_paths(body: &str) -> Vec<String> {
+    let citation = static_regex!(
+        r#"(?:^|[\s(\[<"'`|])(\*{1,3}|_{1,3})?(?:\./)?(docs/rfcs/[^\s()\]<>"'`|,;:#?]+)"#
+    );
+    let mut paths = BTreeSet::new();
+    for line in lines_outside_nested_fences(body) {
+        for caps in citation.captures_iter(&line) {
+            let emphasis = caps.get(1).and_then(|m| m.as_str().chars().next());
+            let path = caps[2].trim_end_matches(|c| matches!(c, '.' | '!') || Some(c) == emphasis);
+            if is_rfc_path(path) {
+                paths.insert(path.to_owned());
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
+enum MarkdownContainer {
+    Quote,
+    Indent(usize),
+}
+
+impl MarkdownContainer {
+    fn strip<'a>(&self, line: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Quote => strip_quote_marker(line),
+            Self::Indent(_) if line.trim().is_empty() => Some(""),
+            Self::Indent(width) => (leading_spaces(line) >= *width).then(|| &line[*width..]),
+        }
+    }
+
+    fn open(line: &str) -> Option<(Self, &str)> {
+        if let Some(rest) = strip_quote_marker(line) {
+            return Some((Self::Quote, rest));
+        }
+        let marker = static_regex!(r"^ *(?:[-*+]|[0-9]{1,9}[.)])(?: |$)").find(line)?;
+        let rest = &line[marker.end()..];
+        let padding = match leading_spaces(rest) {
+            spaces @ 0..=3 => spaces,
+            _ => 0,
+        };
+        Some((Self::Indent(marker.end() + padding), &rest[padding..]))
+    }
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+fn strip_quote_marker(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ').strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn expand_tabs(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut column = 0;
+    for c in line.chars() {
+        let width = if c == '\t' { 4 - column % 4 } else { 1 };
+        if c == '\t' {
+            out.extend(std::iter::repeat_n(' ', width));
+        } else {
+            out.push(c);
+        }
+        column += width;
+    }
+    out
+}
+
+fn lines_outside_nested_fences(body: &str) -> Vec<String> {
+    let mut containers: Vec<MarkdownContainer> = Vec::new();
+    let mut fence = FenceScanner::new(FenceIndent::CommonMark);
+    let mut outside = Vec::new();
+    for line in normalize_lines(body) {
+        let line = expand_tabs(&line);
+        let mut rest = line.as_str();
+        let mut continued = 0;
+        while let Some(inner) = containers.get(continued).and_then(|c| c.strip(rest)) {
+            rest = inner;
+            continued += 1;
+        }
+        if continued < containers.len() {
+            containers.truncate(continued);
+            fence = FenceScanner::new(FenceIndent::CommonMark);
+        }
+        if fence.in_fence() {
+            fence.scan(rest);
+            continue;
+        }
+        while let Some((container, inner)) = MarkdownContainer::open(rest) {
+            containers.push(container);
+            rest = inner;
+        }
+        match fence.scan(rest.trim_start_matches(' ')) {
+            FenceLine::Outside => outside.push(rest.to_owned()),
+            _ if leading_spaces(rest) > 3 => {
+                containers.push(MarkdownContainer::Indent(leading_spaces(rest)));
+            }
+            _ => {}
+        }
+    }
+    outside
+}
+
+fn is_rfc_path(path: &str) -> bool {
+    path.strip_prefix("docs/rfcs/")
+        .and_then(|relative| relative.strip_suffix(".md"))
+        .is_some_and(|stem| {
+            stem.split('/').all(|segment| {
+                !matches!(segment, "" | "." | "..")
+                    && segment
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+        })
+}
+
 fn first_non_ws_index(line: &str) -> Option<usize> {
     line.char_indices()
         .find(|(_, c)| !c.is_whitespace())
@@ -1376,7 +1496,8 @@ pub fn verification_marker(body: &str) -> Option<VerificationMarker> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FenceIndent, FenceLine, FenceScanner, amendments, compute_spec_hash, is_live_decision,
+        FenceIndent, FenceLine, FenceScanner, amendments, compute_spec_hash, extract_rfc_paths,
+        is_live_decision,
     };
 
     const SPEC_BODY: &str = "\
@@ -1505,5 +1626,149 @@ Use the existing API.
             compute_spec_hash(&example),
             compute_spec_hash(&example.replace("- [ ] Literal", "- [x] Literal"))
         );
+    }
+
+    #[test]
+    fn rfc_paths_accept_markdown_citation_styles() {
+        const A: &str = "docs/rfcs/2026-12-30-a.md";
+        for body in [
+            "docs/rfcs/2026-12-30-a.md",
+            "See docs/rfcs/2026-12-30-a.md.",
+            "docs/rfcs/2026-12-30-a.md, then",
+            "docs/rfcs/2026-12-30-a.md; then",
+            "docs/rfcs/2026-12-30-a.md: summary",
+            "Read docs/rfcs/2026-12-30-a.md?",
+            "(docs/rfcs/2026-12-30-a.md)",
+            "(see docs/rfcs/2026-12-30-a.md).",
+            "- `docs/rfcs/2026-12-30-a.md`",
+            "**docs/rfcs/2026-12-30-a.md**.",
+            "_docs/rfcs/2026-12-30-a.md_",
+            "<docs/rfcs/2026-12-30-a.md>",
+            "| RFC |docs/rfcs/2026-12-30-a.md|",
+            "[RFC](docs/rfcs/2026-12-30-a.md)",
+            "[RFC](./docs/rfcs/2026-12-30-a.md)",
+            "[RFC](docs/rfcs/2026-12-30-a.md#section)",
+            "[RFC](./docs/rfcs/2026-12-30-a.md?plain=1#section)",
+            "[RFC](docs/rfcs/2026-12-30-a.md \"Title\")",
+            "[RFC]: docs/rfcs/2026-12-30-a.md",
+            "[docs/rfcs/2026-12-30-a.md](docs/rfcs/2026-12-30-a.md)",
+            "[docs/rfcs/2026-12-30-a.md][rfc]",
+            "```inline``` docs/rfcs/2026-12-30-a.md",
+        ] {
+            assert_eq!(extract_rfc_paths(body), [A], "{body}");
+        }
+        assert_eq!(
+            extract_rfc_paths("docs/rfcs/2026/a.v2.md"),
+            ["docs/rfcs/2026/a.v2.md"]
+        );
+    }
+
+    #[test]
+    fn rfc_paths_reject_unsafe_and_foreign_paths() {
+        for body in [
+            "",
+            "docs/rfcs/",
+            "docs/rfcs/.md",
+            "docs/rfcs/sub/.md",
+            "docs/rfcs/foo.txt",
+            "docs/rfcs/foo.md.bak",
+            "docs/rfcs/foo.md/",
+            "docs/rfcs/../secrets.md",
+            "docs/rfcs/sub/../../x.md",
+            "docs/rfcs/./x.md",
+            "docs/rfcs//x.md",
+            "docs/rfcs/*.md",
+            "**docs/rfcs/*.md**",
+            "docs/rfcs/**/x.md",
+            "docs/rfcs/a?b.md",
+            "docs/rfcs/[a].md",
+            "docs/rfcs/{a,b}.md",
+            "docs/rfcs/{a.md,b.md}",
+            "docs/rfcs/foo bar.md",
+            "[RFC](<docs/rfcs/foo bar.md>)",
+            r"docs/rfcs/a\b.md",
+            r"docs\rfcs\a.md",
+            "/docs/rfcs/foo.md",
+            "../docs/rfcs/foo.md",
+            "other/docs/rfcs/foo.md",
+            "other/./docs/rfcs/foo.md",
+            "mydocs/rfcs/foo.md",
+            "my_docs/rfcs/foo.md",
+            "my-docs/rfcs/foo.md",
+            "https://example.com/docs/rfcs/foo.md",
+            "[RFC](https://github.com/org/repo/blob/main/docs/rfcs/foo.md)",
+            "https://example.com/?path=docs/rfcs/foo.md",
+        ] {
+            assert!(extract_rfc_paths(body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn rfc_paths_ignore_fences_and_are_sorted_and_unique() {
+        for body in [
+            "```\ndocs/rfcs/a.md\n```",
+            "~~~md\ndocs/rfcs/a.md\n~~~",
+            "   ```\n   docs/rfcs/a.md\n   ```",
+            "````\n```\ndocs/rfcs/a.md\n````",
+            "~~~\n```\ndocs/rfcs/a.md\n~~~",
+            "```\r\ndocs/rfcs/a.md\r\n```",
+            "```\ndocs/rfcs/a.md",
+        ] {
+            assert!(extract_rfc_paths(body).is_empty(), "{body}");
+        }
+        assert_eq!(
+            extract_rfc_paths(
+                "docs/rfcs/c.md docs/rfcs/a.md\n```\ndocs/rfcs/d.md\n```\n`docs/rfcs/b.md` and [a](./docs/rfcs/a.md#x)"
+            ),
+            ["docs/rfcs/a.md", "docs/rfcs/b.md", "docs/rfcs/c.md"]
+        );
+    }
+
+    #[test]
+    fn rfc_paths_track_fences_nested_in_quotes_and_lists() {
+        for body in [
+            "> ```text\n> docs/rfcs/example.md\n> ```",
+            ">```\n>docs/rfcs/example.md\n>```",
+            "> > ~~~\n> > docs/rfcs/example.md\n> > ~~~",
+            "- ```text\n  docs/rfcs/example.md\n  ```",
+            "* ```\n  docs/rfcs/example.md\n  ```",
+            "+ ~~~\n  docs/rfcs/example.md\n  ~~~",
+            "1) ```\n   docs/rfcs/example.md\n   ```",
+            "1.\t```\n\tdocs/rfcs/example.md\n\t```",
+            "- - ```\n    docs/rfcs/example.md\n    ```",
+            "- > ```\n  > docs/rfcs/example.md\n  > ```",
+            "> - ```\n>   docs/rfcs/example.md\n>   ```",
+            "1. Example\n\n    ```text\n    docs/rfcs/example.md\n    ```",
+            "- a\n  - b\n\n        ```\n        docs/rfcs/example.md\n        ```",
+            "- ```\n  a\n\n  docs/rfcs/example.md\n  ```",
+            "```\n> ```\ndocs/rfcs/example.md\n```",
+            "```\n- ```\ndocs/rfcs/example.md\n```",
+            "```\n    ```\ndocs/rfcs/example.md\n```",
+        ] {
+            assert!(extract_rfc_paths(body).is_empty(), "{body}");
+            assert_eq!(
+                extract_rfc_paths(&format!("{body}\n\n[RFC](docs/rfcs/real.md)")),
+                ["docs/rfcs/real.md"],
+                "{body}"
+            );
+        }
+        for body in [
+            "> ```text\n> placeholder\n\n[RFC](docs/rfcs/real.md)",
+            "> ```text\n> placeholder\n[RFC](docs/rfcs/real.md)",
+            "> > ```\n> > placeholder\n> docs/rfcs/real.md",
+            "- ```text\n  placeholder\n\n[RFC](docs/rfcs/real.md)",
+            "- ```text\n  placeholder\n- docs/rfcs/real.md",
+            "1. Example\n\n   ```\n   placeholder\n\ndocs/rfcs/real.md",
+            "    ```\n    placeholder\n\ndocs/rfcs/real.md",
+            "> docs/rfcs/real.md",
+            ">docs/rfcs/real.md",
+            "- a\n\n  docs/rfcs/real.md",
+            "- ```inline``` docs/rfcs/real.md",
+            "- - -\ndocs/rfcs/real.md",
+            "-\n  docs/rfcs/real.md",
+            "-      é docs/rfcs/real.md",
+        ] {
+            assert_eq!(extract_rfc_paths(body), ["docs/rfcs/real.md"], "{body}");
+        }
     }
 }

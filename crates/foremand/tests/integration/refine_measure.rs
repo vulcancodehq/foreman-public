@@ -2444,6 +2444,171 @@ async fn refine_brief_lists_pinned_visual_scenarios_and_designs() {
 }
 
 #[tokio::test]
+async fn refine_brief_resolves_cited_rfcs_at_the_pinned_commit() {
+    const SHARED: &str = "docs/rfcs/2026-01-01-shared.md";
+    const PARENT: &str = "docs/rfcs/2026-01-02-parent.md";
+    const GONE: &str = "docs/rfcs/2026-01-03-gone.md";
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let relation = IssueRelation {
+        parent_or_blocked: 50,
+        child_or_blocker: 60,
+        kind: IssueRelationKind::SubIssue,
+    };
+    let epic_body = |cited: &[&str]| {
+        let cited = cited.join("\n- ");
+        format!("## Background\n- {cited}\n\n## Goal\nShip.\n\n## Done when\n- [ ] Shipped.\n")
+    };
+    let leaf_body = |cited: &str| {
+        VISUAL_ISSUE_BODY.replace("- Existing note.", &format!("- Existing note. {cited}"))
+    };
+    let missing = format!("rfc-path-missing: {GONE}");
+    let unavailable = format!("rfc-lookup-unavailable: {SHARED} (");
+    let tree: &[(&str, &[u8])] = &[("README.md", b"# App"), (SHARED, b"# S"), (PARENT, b"# P")];
+    let no_root: &[(&str, &[u8])] = &[(SHARED, b"# S")];
+    let all: &[&str] = &[SHARED, PARENT];
+    let none: &[&str] = &[];
+    let sha = Some(VISUAL_BASE);
+    for (name, epic_state, epic, leaf, sha, files, paths, warning) in [
+        (
+            "parent only",
+            "open",
+            &[PARENT][..],
+            "",
+            sha,
+            Some(tree),
+            &all[1..],
+            None,
+        ),
+        (
+            "overlap",
+            "open",
+            &[PARENT, SHARED],
+            SHARED,
+            sha,
+            Some(tree),
+            all,
+            None,
+        ),
+        (
+            "closed parent",
+            "closed",
+            &[PARENT],
+            SHARED,
+            sha,
+            Some(tree),
+            all,
+            None,
+        ),
+        (
+            "missing",
+            "open",
+            &[GONE, PARENT],
+            "",
+            sha,
+            Some(tree),
+            &all[1..],
+            Some(&missing),
+        ),
+        (
+            "failed read",
+            "open",
+            none,
+            SHARED,
+            sha,
+            None,
+            none,
+            Some(&unavailable),
+        ),
+        (
+            "unreadable commit",
+            "open",
+            none,
+            SHARED,
+            sha,
+            Some(no_root),
+            none,
+            Some(&unavailable),
+        ),
+        (
+            "no commit",
+            "open",
+            none,
+            SHARED,
+            None,
+            Some(tree),
+            none,
+            Some(&unavailable),
+        ),
+        ("uncited", "open", none, "", sha, Some(tree), none, None),
+    ] {
+        let epic_labels: &[&str] = &["area: core", "priority: p1"];
+        let epic_kind = (Some("Epic"), epic_labels);
+        seed_issue_both(&core, &writer, (50, "Epic"), &epic_body(epic), epic_kind).await;
+        let mut stored = core.store.get_issue("acme/app", 50).await.unwrap().unwrap();
+        stored.state = epic_state.to_owned();
+        core.store.upsert_issue(stored).await.unwrap();
+        seed_draft_issue(&core, &writer, "Task", &leaf_body(leaf)).await;
+        (core.store)
+            .upsert_issue_relation("acme/app", relation)
+            .await
+            .unwrap();
+        let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+        repo.default_sha = sha.map(ToOwned::to_owned);
+        core.store.upsert_repo(repo).await.unwrap();
+        match files {
+            Some(files) => mock_visual_evidence(&writer, files),
+            None => writer.fail_when(|call| matches!(call, RecordedCall::GraphqlQuery(query, _) if query.starts_with("query RefineVisualTree"))),
+        }
+
+        let params = RefineBriefParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            goal: None,
+            force: true,
+            today: None,
+            open_pr: None,
+        };
+        let result = handle_refine_brief(&core, params).await.unwrap();
+        let brief = result.brief.unwrap();
+        assert_eq!(
+            brief.epic.as_ref().map(|epic| epic.number),
+            Some(50),
+            "{name}"
+        );
+        assert_eq!(brief.rfc_paths, paths, "{name}: {:?}", brief.rfc_warnings);
+        assert_eq!(
+            brief.rfc_warnings.len(),
+            usize::from(warning.is_some()),
+            "{name}"
+        );
+        for (found, expected) in brief.rfc_warnings.iter().zip(warning) {
+            assert!(found.starts_with(expected.as_str()), "{name}: {found}");
+        }
+        assert!(brief.template.contains("  reads: []\n"), "{name}");
+        assert!(brief.lane.is_none(), "{name}");
+        let rendered = result.rendered.unwrap();
+        for row in brief.rfc_paths.iter().chain(&brief.rfc_warnings) {
+            assert!(rendered.contains(&format!("\n- {row}\n")), "{name}: {row}");
+        }
+
+        let payload = json!(&brief);
+        validate_command_result("refine-brief-payload", &payload).unwrap();
+        assert_eq!(
+            payload.get("rfc_paths").is_some(),
+            !paths.is_empty(),
+            "{name}"
+        );
+        assert_eq!(
+            payload.get("rfc_warnings").is_some(),
+            warning.is_some(),
+            "{name}"
+        );
+        let read: foreman_protocol::RefineBriefPayload = serde_json::from_value(payload).unwrap();
+        assert_eq!(read, brief, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn design_reports_only_product_owned_scenarios_in_path_order() {
     let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
     seed_visual_apply_issue(&core, &writer).await;

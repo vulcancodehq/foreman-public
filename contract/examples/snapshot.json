@@ -51,7 +51,7 @@
     {
       "number": 2,
       "title": "Sign-in",
-      "body": "## Goal\nPeople can sign in with email.\n",
+      "body": "## Goal\nPeople can sign in with email.\nCanonical RFC: `docs/rfcs/sign-in.md`.\n",
       "type": "Epic",
       "labels": ["area: app"],
       "milestone": null,

@@ -21,6 +21,7 @@ snapshot:
       body: |
         ## Goal
         Show task history and activity.
+        Canonical RFC: `docs/rfcs/task-history.md`.
     - number: 3
       labels: &draft ["area: app", "priority: p2", "spec: draft"]
       blockedBy: [4]

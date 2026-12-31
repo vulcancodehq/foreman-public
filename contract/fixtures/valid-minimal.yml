@@ -23,6 +23,7 @@ snapshot:
       body: |
         ## Goal
         People can sign in with email.
+        Canonical RFC: `docs/rfcs/sign-in.md`.
     - number: 3
       type: Feature
       title: Email sign-in API

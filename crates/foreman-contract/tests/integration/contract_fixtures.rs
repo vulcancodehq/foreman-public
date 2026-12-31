@@ -1,5 +1,5 @@
 //! Contract fixture, schema, and example verification suite.
-//! Exercises all 64 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
+//! Exercises all 65 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
 //! all `contract/examples/*.json`, and every documented rule in `contract/CONTRACT.md`.
 
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ fn lint_warns_about_each_retired_role_setting() {
 }
 
 #[test]
-fn all_64_contract_fixtures_match_expected_findings_and_schema() {
+fn all_65_contract_fixtures_match_expected_findings_and_schema() {
     let fixtures_dir = contract_dir().join("fixtures");
     let mut files: Vec<PathBuf> = fs::read_dir(&fixtures_dir)
         .expect("read contract/fixtures")
@@ -64,8 +64,8 @@ fn all_64_contract_fixtures_match_expected_findings_and_schema() {
     files.sort();
     assert_eq!(
         files.len(),
-        64,
-        "expected exactly 64 YAML fixtures in contract/fixtures"
+        65,
+        "expected exactly 65 YAML fixtures in contract/fixtures"
     );
 
     let loaded: Vec<(String, String)> = files
@@ -135,7 +135,7 @@ fn all_64_contract_fixtures_match_expected_findings_and_schema() {
 
     let elapsed = start.elapsed();
     eprintln!(
-        "64 contract fixtures parsed + schema-validated + linted in {:.2}ms",
+        "65 contract fixtures parsed + schema-validated + linted in {:.2}ms",
         elapsed.as_secs_f64() * 1000.0
     );
 
@@ -364,7 +364,7 @@ serial_resources:
 fn every_rule_is_documented_in_contract_md_with_matching_severity() {
     let contract_md =
         fs::read_to_string(contract_dir().join("CONTRACT.md")).expect("read contract/CONTRACT.md");
-    assert_eq!(RuleId::ALL.len(), 70);
+    assert_eq!(RuleId::ALL.len(), 71);
     for &(rule, severity) in RuleId::ALL {
         let pat = format!(
             r"\| `{}` +\| {} +\|",

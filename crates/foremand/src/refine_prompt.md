@@ -25,7 +25,11 @@ Start from the Draft template: it already names the base, the recorded Choices a
 
 Place new Choices bullets before the issue's first dated `### Decision` subsection. Apply refuses Choices markers appended inside a dated subsection as `choices-after-decision`; keep decision explanations separate from new Choices bullets. Carry recorded decision subsections containing these markers verbatim under the draft’s `## Decisions`, where recorded headings are skipped and existing issue text is preserved; do not move their bullets into ordinary Choices.
 
-Read the epic, siblings, blockers and repository production gates in the brief before designing the leaf. Account for cross-leaf interactions and production-scale effects. Add one top-level `Done-when coverage:` Choices bullet, before every subsection, with one indented row per top-level Done-when item in order (checked and unchecked items both count):
+Read the epic, siblings, blockers and repository production gates in the brief before designing the leaf. Account for cross-leaf interactions and production-scale effects.
+
+When the brief has a `Cited RFCs` section, read every path in `rfc_paths` with `git show <main>:<path>` and check the draft against the RFC's blast radius, sibling and invariant expectations. Investigate each `rfc-path-missing` or `rfc-lookup-unavailable` entry in `rfc_warnings`, and raise an Open question when the missing RFC could change the design. Keep these paths out of `reads` unless the lane depends on the file.
+
+Add one top-level `Done-when coverage:` Choices bullet, before every subsection, with one indented row per top-level Done-when item in order (checked and unchecked items both count):
 
 ```markdown
 - Done-when coverage:

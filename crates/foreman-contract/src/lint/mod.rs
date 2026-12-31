@@ -16,8 +16,8 @@ use strum::IntoStaticStr;
 pub(crate) use self::soft_doc_touches::validate_soft_doc_touches;
 use crate::body::{
     AbsentSection, DecisionProblemRule, DecisionRecord, ForemanBlockProblem, ForemanBlockRead,
-    ForemanLane, QuestionState, amendments, has_amendment_evidence, parse_decisions,
-    prose_dependencies, read_foreman_block, section, task_list_items,
+    ForemanLane, QuestionState, amendments, extract_rfc_paths, has_amendment_evidence,
+    parse_decisions, prose_dependencies, read_foreman_block, section, task_list_items,
 };
 use crate::config::{
     CheckEntry, ConfigError, ForemanConfig, expected_pair_config, parse_config, profile_conflicts,
@@ -138,6 +138,7 @@ define_rules! {
     ParentNotEpic => "parent-not-epic", Warning,
     EpicEmpty => "epic-empty", Warning,
     EpicComplete => "epic-complete", Warning,
+    EpicRfcMissing => "epic-rfc-missing", Warning,
     ParentCompleteUngated => "parent-complete-ungated", Error,
     ProseDependencyDrift => "prose-dependency-drift", Warning,
     MilestoneClosed => "milestone-closed", Error,
@@ -753,6 +754,13 @@ fn hierarchy_rules(issue: &Issue, subject: &str, repo: &str) -> Vec<Finding> {
             RuleId::EpicComplete,
             subject,
             format!("all {} sub-issues are closed", issue.sub_issues.len()),
+        ));
+    }
+    if issue.issue_type.as_deref() == Some("Epic") && extract_rfc_paths(&issue.body).is_empty() {
+        out.push(finding(
+            RuleId::EpicRfcMissing,
+            subject,
+            "open Epic cites no canonical RFC under docs/rfcs/*.md",
         ));
     }
     if issue.issue_type.as_deref() != Some("Epic")

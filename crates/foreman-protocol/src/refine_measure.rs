@@ -287,6 +287,12 @@ pub struct RefineBriefPayload {
     pub blockers: Vec<RefineBlockerSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub production_gates: Option<String>,
+    /// RFCs cited by the issue or its parent that exist at `main`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rfc_paths: Vec<String>,
+    /// Cited RFCs that are absent at `main` or could not be looked up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rfc_warnings: Vec<String>,
     pub main: String,
     #[serde(default)]
     pub lane: Option<Value>,

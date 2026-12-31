@@ -1257,6 +1257,7 @@
             "parent-not-epic",
             "epic-empty",
             "epic-complete",
+            "epic-rfc-missing",
             "parent-complete-ungated",
             "prose-dependency-drift",
             "milestone-closed",
@@ -1824,6 +1825,8 @@
           "items": { "$ref": "#/$defs/refine-brief-blocker" }
         },
         "production_gates": { "type": "string" },
+        "rfc_paths": { "type": "array", "items": { "type": "string" } },
+        "rfc_warnings": { "type": "array", "items": { "type": "string" } },
         "main": { "type": "string" },
         "lane": { "$ref": "#/$defs/json" },
         "changed_files": { "type": "array", "items": { "type": "string" } },

@@ -12,12 +12,12 @@ snapshot:
     - number: 2
       type: Epic
       labels: [area: app]
-      body: "## Goal\ng"
+      body: "## Goal\ng\n\nRFC: docs/rfcs/relations.md"
     - number: 3
       type: Epic
       labels: [area: app]
       subIssues: [{ number: 90, state: CLOSED }]
-      body: "## Goal\ng"
+      body: "## Goal\ng\n\nRFC: docs/rfcs/relations.md"
     - number: 4
       type: Feature
       labels: [area: app]

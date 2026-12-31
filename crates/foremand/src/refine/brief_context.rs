@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use foreman_contract::body::{headings, normalize_lines, section};
+use foreman_contract::body::{extract_rfc_paths, headings, normalize_lines, section};
 use foreman_contract::snapshot::{Issue, IssueRef, IssueState, is_local_blocker};
 use foreman_protocol::{
     IssueRelationKind, RefineBlockerSummary, RefineIssueSummary, TrackerIssueState,
@@ -51,6 +51,14 @@ pub(super) struct IssueFamily {
     pub(super) parent: Option<RefineIssueSummary>,
     pub(super) siblings: Vec<RefineIssueSummary>,
     pub(super) complete: Option<bool>,
+    pub(super) rfc_citations: BTreeSet<String>,
+}
+
+struct ParentEpic {
+    summary: RefineIssueSummary,
+    rfc_citations: Vec<String>,
+    children: Vec<IssueRef>,
+    complete: Option<bool>,
 }
 
 pub(super) async fn issue_family(
@@ -59,19 +67,23 @@ pub(super) async fn issue_family(
     issue: &Issue,
     open_by_num: &HashMap<u64, &Issue>,
 ) -> ForemandResult<IssueFamily> {
+    let mut rfc_citations = BTreeSet::from_iter(extract_rfc_paths(&issue.body));
     let epic_issue = match issue.parent {
-        Some(number) => parent_summary(core, repo, number, open_by_num).await?,
+        Some(number) => parent_epic(core, repo, number, open_by_num).await?,
         None => None,
     };
-    let Some((parent, refs, complete)) = epic_issue else {
+    let Some(epic) = epic_issue else {
         return Ok(IssueFamily {
             parent: None,
             siblings: Vec::new(),
             complete: None,
+            rfc_citations,
         });
     };
+    rfc_citations.extend(epic.rfc_citations);
     let mut siblings = Vec::new();
-    for sibling in refs
+    for sibling in epic
+        .children
         .into_iter()
         .filter(|sibling| sibling.number != issue.number)
     {
@@ -82,24 +94,26 @@ pub(super) async fn issue_family(
         }
     }
     Ok(IssueFamily {
-        parent: Some(parent),
+        parent: Some(epic.summary),
         siblings,
-        complete: (complete == Some(false)).then_some(false),
+        complete: (epic.complete == Some(false)).then_some(false),
+        rfc_citations,
     })
 }
 
-async fn parent_summary(
+async fn parent_epic(
     core: &DaemonCore,
     repo: &str,
     parent_num: u64,
     open_by_num: &HashMap<u64, &Issue>,
-) -> ForemandResult<Option<(RefineIssueSummary, Vec<IssueRef>, Option<bool>)>> {
+) -> ForemandResult<Option<ParentEpic>> {
     if let Some(parent) = open_by_num.get(&parent_num) {
-        return Ok(Some((
-            summarize_snapshot_issue(parent),
-            parent.sub_issues.clone(),
-            parent.hierarchy_complete,
-        )));
+        return Ok(Some(ParentEpic {
+            summary: summarize_snapshot_issue(parent),
+            rfc_citations: extract_rfc_paths(&parent.body),
+            children: parent.sub_issues.clone(),
+            complete: parent.hierarchy_complete,
+        }));
     }
     let Some(parent) = core.store.get_issue(repo, parent_num).await? else {
         return Ok(None);
@@ -120,7 +134,12 @@ async fn parent_summary(
         })
         .collect();
     children.sort_by_key(|r| r.number);
-    Ok(Some((summarize_issue_record(&parent), children, None)))
+    Ok(Some(ParentEpic {
+        summary: summarize_issue_record(&parent),
+        rfc_citations: extract_rfc_paths(&parent.body),
+        children,
+        complete: None,
+    }))
 }
 
 pub(super) async fn issue_blockers(

@@ -19,6 +19,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 11
       labels: &a1
         - "area: app"
@@ -57,6 +58,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 21
       labels: *a1
       body: |
@@ -95,6 +97,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 31
       labels:
         - "area: app"
@@ -145,6 +148,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 41
       labels: *a1
       body: |
@@ -171,6 +175,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 51
       labels: *a1
       body: |
@@ -192,6 +197,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 61
       labels: *a1
       body: |
@@ -231,6 +237,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 71
       labels: &a2
         - "area: app"
@@ -283,6 +290,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 81
       labels:
         - "area: app"
@@ -317,6 +325,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 91
       labels: *a2
       body: |
@@ -338,6 +347,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 101
       labels: *a2
       body: |
@@ -359,6 +369,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 111
       labels: *a2
       body: |
@@ -380,6 +391,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 121
       labels: *a2
       body: |
@@ -398,6 +410,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 131
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -416,6 +429,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 141
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -434,6 +448,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 151
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -452,6 +467,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 161
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -470,6 +486,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 171
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -488,6 +505,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 181
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -506,6 +524,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 191
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -524,6 +543,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 201
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -542,6 +562,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 211
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -560,6 +581,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 221
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -578,6 +600,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 231
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -596,6 +619,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 241
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -614,6 +638,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 251
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -632,6 +657,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 261
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -650,6 +676,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 271
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -668,6 +695,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 281
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -686,6 +714,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 291
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -704,6 +733,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 301
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -722,6 +752,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 311
       labels: ["area: app", "priority: p2", "needs: human"]
       body: |
@@ -752,6 +783,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
     - number: 321
       labels: *a1
       body: |
@@ -825,6 +857,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
         ## Done when
         - [ ] The isolated scenario passes.
         ## Out of scope
@@ -873,6 +906,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
         ## Done when
         - [ ] The isolated scenario passes.
         ## Out of scope
@@ -909,6 +943,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
         ## Done when
         - [ ] The isolated scenario passes.
         ## Out of scope
@@ -934,6 +969,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
         ## Done when
         - [ ] The isolated scenario passes.
         ## Out of scope
@@ -970,6 +1006,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
         ## Done when
         - [ ] The isolated scenario passes.
         ## Out of scope

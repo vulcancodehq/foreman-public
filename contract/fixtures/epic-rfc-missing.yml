@@ -1,0 +1,74 @@
+description: An open Epic cites its canonical RFC outside fenced code; other issues and closed Epics need none.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 2
+      type: Epic
+      labels: [area: app]
+      subIssues: [5]
+      body: |
+        ## Goal
+        Deliver the uncited change.
+    - number: 3
+      type: Epic
+      labels: [area: app]
+      subIssues: [6]
+      body: |
+        ## Goal
+        Deliver the change in [the RFC](./docs/rfcs/example.md#summary).
+    - number: 4
+      type: Epic
+      labels: [area: app]
+      subIssues: [7]
+      body: |
+        ## Goal
+        Deliver the change with only a fenced example.
+        ```text
+        docs/rfcs/example.md
+        ```
+    - number: 5
+      type: Feature
+      parent: 2
+      labels: [area: app, priority: p2, spec: draft]
+      body: &leaf |
+        ## Goal
+        Deliver one part.
+        ## Done when
+        - [ ] The part works.
+        ## Out of scope
+        Other parts.
+        ## Choices made
+        None.
+    - number: 6
+      type: Task
+      parent: 3
+      labels: [area: app, priority: p2, spec: draft]
+      body: *leaf
+    - number: 7
+      type: Bug
+      parent: 4
+      labels: [area: app, priority: p2, spec: draft]
+      body: *leaf
+  goalIssues:
+    - number: 8
+      title: Closed uncited Epic
+      type: Epic
+      state: CLOSED
+      labels: ["area: app"]
+      milestone: null
+      parent: null
+      subIssues: []
+      blockedBy: []
+      body: |
+        ## Goal
+        Deliver the finished change.
+expect:
+  - { rule: epic-rfc-missing, subject: "#2" }
+  - { rule: epic-rfc-missing, subject: "#4" }

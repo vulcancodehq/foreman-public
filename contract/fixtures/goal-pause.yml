@@ -19,6 +19,7 @@ snapshot:
       body: |
         ## Goal
         Deliver the goal.
+        Canonical RFC: `docs/rfcs/paused-goal.md`.
     - number: 3
       title: Draft child
       labels: [area: app, priority: p2, spec: draft]

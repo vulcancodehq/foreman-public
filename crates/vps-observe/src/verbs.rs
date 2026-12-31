@@ -82,7 +82,7 @@ pub(crate) fn answer(
         }
         Request::ForemanEvents { since, target } => {
             let target = host.target(target.as_ref())?;
-            let _slot = stream(Pool::Events, None)?;
+            let _slot = stream(Pool::Events(&target.name), None)?;
             foreman::events(config, target, &mut session, since)
         }
         Request::DockerLogs { container, tail } => {
@@ -97,7 +97,10 @@ pub(crate) fn answer(
         }
         Request::ForemanLogLane { attempt_id, target } => {
             let target = host.target(target.as_ref())?;
-            let _slot = stream(Pool::Lane, Some(Transcript::Lane(&target.name)))?;
+            let _slot = stream(
+                Pool::Lane(&target.name),
+                Some(Transcript::Lane(&target.name)),
+            )?;
             transcript::lane(config, target, &mut session, &attempt_id)
         }
     }

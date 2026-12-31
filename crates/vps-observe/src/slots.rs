@@ -9,6 +9,7 @@ use nix::sys::stat::Mode;
 
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::TargetName;
 
 /// Requests that are being read, and summaries.
 const ADMISSION: &[&str] = &[
@@ -21,32 +22,21 @@ const ADMISSION: &[&str] = &[
     "admission-6",
     "admission-7",
 ];
-const EVENTS: &[&str] = &["foreman-events"];
-const LANE: &[&str] = &["active-lane"];
 const TAILS: &[&str] = &["tail-0", "tail-1", "tail-2", "tail-3"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Pool {
+pub(crate) enum Pool<'a> {
     Admission,
-    Events,
-    Lane,
+    Events(&'a TargetName),
+    Lane(&'a TargetName),
     Tails,
 }
 
-impl Pool {
-    fn names(self) -> &'static [&'static str] {
-        match self {
-            Self::Admission => ADMISSION,
-            Self::Events => EVENTS,
-            Self::Lane => LANE,
-            Self::Tails => TAILS,
-        }
-    }
-
+impl Pool<'_> {
     fn start_interval(self, config: &RuntimeConfig) -> Duration {
         match self {
             Self::Admission => config.limits.admission_interval,
-            Self::Events | Self::Lane | Self::Tails => config.limits.stream_interval,
+            Self::Events(_) | Self::Lane(_) | Self::Tails => config.limits.stream_interval,
         }
     }
 }
@@ -63,15 +53,37 @@ impl Drop for Slot {
 }
 
 /// Takes a free slot whose last start is long enough ago. Never waits.
-pub(crate) fn acquire(config: &RuntimeConfig, pool: Pool) -> Result<Slot, ObserveError> {
+pub(crate) fn acquire(config: &RuntimeConfig, pool: Pool<'_>) -> Result<Slot, ObserveError> {
     let dir = ensure_trusted_runtime_dir(&config.slot_dir, 0o700, None)
         .map_err(|_| ObserveError::SlotsUnavailable)?;
     let interval = pool.start_interval(config);
-    for name in pool.names() {
-        let taken = take(&dir, name, (config.now_ms)(), interval)
-            .map_err(|_| ObserveError::SlotsUnavailable)?;
-        if let Some(slot) = taken {
-            return Ok(slot);
+    let now_ms = (config.now_ms)();
+    let try_slot =
+        |name: &str| take(&dir, name, now_ms, interval).map_err(|_| ObserveError::SlotsUnavailable);
+    match pool {
+        Pool::Admission => {
+            for name in ADMISSION {
+                if let Some(slot) = try_slot(name)? {
+                    return Ok(slot);
+                }
+            }
+        }
+        Pool::Tails => {
+            for name in TAILS {
+                if let Some(slot) = try_slot(name)? {
+                    return Ok(slot);
+                }
+            }
+        }
+        Pool::Events(target) => {
+            if let Some(slot) = try_slot(&format!("foreman-events-{}", target.as_str()))? {
+                return Ok(slot);
+            }
+        }
+        Pool::Lane(target) => {
+            if let Some(slot) = try_slot(&format!("active-lane-{}", target.as_str()))? {
+                return Ok(slot);
+            }
         }
     }
     Err(ObserveError::Busy)

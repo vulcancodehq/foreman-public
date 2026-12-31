@@ -64,16 +64,40 @@ fn a_client_without_a_request_occupies_one_of_eight_admission_slots() {
 }
 
 #[test]
-fn streams_share_six_slots_of_which_two_are_reserved() {
+fn streams_isolate_event_and_lane_slots_per_target_and_share_four_tails() {
     let host = Host::new();
-    host.policy(FULL_POLICY);
+    host.policy(&FULL_POLICY.replace("}", r#","targets":{"second":{"foreman_log_lane":true}}}"#));
     let events = r#"{"verb":"foreman-events"}"#;
+    let second_events = second(events);
     let lane = lane_logs();
+    let second_lane = second(&lane);
     let tails = ["tail-0", "tail-1", "tail-2", "tail-3"];
-    let cases: [(&[&str], &[&str], &[&str]); 3] = [
-        (&["foreman-events"], &[events], &[&lane, UNIT_LOGS]),
-        (&["active-lane"], &[&lane], &[events, UNIT_LOGS]),
-        (&tails, &[UNIT_LOGS, DOCKER_LOGS], &[events, &lane]),
+    let cases: [(&[&str], &[&str], &[&str]); 5] = [
+        (
+            &["foreman-events-prospector"],
+            &[events],
+            &[&second_events, &lane, &second_lane, UNIT_LOGS],
+        ),
+        (
+            &["foreman-events-second"],
+            &[&second_events],
+            &[events, &lane, &second_lane, UNIT_LOGS],
+        ),
+        (
+            &["active-lane-prospector"],
+            &[&lane],
+            &[&second_lane, events, &second_events, UNIT_LOGS],
+        ),
+        (
+            &["active-lane-second"],
+            &[&second_lane],
+            &[&lane, events, &second_events, UNIT_LOGS],
+        ),
+        (
+            &tails,
+            &[UNIT_LOGS, DOCKER_LOGS],
+            &[events, &second_events, &lane, &second_lane],
+        ),
     ];
     for (slots, busy, free) in cases {
         let held: Vec<_> = slots.iter().map(|slot| host.hold(slot)).collect();

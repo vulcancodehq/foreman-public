@@ -126,7 +126,15 @@ fn host_health_is_numeric_and_needs_proc() {
         })
     );
     let guest = &host.answer(&second(request))["guest"];
-    assert_eq!(guest["pids_current"], 3);
+    assert_eq!(
+        guest,
+        &json!({
+            "memory_current_bytes": 1,
+            "memory_max_bytes": null,
+            "cpu_usage_usec": 2,
+            "pids_current": 3,
+        })
+    );
     assert!(host.calls().is_empty());
 }
 

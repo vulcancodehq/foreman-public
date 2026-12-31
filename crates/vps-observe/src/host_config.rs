@@ -32,6 +32,12 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
 #[serde(try_from = "String")]
 pub(crate) struct TargetName(String);
 
+impl TargetName {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<String> for TargetName {
     type Error = &'static str;
 

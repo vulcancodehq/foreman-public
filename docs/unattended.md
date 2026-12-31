@@ -339,7 +339,7 @@ The `foreman_log_*` keys at the top level apply only to `default_target`; no oth
 
 In a `foreman-log-*` answer, a `stdout` record of Claude, Codex or Antigravity has its formatted lines in `display`, each with a `kind` and a `text`, and `null` as `text`. Without `display`, `text` and `event`, it only carried telemetry. Secrets are removed from the whole record before it is formatted.
 
-Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input, produce a summary or read a review or QA transcript. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
+Each target in `host.json` has one event stream slot and one lane log slot, and four more transcript slots are shared across the host by `docker-logs` and `unit-logs`. Eight more requests can wait for input, produce a summary or read a review or QA transcript. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
 
 ## Pane bridge
 
@@ -355,7 +355,7 @@ On an unattended host, the observer account reads through `vps-observe` instead.
 foreman-pane-bridge run --source vps-observe --repo acme/app
 ```
 
-This reads the `default_target` of the host. To show another target, run one more bridge with `--target` and the repository of that target. Each target needs its own `--state-dir`, so that no bridge uses the state or the panes of another:
+This reads the `default_target` of the host. To show another target, run one more bridge with `--target` and the repository of that target. Each target gets its own event and lane log slots in `vps-observe`, and needs its own `--state-dir` so that no bridge uses the state or the panes of another:
 
 ```sh
 foreman-pane-bridge run --source vps-observe --repo acme/e2e --target e2e --state-dir ~/.local/state/foreman-pane-bridge-e2e

@@ -133,12 +133,8 @@ export const PULL_ROUTES: readonly Route[] = [
   {
     method: "GET",
     path: /^pulls\/(\d+)\/files$/,
-    handle: async ({ repository: { pulls, git }, parts: [number] }) => {
-      const { baseRef, headSha } = pulls.get(numberOf(number));
-      const compared = await git.compare(`refs/heads/${baseRef}`, headSha);
-
-      return compared?.files ?? [];
-    },
+    handle: ({ repository, parts: [number] }) =>
+      repository.changedFiles(repository.pulls.get(numberOf(number))),
   },
   {
     method: "GET",

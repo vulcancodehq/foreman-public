@@ -299,6 +299,8 @@ export class Schema {
       headRefOid: pull.headSha,
       baseRefName: pull.baseRef,
       baseRefOid: pull.baseSha,
+      changedFiles: async () =>
+        (await this.#repository.changedFiles(pull)).length,
       headRepository: () => this.repositoryObject(),
       baseRepository: () => this.repositoryObject(),
       author: actorObject(pull.author),

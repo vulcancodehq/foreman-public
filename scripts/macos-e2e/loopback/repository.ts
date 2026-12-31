@@ -1,10 +1,15 @@
-import { BareRepository, type FileChange } from "./bare-repository.ts";
+import {
+  BareRepository,
+  type ChangedFile,
+  type FileChange,
+} from "./bare-repository.ts";
 import { CheckRuns, type CheckPatch } from "./checks.ts";
 import type { Actor } from "./identities.ts";
 import { IssueTracker } from "./issues.ts";
 import {
   HttpError,
   type CheckRun,
+  type Pull,
   type RepositoryEvent,
   type Sequence,
 } from "./model.ts";
@@ -77,6 +82,15 @@ export class FakeRepository {
 
   branch(name: string): Promise<string | null> {
     return this.git.resolve(`refs/heads/${name}`);
+  }
+
+  async changedFiles(pull: Pull): Promise<ChangedFile[]> {
+    const compared = await this.git.compare(
+      `refs/heads/${pull.baseRef}`,
+      pull.headSha,
+    );
+
+    return compared?.files ?? [];
   }
 
   async createBranch(name: string, sha: string, actor: Actor): Promise<void> {

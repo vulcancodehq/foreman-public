@@ -158,3 +158,61 @@ test("the repository catalog serves metadata and active branch rule checks", asy
     .sort((a, b) => a.localeCompare(b));
   assert.deepEqual(contexts, ["CI", "Pair review"]);
 });
+
+test("pull request classification reads changedFiles alongside the changed-file list and head commit", async (t) => {
+  const github = await GithubHarness.start(t);
+  const { id, number, head } = await github.openPull("lane/classify", {
+    "a.txt": "updated\n",
+    "c.txt": "added\n",
+  });
+  const baseVars = { owner: "acme", name: "foreman-e2e-fixture", number };
+  const initial = await github.graphql(
+    "lane_token",
+    `query RelayPullRequest($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) { id headRefOid baseRefName baseRefOid changedFiles }
+        defaultBranchRef { name target { oid } }
+      }
+    }`,
+    baseVars,
+  );
+  assert.deepEqual(initial.errors, []);
+  const expectedPull = {
+    id,
+    headRefOid: head,
+    baseRefName: "main",
+    baseRefOid: github.main,
+    changedFiles: 2,
+  };
+  assert.partialDeepStrictEqual(jsonRecord(initial.data.repository), {
+    pullRequest: expectedPull,
+    defaultBranchRef: { name: "main", target: { oid: github.main } },
+  });
+
+  const { list: files } = await github.api("lane_token", [
+    "GET",
+    `pulls/${String(number)}/files?per_page=100&page=1`,
+  ]);
+  assert.deepEqual(
+    files.map(({ filename }) => filename),
+    ["a.txt", "c.txt"],
+  );
+
+  const recheck = await github.graphql(
+    "lane_token",
+    `query RelayPullRequest($owner: String!, $name: String!, $number: Int!, $head: GitObjectID!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) { id headRefOid baseRefName baseRefOid changedFiles }
+        defaultBranchRef { name target { oid ... on Commit { oid } } }
+        headCommit: object(oid: $head) { oid ... on Commit { oid } }
+      }
+    }`,
+    { ...baseVars, head },
+  );
+  assert.deepEqual(recheck.errors, []);
+  assert.partialDeepStrictEqual(jsonRecord(recheck.data.repository), {
+    pullRequest: expectedPull,
+    defaultBranchRef: { name: "main", target: { oid: github.main } },
+    headCommit: { oid: head },
+  });
+});

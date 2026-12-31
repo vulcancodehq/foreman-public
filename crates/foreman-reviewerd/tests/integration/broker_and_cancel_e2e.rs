@@ -283,6 +283,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
             model: "gpt-6.2-sol".into(),
             effort: ReviewerEffort::High,
         }],
+        workflow_panel: Vec::new(),
         command_backend: HarnessKind::Claude,
         leftover_role_keys: Vec::new(),
         roles_path: tmp.path().join("roles.json"),

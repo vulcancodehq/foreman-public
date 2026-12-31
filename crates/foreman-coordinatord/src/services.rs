@@ -117,6 +117,10 @@ pub struct ReviewerFacts {
     pub model: Option<String>,
     #[serde(default)]
     pub pr_job_allowance: Option<u32>,
+    /// The reviews that a workflow change needs. 0 without an escalated panel, as from an older
+    /// `foreman-reviewerd`.
+    #[serde(default)]
+    pub workflow_panel_tracks: u32,
 }
 
 /// Why a wait for events ended.

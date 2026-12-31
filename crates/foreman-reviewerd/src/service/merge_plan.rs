@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use foreman_contract::evidence::{
@@ -13,20 +14,23 @@ use uuid::Uuid;
 
 use super::lane_auth::{Caller, PullTarget};
 use super::panel_owner::{approved_comparisons, comparison};
+use super::review_panel::TrackVerdicts;
 use super::{ReviewerService, job_status::serialize_result};
 use crate::comparison::{
     ComparisonOutcome, JobComparisonAnchor, PerformanceBlockReason, PerformanceGateInput,
     PerformanceGateOutcome, PrComparisonSnapshot, combined_issues_block_digest,
     evaluate_performance_gate_with_decision,
 };
-use crate::panel_authority::{AggregatePanelState, evaluate_panel};
+use crate::panel_authority::{
+    AggregatePanelState, PanelHeadAnchor, PanelPolicySnapshot, TrackHeadStatus, evaluate_panel,
+};
 use crate::performance::declaration_identity;
 use crate::rpc::{
-    ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_STALE_PR, MergePlanParams,
-    MergePlanResponse, parse_merge_plan_params,
+    ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_ROLES_FILE, ERR_STALE_PR,
+    MergePlanParams, MergePlanResponse, parse_merge_plan_params,
 };
 use crate::store::{
-    JobState, PanelHeadRecord, ReviewRoundRecord, ReviewTrackKey, ReviewVerdict,
+    JobState, PRIMARY_REVIEWER, PanelHeadRecord, ReviewRoundRecord, ReviewTrackKey, ReviewVerdict,
     StoredPerformanceDecision,
 };
 use crate::workspace::DEFAULT_GIT_DIFF_TIMEOUT;
@@ -34,6 +38,15 @@ use crate::workspace::DEFAULT_GIT_DIFF_TIMEOUT;
 /// GitHub lists at most this many commits of a pull request and does not report a cut.
 const GITHUB_PR_COMMITS_CAP: usize = 250;
 const MAX_COMMIT_PATH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Why the required reviewers do not let the requested comparison be merged, the policy that names
+/// them once it is decided, and their verdicts on it.
+#[derive(Default)]
+struct PanelJudgement {
+    refusal: Option<&'static str>,
+    policy: Option<PanelPolicySnapshot>,
+    verdicts: TrackVerdicts,
+}
 
 impl ReviewerService {
     pub(super) async fn handle_merge_plan(
@@ -58,22 +71,19 @@ impl ReviewerService {
             Ok(perf) => perf,
             Err(error) => return RpcResponse::err(id, error),
         };
-        let (latest_round, panel) = match self
-            .panel(&parsed.repo, parsed.pr)
-            .summarize(&self.store, &parsed.head_sha)
-            .await
-        {
-            Ok(r) => r,
+        let judged = match self.judge_panel(&parsed, &slug).await {
+            Ok(judged) => judged,
             Err(e) => return RpcResponse::err(id, RpcError::new(ERR_INTERNAL, e.to_string())),
         };
-        let review_verdict = latest_round.as_ref().map(|round| round.verdict);
-        let refusal = match self
-            .panel_refusal(&parsed, &slug, latest_round.as_ref())
-            .await
-        {
-            Ok(refusal) => refusal,
-            Err(e) => return RpcResponse::err(id, RpcError::new(ERR_INTERNAL, e.to_string())),
-        };
+        let PanelJudgement {
+            refusal,
+            policy,
+            verdicts,
+        } = judged;
+        let panel = self
+            .panel(&parsed.repo, parsed.pr, policy.as_ref())
+            .summarize(&verdicts);
+        let review_verdict = verdicts.get(PRIMARY_REVIEWER).copied();
         let mut reasons: Vec<_> = refusal.map(ToOwned::to_owned).into_iter().collect();
         if let PerformanceGateOutcome::Blocked { reasons: ref pr } = perf {
             reasons.extend(pr.iter().map(|r| format!("performance:{}", r.as_str())));
@@ -321,97 +331,121 @@ impl ReviewerService {
         Ok(perf)
     }
 
-    /// Why the required reviewers do not let this head be merged. A head reviewed before panels were
-    /// recorded is judged by its only reviewer.
-    async fn panel_refusal(
+    /// Judges the requested comparison by the policy in force and by the reviews of that comparison
+    /// alone.
+    async fn judge_panel(
         &self,
         parsed: &MergePlanParams,
         slug: &RepoSlug,
-        latest_round: Option<&ReviewRoundRecord>,
-    ) -> StoreResult<Option<&'static str>> {
-        let Ok(policy) = self.panel_policy() else {
-            return Ok(Some("review-policy-unavailable"));
+    ) -> StoreResult<PanelJudgement> {
+        let token = self.broker.reviewer_token(&parsed.repo).await.ok();
+        let token = token.as_ref().map(|token| &token.token);
+        let requested = requested_comparison(parsed);
+        let (anchor, policy) = match self.policy_of(slug, &requested, token).await {
+            Ok(decided) => decided,
+            Err(failure) => {
+                let refusal = if failure.code == ERR_ROLES_FILE {
+                    "review-policy-unavailable"
+                } else {
+                    "review-comparison-unverified"
+                };
+                return Ok(PanelJudgement {
+                    refusal: Some(refusal),
+                    ..PanelJudgement::default()
+                });
+            }
         };
         let panels = self
             .store
             .panel_heads_for_head(&parsed.repo, parsed.pr, &parsed.head_sha)
             .await?;
-        let record = match <[PanelHeadRecord; 1]>::try_from(panels) {
-            Ok([only]) => only,
-            Err(panels) if panels.is_empty() => {
-                return self.unrecorded_refusal(parsed, slug, latest_round).await;
+        let unrecorded = panels.is_empty();
+        let record = panels.into_iter().find(|panel| panel.anchor == anchor);
+        let (refusal, verdicts) = match record {
+            Some(record) if record.policy.policy_rev != policy.policy_rev => {
+                (Some("review-policy-changed"), TrackVerdicts::new())
             }
-            Err(panels) => match self.requested_panel(parsed, slug, panels).await {
-                Ok(record) => record,
-                Err(refusal) => return Ok(Some(refusal)),
-            },
+            Some(record) => {
+                let statuses = self.store.summarize_panel_tracks(&record.anchor).await?;
+                let refusal = self.record_refusal(parsed, slug, &record, &statuses).await;
+                let verdicts = statuses
+                    .into_iter()
+                    .filter_map(|(id, status)| Some((id, status.verdict()?)))
+                    .collect();
+                (refusal, verdicts)
+            }
+            None if unrecorded && policy.tracks.len() == 1 && !policy.mode.workflow_checklist => {
+                self.judge_unrecorded(parsed, slug, &anchor).await?
+            }
+            None => (Some("review-missing"), TrackVerdicts::new()),
         };
-        if record.policy.policy_rev != policy.policy_rev {
-            return Ok(Some("review-policy-changed"));
-        }
-        let statuses = self.store.summarize_panel_tracks(&record.anchor).await?;
-        let decision = evaluate_panel(&record.policy.tracks, &statuses);
+        Ok(PanelJudgement {
+            refusal,
+            policy: Some(policy),
+            verdicts,
+        })
+    }
+
+    async fn record_refusal(
+        &self,
+        parsed: &MergePlanParams,
+        slug: &RepoSlug,
+        record: &PanelHeadRecord,
+        statuses: &BTreeMap<String, TrackHeadStatus>,
+    ) -> Option<&'static str> {
+        let decision = evaluate_panel(&record.policy.tracks, statuses);
         if let Some(refusal) = decision.merge_plan_refusal() {
-            return Ok(Some(refusal));
+            return Some(refusal);
         }
         if record.published_state != Some(AggregatePanelState::Approved) {
-            return Ok(Some("review-check-unreconciled"));
+            return Some("review-check-unreconciled");
         }
-        let Some(comparisons) = approved_comparisons(&record, &statuses) else {
-            return Ok(Some("review-pending"));
+        let Some(comparisons) = approved_comparisons(record, statuses) else {
+            return Some("review-pending");
         };
         for (base_sha, base_ref_name) in comparisons {
             let approved = comparison(&record.anchor, base_sha, base_ref_name);
             let refusal = self.comparison_refusal(parsed, slug, approved).await;
             if refusal.is_some() {
-                return Ok(refusal);
+                return refusal;
             }
         }
-        Ok(None)
+        None
     }
 
-    /// The panel of the requested comparison, when the head was compared with several bases.
-    async fn requested_panel(
+    /// Judges an ordinary head that was reviewed before panels were recorded by its only reviewer. A
+    /// newer job that has not created its panel yet, or that failed before it could, refuses.
+    async fn judge_unrecorded(
         &self,
         parsed: &MergePlanParams,
         slug: &RepoSlug,
-        panels: Vec<PanelHeadRecord>,
-    ) -> Result<PanelHeadRecord, &'static str> {
-        let token = self.broker.reviewer_token(&parsed.repo).await.ok();
-        let token = token.as_ref().map(|token| &token.token);
-        let merge_base = self
-            .merge_base(slug, &requested_comparison(parsed), token)
-            .await
-            .map_err(|_| "review-comparison-unverified")?;
-        panels
-            .into_iter()
-            .find(|panel| Some(&panel.anchor.merge_base_sha) == merge_base.as_ref())
-            .ok_or("review-missing")
-    }
-
-    /// Judges a head without a panel by its only reviewer. A newer job that has not created its panel
-    /// yet, or that failed before it could, refuses.
-    async fn unrecorded_refusal(
-        &self,
-        parsed: &MergePlanParams,
-        slug: &RepoSlug,
-        latest_round: Option<&ReviewRoundRecord>,
-    ) -> StoreResult<Option<&'static str>> {
-        if !self.config.secondary_panel.is_empty() {
-            return Ok(Some("review-missing"));
-        }
+        anchor: &PanelHeadAnchor,
+    ) -> StoreResult<(Option<&'static str>, TrackVerdicts)> {
         let primary = ReviewTrackKey::primary(&parsed.repo, parsed.pr);
         let newest = self
             .store
             .latest_job_state_for_head(primary, &parsed.head_sha)
             .await?;
-        Ok(match newest {
+        let latest = self
+            .store
+            .latest_round_for_head(primary, &parsed.head_sha)
+            .await?;
+        let refusal = match newest {
             Some(state) if !state.is_terminal() => Some("review-pending"),
             Some(JobState::Completed) | None => {
-                self.review_refusal(parsed, slug, latest_round).await
+                self.review_refusal(parsed, slug, latest.as_ref()).await
             }
             Some(_) => Some("review-failed-closed"),
-        })
+        };
+        let verdicts = latest
+            .filter(|round| {
+                let reviewed = &round.merge_base_sha;
+                reviewed.eq_ignore_ascii_case(&anchor.merge_base_sha)
+            })
+            .map(|round| (PRIMARY_REVIEWER.to_owned(), round.verdict))
+            .into_iter()
+            .collect();
+        Ok((refusal, verdicts))
     }
 
     async fn review_refusal(

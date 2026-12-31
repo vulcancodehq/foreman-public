@@ -1555,6 +1555,10 @@ fn an_unsafe_host_or_goal_never_starts() {
         ("too many reviews", |world| {
             world.facts().reviewer = json!({"model": "gpt-6.3-astra", "pr_job_allowance": 5});
         }),
+        ("too few reviews for a workflow change", |world| {
+            world.facts().reviewer["pr_job_allowance"] = json!(2);
+            world.facts().reviewer["workflow_panel_tracks"] = json!(3);
+        }),
         ("interlock", |world| {
             std::fs::write(world.config().interlock(), "").unwrap();
         }),
@@ -1563,6 +1567,11 @@ fn an_unsafe_host_or_goal_never_starts() {
         assert!(!refused(&world), "{name}");
         break_it(&world);
         assert!(refused(&world), "{name}");
+    }
+    for tracks in [0, 4] {
+        let world = World::new();
+        world.facts().reviewer["workflow_panel_tracks"] = json!(tracks);
+        assert!(!refused(&world), "{tracks} workflow reviews");
     }
 
     let valid = json!({

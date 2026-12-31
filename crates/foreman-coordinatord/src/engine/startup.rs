@@ -85,7 +85,12 @@ impl Engine {
 
     async fn require_review_allowance(&self) -> CoordResult<()> {
         let max = self.config.budgets.max_review_rounds;
-        match self.services.reviewer().await?.pr_job_allowance {
+        let facts = self.services.reviewer().await?;
+        let tracks = facts.workflow_panel_tracks;
+        match facts.pr_job_allowance {
+            Some(allowance) if allowance < tracks => refuse(format!(
+                "foreman-reviewerd allows {allowance} jobs per pull request, but its workflow_panel requires {tracks} reviews; raise pr_job_allowance"
+            )),
             Some(allowance) if allowance <= max => Ok(()),
             Some(allowance) => refuse(format!(
                 "foreman-reviewerd allows {allowance} jobs per pull request, above max_review_rounds {max}"

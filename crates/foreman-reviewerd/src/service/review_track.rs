@@ -96,6 +96,7 @@ pub(super) struct PreparedReview {
     pub anchor: JobComparisonAnchor,
     pub token: SecretString,
     pub labels: Vec<String>,
+    pub workflow_checklist: bool,
 }
 
 pub(super) struct ReviewMaterials<'a> {
@@ -105,6 +106,16 @@ pub(super) struct ReviewMaterials<'a> {
     pub tracked_files: Option<TrackedFiles>,
     pub credentials: HashMap<String, SecretString>,
     pub performance: Option<&'a PerformanceCapture>,
+}
+
+impl ReviewMaterials<'_> {
+    pub(super) fn prompt_context(&self) -> PromptContext<'_> {
+        PromptContext {
+            context: self.context,
+            performance: self.performance.map(PerformanceCapture::prompt),
+            workflow_checklist: self.prepared.workflow_checklist,
+        }
+    }
 }
 
 fn assess(
@@ -201,7 +212,7 @@ impl ReviewRun<'_> {
         self.svc
             .mark_running(run, &anchor, &anchor.base_sha)
             .await?;
-        self.start_check_run(run, &anchor).await?;
+        let workflow_checklist = self.start_check_run(run, &anchor).await?;
         let history = self
             .svc
             .store
@@ -214,14 +225,16 @@ impl ReviewRun<'_> {
             anchor,
             token,
             labels,
+            workflow_checklist,
         })
     }
 
+    /// Returns whether the comparison needs the workflow checklist.
     async fn start_check_run(
         &self,
         run: &JobRun,
         anchor: &JobComparisonAnchor,
-    ) -> Result<(), JobFailure> {
+    ) -> Result<bool, JobFailure> {
         let (svc, params, job) = (self.svc, self.params, self.job);
         let job_id = &job.job_id;
         let cause = CheckCause {
@@ -237,8 +250,12 @@ impl ReviewRun<'_> {
             ),
         };
         let panel = anchor.panel(&params.repo, params.pr);
-        let Some(id) = svc.ensure_panel_check_started(&panel, &cause).await? else {
-            return Ok(());
+        let (policy, check) = svc
+            .ensure_panel_check_started(&panel, self.track.key.reviewer_id, &cause)
+            .await?;
+        let workflow_checklist = policy.mode.workflow_checklist;
+        let Some(id) = check else {
+            return Ok(workflow_checklist);
         };
         let _ = run.check_run_id.set(id);
         let recorded = svc
@@ -248,7 +265,7 @@ impl ReviewRun<'_> {
         if !matches!(recorded, Ok(true)) {
             tracing::warn!(%job_id, check_run_id = id, ?recorded, "could not record the Pair review check");
         }
-        Ok(())
+        Ok(workflow_checklist)
     }
 
     pub(super) async fn task<'a>(
@@ -614,10 +631,7 @@ impl ReviewRun<'_> {
         let prompt = build_review_prompt(
             (self.params, self.job.round),
             &setup.anchor,
-            PromptContext {
-                context: inputs.context,
-                performance: inputs.performance.map(PerformanceCapture::prompt),
-            },
+            inputs.prompt_context(),
             inputs.task,
             concern,
         )
@@ -892,6 +906,7 @@ mod tests {
             history: LoopHistory::default(),
             token: SecretString::from(""),
             labels: Vec::new(),
+            workflow_checklist: false,
         }
     }
 

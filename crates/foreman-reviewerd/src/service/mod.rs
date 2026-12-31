@@ -368,6 +368,7 @@ impl ReviewerService {
                 },
                 "leftover_role_keys": self.config.leftover_role_keys,
                 "active_jobs": active,
+                "workflow_panel_tracks": self.config.workflow_panel_tracks(),
                 "pr_job_allowance": self.config.pr_job_allowance,
                 "pr_track_job_allowance": self.config.pr_track_job_allowance,
                 "max_concurrent_per_repo": self.config.max_concurrent_per_repo,

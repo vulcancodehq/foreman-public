@@ -1,5 +1,5 @@
-use foreman_protocol::HarnessKind;
 use foreman_protocol::observability::CaptureStatus;
+use foreman_protocol::{ERR_INVALID_PARAMS, HarnessKind};
 use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt};
 use foreman_store::{StoreError, StoreResult, u64_to_sql};
 use rusqlite::{Connection, Row, params};
@@ -61,7 +61,8 @@ impl TrackInDb {
     }
 
     /// Refuses another job once the jobs of every loop spent what the pull request may start, or what
-    /// this reviewer may start on it.
+    /// this reviewer may start on it. A job refused because its comparison does not require the reviewer
+    /// spends nothing.
     fn allowance_refusal<T>(
         &self,
         conn: &Connection,
@@ -73,8 +74,13 @@ impl TrackInDb {
         let (all, own) = query_opt(
             conn,
             "SELECT COUNT(*), COALESCE(SUM(reviewer_id = ?3), 0) FROM review_jobs
-             WHERE repo = ?1 AND pr_number = ?2",
-            self.params(),
+             WHERE repo = ?1 AND pr_number = ?2 AND error_code IS NOT ?4",
+            (
+                &self.repo,
+                self.pr_number,
+                &self.reviewer_id,
+                ERR_INVALID_PARAMS,
+            ),
             |row| Ok((row.get_u32(0, "spent")?, row.get_u32(1, "spent")?)),
         )?
         .unwrap_or_default();

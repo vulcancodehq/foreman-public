@@ -11,7 +11,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::{ReviewMode, ReviewerEffort, ReviewerProfile};
+use crate::prompt::WORKFLOW_CHECKLIST;
 use crate::split::Concern;
+use crate::store::ReviewVerdict;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequiredTrackSpec {
@@ -40,11 +42,14 @@ pub struct PanelModePolicy {
     /// The concerns that every approval must have reviewed separately. Only a split review does that,
     /// so this is empty unless the policy always splits.
     pub required_concerns: Vec<String>,
+    /// The comparison changes workflow files, so every review gets the workflow checklist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_checklist: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelPolicySnapshot {
-    /// Changes whenever a required track or how reviews run changes.
+    /// Changes whenever a required track, how reviews run or an applied checklist changes.
     pub policy_rev: String,
     pub tracks: Vec<RequiredTrackSpec>,
     pub mode: PanelModePolicy,
@@ -83,9 +88,36 @@ impl PanelPolicySnapshot {
                 review_mode,
                 split_min_lines,
                 required_concerns,
+                workflow_checklist: false,
             },
         }
     }
+
+    pub fn requires(&self, reviewer_id: &str) -> bool {
+        let mut tracks = self.tracks.iter();
+        tracks.any(|track| track.reviewer_id == reviewer_id)
+    }
+
+    pub fn with_workflow_checklist(mut self) -> Self {
+        let canonical = json!([self.policy_rev, WORKFLOW_CHECKLIST]).to_string();
+        self.policy_rev = HEXLOWER.encode(&Sha256::digest(canonical));
+        self.mode.workflow_checklist = true;
+        self
+    }
+}
+
+/// Whether any path is under `.github/workflows` or is `.github/foreman.yml`, in any letter case.
+pub fn touches_workflow_policy_files(paths: &[String]) -> bool {
+    paths.iter().any(|path| {
+        let path = path.to_ascii_lowercase();
+        let mut segments = path.split('/').filter(|part| !matches!(*part, "" | "."));
+        segments.next() == Some(".github")
+            && match segments.next() {
+                Some("workflows") => true,
+                Some("foreman.yml") => segments.next().is_none(),
+                _ => false,
+            }
+    })
 }
 
 /// The comparison that a panel reviews. An approval of another head or merge base never counts.
@@ -120,6 +152,18 @@ pub enum TrackHeadStatus {
         job_id: String,
         error_code: Option<String>,
     },
+}
+
+impl TrackHeadStatus {
+    /// The verdict of a review that still counts.
+    pub const fn verdict(&self) -> Option<ReviewVerdict> {
+        match self {
+            Self::Approved { .. } => Some(ReviewVerdict::Approve),
+            Self::ChangesRequested { .. } => Some(ReviewVerdict::RequestChanges),
+            Self::CommentOnly { .. } => Some(ReviewVerdict::Comment),
+            Self::Missing | Self::Active { .. } | Self::Failed { .. } => None,
+        }
+    }
 }
 
 wire_enum!(
@@ -245,7 +289,10 @@ mod tests {
         let split = PanelPolicySnapshot::from_profiles(&primary, &[], ReviewMode::Split, lines);
         let concerns = ["correctness", "compatibility"];
         assert_eq!(split.mode.required_concerns, concerns);
+        let checked = panel.clone().with_workflow_checklist();
+        assert_eq!(checked.tracks, panel.tracks);
         let revisions = HashSet::from([
+            checked.policy_rev,
             panel.policy_rev,
             policy(&[profile("a")]).policy_rev,
             policy(&[]).policy_rev,
@@ -253,7 +300,28 @@ mod tests {
             PanelPolicySnapshot::from_profiles(&primary, &[], ReviewMode::Auto, None).policy_rev,
             PanelPolicySnapshot::from_profiles(&stronger, &[], ReviewMode::Auto, lines).policy_rev,
         ]);
-        assert_eq!(revisions.len(), 6);
+        assert_eq!(revisions.len(), 7);
+    }
+
+    #[test]
+    fn only_workflow_files_and_the_foreman_configuration_are_workflow_policy_files() {
+        for (path, expected) in [
+            (".github/workflows/ci.yml", true),
+            (".github/workflows/nested/notes.md", true),
+            (".github/workflows", true),
+            (".GitHub/Workflows/CI.YML", true),
+            ("./.github//foreman.yml", true),
+            (".github/Foreman.yml", true),
+            (".github/foreman.yml/other", false),
+            (".github/dependabot.yml", false),
+            (".github/workflows-old/ci.yml", false),
+            ("docs/.github/workflows/ci.yml", false),
+            ("src/main.rs", false),
+        ] {
+            let paths = ["README.md".to_owned(), path.to_owned()];
+            assert_eq!(touches_workflow_policy_files(&paths), expected, "{path}");
+        }
+        assert!(!touches_workflow_policy_files(&[]));
     }
 
     #[test]

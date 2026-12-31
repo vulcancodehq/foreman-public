@@ -84,6 +84,9 @@ impl ReviewerService {
                 Ok(selection) => selection,
                 Err(err) => return RpcResponse::err(id, err),
             };
+        if let Err(err) = self.require_eligible(&slug, key).await {
+            return RpcResponse::err(id, err);
+        }
         let facts = self.admission_facts(&profile, (parsed.corr_issue, parsed.corr_attempt_id));
         let permits = match self.try_acquire_job_permits(&parsed.repo) {
             Ok(p) => p,
@@ -174,7 +177,8 @@ impl ReviewerService {
             return Err(JobFailure::stale(format_stale_reason(params.pr, &reason)));
         }
         self.mark_running(run, &anchor, &current_base).await?;
-        self.require_panel(&anchor.panel(&params.repo, params.pr))
+        let reviewer_id = discussion.track.key.reviewer_id;
+        self.require_panel(&anchor.panel(&params.repo, params.pr), reviewer_id)
             .await?;
         Ok(DiscussionWorkspace {
             workspace,
@@ -401,7 +405,7 @@ impl ReviewerService {
             return RpcResponse::err(id, err);
         }
         let key = match self
-            .panel(&parsed.repo, parsed.pr)
+            .panel(&parsed.repo, parsed.pr, None)
             .select_key(parsed.reviewer_id.as_deref())
         {
             Ok(key) => key,

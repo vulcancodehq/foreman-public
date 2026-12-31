@@ -5,7 +5,6 @@ use std::sync::Arc;
 use foreman_protocol::events::DiffGrowth;
 use foreman_protocol::observability::ReviewPhase;
 use foreman_protocol::{RpcError, RpcResponse};
-use foreman_store::StoreResult;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -23,8 +22,9 @@ use crate::config::ReviewerProfile;
 use crate::context::{ReviewContext, clip_middle};
 use crate::decision::{LoopLimits, LoopStopCause, after_review};
 use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, settle_review};
+use crate::panel_authority::PanelPolicySnapshot;
 use crate::performance::{self, CaptureEnvironment, CaptureInterrupted, PerformanceCapture};
-use crate::prompt::{PromptContext, ReviewTask, build_verification_prompt};
+use crate::prompt::{ReviewTask, build_verification_prompt};
 use crate::rpc::{
     ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INCOMPLETE_REVIEW,
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary,
@@ -33,16 +33,25 @@ use crate::rpc::{
 use crate::split::{self, Concern, ReviewStrategy};
 use crate::store::{
     AdmitOutcome, JobPayload, JobState, PRIMARY_REVIEWER, PendingReply, ReviewAdmission,
-    ReviewRoundRecord, ReviewScope, ReviewTrackKey, ReviewVerdict, ReviewerStore,
-    VerifiedCandidate,
+    ReviewScope, ReviewTrackKey, ReviewVerdict, VerifiedCandidate,
 };
 use crate::workspace::DiffSummary;
 
 const SPLIT_FAILURE_DETAIL_BYTES: usize = 4 * 1024;
 
 impl ReviewerService {
-    pub(super) fn panel<'a>(&'a self, repo: &'a str, pr: u64) -> ReviewPanel<'a> {
-        ReviewPanel::new(&self.config.secondary_panel, repo, pr)
+    /// The tracks of `policy`, or of every configured reviewer while it is undecided.
+    pub(super) fn panel<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+        policy: Option<&PanelPolicySnapshot>,
+    ) -> ReviewPanel<'a> {
+        let secondaries = self
+            .config
+            .all_secondaries()
+            .filter(|profile| policy.is_none_or(|policy| policy.requires(&profile.reviewer_id)));
+        ReviewPanel::new(secondaries, repo, pr)
     }
 
     pub(super) fn select_job_reviewer<'a>(
@@ -51,11 +60,10 @@ impl ReviewerService {
         pr: u64,
         reviewer_id: Option<&str>,
     ) -> Result<(ReviewTrackKey<'a>, ReviewerProfile), RpcError> {
-        let key = self.panel(repo, pr).select_key(reviewer_id)?;
+        let key = self.panel(repo, pr, None).select_key(reviewer_id)?;
         let secondary = self
             .config
-            .secondary_panel
-            .iter()
+            .all_secondaries()
             .find(|profile| profile.reviewer_id == key.reviewer_id);
         let profile = self
             .config
@@ -96,6 +104,9 @@ impl ReviewerService {
                 Ok(selection) => selection,
                 Err(err) => return RpcResponse::err(id, err),
             };
+        if let Err(err) = self.require_eligible(&slug, key).await {
+            return RpcResponse::err(id, err);
+        }
         let facts = self.admission_facts(&profile, (parsed.corr_issue, parsed.corr_attempt_id));
         let permits = match self.try_acquire_job_permits(&parsed.repo) {
             Ok(p) => p,
@@ -142,11 +153,11 @@ pub(super) struct ReviewPanel<'a> {
 }
 
 impl<'a> ReviewPanel<'a> {
-    fn new(secondary: &'a [ReviewerProfile], repo: &'a str, pr: u64) -> Self {
+    fn new(secondaries: impl Iterator<Item = &'a ReviewerProfile>, repo: &'a str, pr: u64) -> Self {
         let primary = ReviewTrackKey::primary(repo, pr);
         Self {
             tracks: std::iter::once(primary)
-                .chain(secondary.iter().map(|profile| ReviewTrackKey {
+                .chain(secondaries.map(|profile| ReviewTrackKey {
                     reviewer_id: &profile.reviewer_id,
                     ..primary
                 }))
@@ -171,33 +182,27 @@ impl<'a> ReviewPanel<'a> {
             })
     }
 
-    pub(super) async fn summarize(
-        &self,
-        store: &ReviewerStore,
-        head: &str,
-    ) -> StoreResult<(Option<ReviewRoundRecord>, Option<ReviewPanelSummary>)> {
-        let mut primary = None;
-        let mut tracks = Vec::with_capacity(self.tracks.len());
-        for &key in &self.tracks {
-            let round = store.latest_round_for_head(key, head).await?;
-            tracks.push(ReviewTrackSummary {
+    pub(super) fn summarize(&self, verdicts: &TrackVerdicts) -> Option<ReviewPanelSummary> {
+        let tracks: Vec<_> = self
+            .tracks
+            .iter()
+            .map(|key| ReviewTrackSummary {
                 reviewer_id: key.reviewer_id.to_owned(),
-                verdict: round.as_ref().map(|round| round.verdict),
-            });
-            if key.reviewer_id == PRIMARY_REVIEWER {
-                primary = round;
-            }
-        }
-        let panel = (tracks.len() > 1).then(|| ReviewPanelSummary {
+                verdict: verdicts.get(key.reviewer_id).copied(),
+            })
+            .collect();
+        (tracks.len() > 1).then(|| ReviewPanelSummary {
             approvals: tracks
                 .iter()
                 .filter(|track| track.verdict == Some(ReviewVerdict::Approve))
                 .count(),
             tracks,
-        });
-        Ok((primary, panel))
+        })
     }
 }
+
+/// The verdict of each reviewer whose review counts for a comparison.
+pub(super) type TrackVerdicts = BTreeMap<String, ReviewVerdict>;
 
 pub(super) struct PanelResult {
     pub(super) summary: String,
@@ -515,10 +520,7 @@ impl ReviewRun<'_> {
         let prompt = build_verification_prompt(
             params,
             &setup.anchor,
-            PromptContext {
-                context: inputs.context,
-                performance: inputs.performance.map(PerformanceCapture::prompt),
-            },
+            inputs.prompt_context(),
             diff,
             candidates,
         )

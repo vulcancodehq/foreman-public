@@ -73,6 +73,9 @@ pub struct PairConfigLayer {
     pub effort: Option<ReviewerEffort>,
     #[serde(default)]
     pub panel: Vec<ReviewerProfile>,
+    /// Replaces `panel` for a pull request that changes workflow files. Empty: `panel` applies.
+    #[serde(default)]
+    pub workflow_panel: Vec<ReviewerProfile>,
     #[serde(default)]
     pub max_rounds: Option<u32>,
     #[serde(default)]
@@ -190,6 +193,7 @@ pub enum ReviewerConfigError {
 #[derive(Debug, Clone)]
 pub struct ReviewerConfig {
     pub secondary_panel: Vec<ReviewerProfile>,
+    pub workflow_panel: Vec<ReviewerProfile>,
     pub command_backend: HarnessKind,
     pub leftover_role_keys: Vec<LeftoverRoleKey>,
     pub roles_path: PathBuf,
@@ -327,6 +331,7 @@ impl ReviewerConfig {
             .unwrap_or(8);
         Ok(Self {
             secondary_panel: sys.panel,
+            workflow_panel: sys.workflow_panel,
             command_backend: sys.backend.unwrap_or(HarnessKind::Codex),
             leftover_role_keys: Vec::new(),
             roles_path: reviewer_home.join("roles.json"),
@@ -373,6 +378,32 @@ impl ReviewerConfig {
         })
     }
 
+    /// The secondary reviewers that a comparison requires.
+    pub(crate) fn required_secondaries(&self, workflow_files: bool) -> &[ReviewerProfile] {
+        if workflow_files && !self.workflow_panel.is_empty() {
+            &self.workflow_panel
+        } else {
+            &self.secondary_panel
+        }
+    }
+
+    /// The secondary reviewers that any comparison can require, each once.
+    pub(crate) fn all_secondaries(&self) -> impl Iterator<Item = &ReviewerProfile> {
+        let workflow_only = self
+            .workflow_panel
+            .iter()
+            .filter(|profile| !self.secondary_panel.contains(profile));
+        self.secondary_panel.iter().chain(workflow_only)
+    }
+
+    /// The reviews that a pull request with workflow files needs, or 0 without a `workflow_panel`.
+    pub(crate) fn workflow_panel_tracks(&self) -> usize {
+        match self.workflow_panel.len() {
+            0 => 0,
+            secondaries => secondaries + 1,
+        }
+    }
+
     pub(crate) fn select_reviewer(
         &self,
         secondary: Option<&ReviewerProfile>,
@@ -407,16 +438,28 @@ impl ReviewerConfig {
     }
 
     pub fn validate(self) -> Result<Self, ReviewerConfigError> {
-        let mut ids = HashSet::from([PRIMARY_REVIEWER]);
-        for profile in &self.secondary_panel {
-            let id = profile.reviewer_id.as_str();
-            if !foreman_protocol::validate_id(id) || !ids.insert(id) {
-                return Err(ReviewerConfigError::Invalid(format!(
-                    "invalid or duplicate reviewer ID {id:?}"
-                )));
+        for panel in [&self.secondary_panel, &self.workflow_panel] {
+            let mut ids = HashSet::from([PRIMARY_REVIEWER]);
+            for profile in panel {
+                let id = profile.reviewer_id.as_str();
+                if !foreman_protocol::validate_id(id) || !ids.insert(id) {
+                    return Err(ReviewerConfigError::Invalid(format!(
+                        "invalid or duplicate reviewer ID {id:?}"
+                    )));
+                }
+                validate_backend_model_effort(profile.backend, &profile.model, profile.effort)
+                    .map_err(ReviewerConfigError::Invalid)?;
             }
-            validate_backend_model_effort(profile.backend, &profile.model, profile.effort)
-                .map_err(ReviewerConfigError::Invalid)?;
+        }
+        let mut ids = HashSet::new();
+        if let Some(profile) = self
+            .all_secondaries()
+            .find(|profile| !ids.insert(&profile.reviewer_id))
+        {
+            return Err(ReviewerConfigError::Invalid(format!(
+                "reviewer ID {:?} has different profiles in panel and workflow_panel",
+                profile.reviewer_id
+            )));
         }
         if self.max_rounds == 0
             || self.max_exchanges == 0
@@ -593,27 +636,64 @@ mod tests {
             &["bad id"],
             &[PRIMARY_REVIEWER],
         ] {
-            let config = ReviewerConfig::from_layers(
-                PairConfigLayer {
-                    panel: ids
-                        .iter()
-                        .map(|id| ReviewerProfile {
-                            reviewer_id: (*id).into(),
-                            backend: HarnessKind::Codex,
-                            model: "gpt-6.2-sol".into(),
-                            effort: ReviewerEffort::High,
-                        })
-                        .collect(),
-                    ..PairConfigLayer::default()
-                },
-                None,
-                Path::new("/reviewer"),
-            );
-            assert!(
-                matches!(config, Err(ReviewerConfigError::Invalid(_))),
-                "{ids:?}"
-            );
+            let panel: Vec<_> = ids.iter().map(|id| codex_profile(id)).collect();
+            for (panel, workflow_panel) in [(panel.clone(), vec![]), (vec![], panel)] {
+                let config = with_panels(panel, workflow_panel);
+                assert!(
+                    matches!(config, Err(ReviewerConfigError::Invalid(_))),
+                    "{ids:?}"
+                );
+            }
         }
+    }
+
+    fn codex_profile(id: &str) -> ReviewerProfile {
+        ReviewerProfile {
+            reviewer_id: id.into(),
+            backend: HarnessKind::Codex,
+            model: "gpt-6.2-sol".into(),
+            effort: ReviewerEffort::High,
+        }
+    }
+
+    fn with_panels(
+        panel: Vec<ReviewerProfile>,
+        workflow_panel: Vec<ReviewerProfile>,
+    ) -> Result<ReviewerConfig, ReviewerConfigError> {
+        let system = PairConfigLayer {
+            panel,
+            workflow_panel,
+            ..PairConfigLayer::default()
+        };
+        ReviewerConfig::from_layers(system, None, Path::new("/reviewer"))
+    }
+
+    #[test]
+    fn a_reviewer_in_both_panels_has_one_profile() {
+        let [shared, extra] = ["shared", "extra"].map(codex_profile);
+        let both = vec![shared.clone(), extra.clone()];
+        let config = with_panels(vec![shared.clone()], both.clone()).unwrap();
+        assert!(config.all_secondaries().eq(&both));
+        assert_eq!(
+            config.required_secondaries(false),
+            std::slice::from_ref(&shared)
+        );
+        assert_eq!(config.required_secondaries(true), both);
+        assert_eq!(config.workflow_panel_tracks(), 3);
+
+        let unset = with_panels(vec![shared.clone()], vec![]).unwrap();
+        assert_eq!(
+            unset.required_secondaries(true),
+            std::slice::from_ref(&shared)
+        );
+        assert_eq!(unset.workflow_panel_tracks(), 0);
+
+        let weaker = ReviewerProfile {
+            effort: ReviewerEffort::Low,
+            ..shared.clone()
+        };
+        let refused = with_panels(vec![shared], vec![weaker]);
+        assert!(matches!(refused, Err(ReviewerConfigError::Invalid(_))));
     }
 
     #[test]
@@ -731,6 +811,7 @@ mod tests {
             &limit(3),
             r#"{"bloat_hand_back_lines":50}"#,
             r#"{"auto_split_risk_floors":false}"#,
+            r#"{"workflow_panel":[]}"#,
         ] {
             let refused = load("{}", user);
             assert!(matches!(refused, Err(ReviewerConfigError::Json { .. })));

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use foreman_git::{ConflictCandidate, RepoSlug};
 use foreman_github::GitHubError;
+use foreman_protocol::RpcError;
 use foreman_store::StoreResult;
 use secrecy::SecretString;
 
@@ -17,13 +18,18 @@ use super::github_ops::{
 use super::job_lifecycle::{JobFailure, store_failed};
 use super::review_track::workspace_failed;
 use crate::comparison::{JobComparisonAnchor, PrComparisonSnapshot};
-use crate::config::RolesFileIssue;
 use crate::panel_authority::{
     AggregateDecision, PanelHeadAnchor, PanelPolicySnapshot, TrackHeadStatus,
+    touches_workflow_policy_files,
 };
 use crate::performance::{MARKER_OVERFLOW_PREFIX, escape_check_note};
-use crate::rpc::{ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_ROLES_FILE};
-use crate::store::{JobKind, JobState, PanelHeadRecord, ReviewJobRecord};
+use crate::rpc::{
+    ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_ROLES_FILE,
+    ERR_WORKSPACE_ERROR,
+};
+use crate::store::{
+    JobKind, JobState, PRIMARY_REVIEWER, PanelHeadRecord, ReviewJobRecord, ReviewTrackKey,
+};
 
 /// Startup waits this long for one check before it leaves the check to the next job or restart.
 const RECOVERY_WAIT: Duration = Duration::from_secs(10);
@@ -54,13 +60,46 @@ impl JobComparisonAnchor {
 }
 
 impl ReviewerService {
-    pub(super) fn panel_policy(&self) -> Result<PanelPolicySnapshot, RolesFileIssue> {
-        Ok(PanelPolicySnapshot::from_profiles(
-            &self.config.select_reviewer(None)?,
-            &self.config.secondary_panel,
-            self.config.review_mode,
-            self.config.split_min_lines,
-        ))
+    /// What the comparison requires under the policy in force. It fails while the changed files that
+    /// select a configured `workflow_panel` are not all known.
+    pub(super) async fn comparison_policy(
+        &self,
+        anchor: &PanelHeadAnchor,
+        token: Option<&SecretString>,
+    ) -> Result<PanelPolicySnapshot, JobFailure> {
+        let config = &self.config;
+        let primary = config
+            .select_reviewer(None)
+            .map_err(|issue| JobFailure::failed(ERR_ROLES_FILE, issue.message))?;
+        let slug = RepoSlug::parse(&anchor.repo)
+            .map_err(|error| JobFailure::failed(ERR_INTERNAL, error.to_string()))?;
+        let mirror = self
+            .workspaces
+            .ensure_commit_in_mirror(&slug, anchor.pr_number, &anchor.head_sha, token)
+            .await
+            .map_err(workspace_failed)?;
+        let changed = self
+            .workspaces
+            .changed_paths(&mirror, &anchor.merge_base_sha, &anchor.head_sha)
+            .await
+            .map_err(workspace_failed)?;
+        if changed.truncated && !config.workflow_panel.is_empty() {
+            let reason =
+                "the list of changed files is incomplete, so the required reviewers are undecided";
+            return Err(JobFailure::failed(ERR_WORKSPACE_ERROR, reason.to_owned()));
+        }
+        let workflow_files = changed.truncated || touches_workflow_policy_files(&changed.paths);
+        let policy = PanelPolicySnapshot::from_profiles(
+            &primary,
+            config.required_secondaries(workflow_files),
+            config.review_mode,
+            config.split_min_lines,
+        );
+        Ok(if workflow_files {
+            policy.with_workflow_checklist()
+        } else {
+            policy
+        })
     }
 
     async fn lock_head(&self, anchor: &PanelHeadAnchor) -> tokio::sync::OwnedMutexGuard<()> {
@@ -82,21 +121,80 @@ impl ReviewerService {
         lock.lock_owned().await
     }
 
-    /// Records what the comparison requires now, before a job adds to it.
-    pub(super) async fn require_panel(&self, anchor: &PanelHeadAnchor) -> Result<(), JobFailure> {
-        let _held = self.lock_head(anchor).await;
-        self.upsert_panel(anchor).await
+    /// Refuses a reviewer that the PR does not require now, before a job of theirs is admitted. Only one
+    /// that is not in both panels needs the comparison.
+    pub(super) async fn require_eligible(
+        &self,
+        slug: &RepoSlug,
+        key: ReviewTrackKey<'_>,
+    ) -> Result<(), RpcError> {
+        let listed = |workflow_files| {
+            let mut panel = self.config.required_secondaries(workflow_files).iter();
+            panel.any(|profile| profile.reviewer_id == key.reviewer_id)
+        };
+        if key.reviewer_id == PRIMARY_REVIEWER || (listed(false) && listed(true)) {
+            return Ok(());
+        }
+        let token = self.broker.reviewer_token(key.repo).await;
+        let token = token
+            .map_err(|error| RpcError::new(ERR_BROKER_ERROR, error.to_string()))?
+            .token;
+        let checked = async {
+            let live = self
+                .fetch_pr_comparison(&token, key.repo, key.pr_number)
+                .await?;
+            let (_, policy) = self.policy_of(slug, &live, Some(&token)).await?;
+            ensure_required(&policy, key.reviewer_id)
+        };
+        let checked: Result<(), JobFailure> = checked.await;
+        checked.map_err(|failure| RpcError::new(failure.code, failure.message))
     }
 
-    async fn upsert_panel(&self, anchor: &PanelHeadAnchor) -> Result<(), JobFailure> {
-        let policy = self
-            .panel_policy()
-            .map_err(|issue| JobFailure::failed(ERR_ROLES_FILE, issue.message))?;
+    /// The panel that `compared` belongs to, and what it requires.
+    pub(super) async fn policy_of(
+        &self,
+        slug: &RepoSlug,
+        compared: &PrComparisonSnapshot,
+        token: Option<&SecretString>,
+    ) -> Result<(PanelHeadAnchor, PanelPolicySnapshot), JobFailure> {
+        let merge_base = self.merge_base(slug, compared, token).await?;
+        let merge_base_sha = merge_base.ok_or_else(|| {
+            let reason = "the PR has no common commit with its base";
+            JobFailure::failed(ERR_WORKSPACE_ERROR, reason.to_owned())
+        })?;
+        let anchor = JobComparisonAnchor {
+            head_sha: compared.head_sha.clone(),
+            base_sha: compared.base_sha.clone(),
+            base_ref_name: compared.base_ref_name.clone(),
+            merge_base_sha,
+        }
+        .panel(&compared.repo, compared.pr_number);
+        let policy = self.comparison_policy(&anchor, token).await?;
+        Ok((anchor, policy))
+    }
+
+    /// Records what the comparison requires now, before a job adds to it.
+    pub(super) async fn require_panel(
+        &self,
+        anchor: &PanelHeadAnchor,
+        reviewer_id: &str,
+    ) -> Result<(), JobFailure> {
+        let _held = self.lock_head(anchor).await;
+        self.upsert_panel(anchor, reviewer_id).await.map(|_| ())
+    }
+
+    async fn upsert_panel(
+        &self,
+        anchor: &PanelHeadAnchor,
+        reviewer_id: &str,
+    ) -> Result<PanelPolicySnapshot, JobFailure> {
+        let policy = self.comparison_policy(anchor, None).await?;
+        ensure_required(&policy, reviewer_id)?;
         self.store
             .upsert_panel_head(anchor, &policy, self.clock.now_unix())
             .await
-            .map(|_| ())
-            .map_err(store_failed)
+            .map_err(store_failed)?;
+        Ok(policy)
     }
 
     /// Opens the comparison's check for a running review, or reopens the one it has. A review goes on
@@ -104,15 +202,17 @@ impl ReviewerService {
     pub(super) async fn ensure_panel_check_started(
         &self,
         anchor: &PanelHeadAnchor,
+        reviewer_id: &str,
         cause: &CheckCause<'_>,
-    ) -> Result<Option<u64>, JobFailure> {
+    ) -> Result<(PanelPolicySnapshot, Option<u64>), JobFailure> {
         let _held = self.lock_head(anchor).await;
-        self.upsert_panel(anchor).await?;
+        let policy = self.upsert_panel(anchor, reviewer_id).await?;
         let started = self.reconcile_held(anchor, cause).await;
-        Ok(started.unwrap_or_else(|error| {
+        let check = started.unwrap_or_else(|error| {
             tracing::warn!(job_id = cause.job_id, error = %error.message, "could not start the Pair review check");
             None
-        }))
+        });
+        Ok((policy, check))
     }
 
     /// Makes the check show what the required reviewers say now. Returns the check run, or `None` when
@@ -255,9 +355,7 @@ impl ReviewerService {
         record: &PanelHeadRecord,
         statuses: &TrackStatuses,
     ) -> Result<(), JobFailure> {
-        let policy = self
-            .panel_policy()
-            .map_err(|issue| JobFailure::failed(ERR_ROLES_FILE, issue.message))?;
+        let policy = self.comparison_policy(&record.anchor, Some(token)).await?;
         if policy.policy_rev != record.policy.policy_rev {
             return Err(JobFailure::stale("the review policy changed".to_owned()));
         }
@@ -429,18 +527,17 @@ impl ReviewerService {
         Ok(())
     }
 
-    /// The panels of each PR whose check may be written again under the policy in force.
+    /// The panels of each PR whose check may be written again under the policy in force. An undecided
+    /// one stays listed, because only a decided policy lets its approval be published.
     async fn lagging_panels(&self) -> StoreResult<BTreeMap<(String, u64), Vec<PanelHeadAnchor>>> {
-        let policy = self.panel_policy().ok();
         let mut lagging = BTreeMap::<_, Vec<_>>::new();
         for PanelHeadRecord {
             anchor, policy: of, ..
         } in self.store.list_unreconciled_panel_heads().await?
         {
-            if policy
-                .as_ref()
-                .is_none_or(|now| now.policy_rev == of.policy_rev)
-            {
+            let policy = self.comparison_policy(&anchor, None);
+            let policy = tokio::time::timeout(RECOVERY_WAIT, policy).await;
+            if !matches!(policy, Ok(Ok(now)) if now.policy_rev != of.policy_rev) {
                 let pull = (anchor.repo.clone(), anchor.pr_number);
                 lagging.entry(pull).or_default().push(anchor);
             }
@@ -469,6 +566,14 @@ impl ReviewerService {
         };
         self.reconcile_panel_check(anchor, &cause).await.map(|_| ())
     }
+}
+
+fn ensure_required(policy: &PanelPolicySnapshot, reviewer_id: &str) -> Result<(), JobFailure> {
+    if policy.requires(reviewer_id) {
+        return Ok(());
+    }
+    let reason = format!("this comparison does not require reviewer {reviewer_id:?}");
+    Err(JobFailure::failed(ERR_INVALID_PARAMS, reason))
 }
 
 fn github_failed(error: GitHubError) -> JobFailure {

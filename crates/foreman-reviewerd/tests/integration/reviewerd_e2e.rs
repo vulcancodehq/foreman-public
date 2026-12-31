@@ -281,6 +281,7 @@ pub(super) fn test_config(
     .unwrap();
     ReviewerConfig {
         secondary_panel: Vec::new(),
+        workflow_panel: Vec::new(),
         command_backend: HarnessKind::Codex,
         leftover_role_keys: Vec::new(),
         roles_path: reviewer_home.join("roles.json"),
@@ -1667,6 +1668,7 @@ fi
     let sock = tmp.path().join("reviewer-agy.sock");
     let cfg = ReviewerConfig {
         secondary_panel: Vec::new(),
+        workflow_panel: Vec::new(),
         command_backend: HarnessKind::Agy,
         leftover_role_keys: Vec::new(),
         roles_path: reviewer_home.join("roles.json"),
@@ -4639,10 +4641,181 @@ async fn the_check_succeeds_only_after_every_required_reviewer_approved_the_head
     }
 }
 
+/// A PR that changes a workflow, whose directory only GitHub's case-insensitive rules match.
+fn workflow_pr() -> (TestGitRepo, String, String) {
+    let files: [(&str, &[u8]); 1] = [(".GITHUB/WORKFLOWS/ci.yml", b"on: push\n")];
+    TestGitRepo::with_pr_branch("acme", "loop", "feat/review", &[("a", b"a")], &files)
+}
+
+fn workflow_profile(id: &str) -> ReviewerProfile {
+    ReviewerProfile {
+        reviewer_id: id.into(),
+        ..secondary_profile()
+    }
+}
+
+impl LoopHarness {
+    /// Restarts the daemon on its state with another configuration. No model may run afterwards.
+    async fn reconfigure(&mut self, configure: impl FnOnce(&mut ReviewerConfig)) {
+        self.svc.store().shutdown().await.unwrap();
+        let mut config = self.svc.config().clone();
+        configure(&mut config);
+        self.svc = build_service_with_config(
+            config,
+            Arc::new(StubBroker::with_openai()),
+            Arc::new(ScriptedBackend(Arc::new(|_, _| unreachable!()))),
+            self.clock.clone(),
+        );
+        self.svc.recover_orphaned_jobs().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_change_needs_every_workflow_reviewer_through_restarts_and_retargets() {
+    const CHECKLIST_TRIGGER: &str = "pull_request_target";
+    let mut h = LoopHarness::configured(workflow_pr(), |cfg| {
+        cfg.secondary_panel.push(secondary_profile());
+        cfg.workflow_panel = ["wf-a", "wf-b"].map(workflow_profile).to_vec();
+    })
+    .await;
+    let ping = h.call("reviewer.ping", Value::Null).await;
+    assert_eq!(ping["workflow_panel_tracks"], 3);
+    let success = async |h: &LoopHarness| {
+        let writes = h.check_writes().await;
+        writes.iter().any(|write| write.ends_with(" success"))
+    };
+    let [main, release] = h.with_release_branch().await;
+
+    h.retarget(&release);
+    for reviewer in TRACKS {
+        h.track(reviewer, approval()).await;
+        assert!(!h.last_prompt().contains(CHECKLIST_TRIGGER), "{reviewer}");
+    }
+    assert!(h.arms().await);
+
+    h.retarget(&main);
+    let plan = h.merge_plan().await;
+    assert_eq!(plan["reasons"], json!(["review-missing"]));
+    assert!(plan.get("review_verdict").is_none(), "{plan}");
+    let unreviewed =
+        ["primary", "wf-a", "wf-b"].map(|id| json!({"reviewer_id": id, "verdict": null}));
+    let expected = json!({ "tracks": unreviewed, "approvals": 0 });
+    assert_eq!(plan["panel"], expected);
+    let before = h.check_writes().await.len();
+    for reviewer in ["primary", "wf-a"] {
+        h.track(reviewer, approval()).await;
+        assert!(h.last_prompt().contains(CHECKLIST_TRIGGER), "{reviewer}");
+        h.svc.recover_orphaned_jobs().await.unwrap();
+        assert_eq!(h.refusal().await, "review-pending", "{reviewer}");
+    }
+    let writes = h.check_writes().await.split_off(before);
+    assert!(
+        writes.iter().all(|write| write == "2 in_progress"),
+        "{writes:?}"
+    );
+
+    h.refuse_next_with_status("PATCH", "/repos/acme/loop/check-runs/2", 422)
+        .await;
+    h.track("wf-b", approval()).await;
+    assert_eq!(h.refusal().await, "review-check-unreconciled");
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert!(success(&h).await);
+    let plan = h.merge_plan().await;
+    assert_eq!(plan["arm"], true, "{plan}");
+    let tracks = plan["panel"]["tracks"].as_array().unwrap().iter();
+    let tracks: Vec<_> = tracks.map(|track| &track["reviewer_id"]).collect();
+    assert_eq!(tracks, ["primary", "wf-a", "wf-b"]);
+
+    h.reconfigure(|cfg| cfg.workflow_panel.truncate(1)).await;
+    assert_eq!(h.refusal().await, "review-policy-changed");
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reviewer_that_the_comparison_does_not_require_spends_no_allowance() {
+    for (repo, unneeded, required) in [
+        (create_pr_repo("acme", "loop"), "wf", "secondary"),
+        (workflow_pr(), "secondary", "wf"),
+    ] {
+        let h = LoopHarness::configured(repo, |cfg| {
+            cfg.secondary_panel.push(secondary_profile());
+            cfg.workflow_panel.push(workflow_profile("wf"));
+            cfg.pr_job_allowance = Some(2);
+        })
+        .await;
+        let discussion = json!({
+            "repo": "acme/loop", "pr": 5, "loop_id": "loop", "round": 1, "finding_id": "1.1",
+            "message": "why", "reviewer_id": unneeded
+        });
+        for (op, params) in [
+            ("reviewer.review", h.track_params(unneeded)),
+            ("reviewer.discuss", discussion),
+        ] {
+            let request = RpcRequest::new(op, params);
+            let refused = h.svc.handle_request(Some(PeerRole::Founder), request).await;
+            let error = refused.error().unwrap();
+            assert_eq!(error.code, ERR_INVALID_PARAMS, "{op}");
+        }
+        if required == "wf" {
+            let [_, release] = h.with_release_branch().await;
+            let head = h.pull.lock().unwrap().0.clone();
+            h.next_pulls.lock().unwrap().push_back((head, release.1));
+            let params = h.track_params(unneeded);
+            let retargeted = h.job("reviewer.review", params, vec![]).await;
+            assert_eq!(retargeted["error_code"], ERR_INVALID_PARAMS);
+        }
+        for reviewer in ["primary", required] {
+            let done = h.track(reviewer, approval()).await;
+            assert_eq!(done["state"], "completed", "{reviewer}");
+        }
+        assert!(h.arms().await, "{required}");
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_file_list_leaves_a_configured_workflow_panel_undecided() {
+    let dir = ["d".repeat(200), "e".repeat(200), "f".repeat(200)].join("/");
+    let paths: Vec<_> = (0..1800).map(|n| format!("{dir}/{n}")).collect();
+    let files: Vec<_> = paths.iter().map(|p| (p.as_str(), &b"x"[..])).collect();
+    let repo = TestGitRepo::with_pr_branch("acme", "loop", "feat/review", &[("a", b"a")], &files);
+    let mut h = LoopHarness::with_repo(repo).await;
+    h.track("primary", approval()).await;
+    assert!(h.arms().await);
+
+    let written = h.check_writes().await;
+    h.reconfigure(|cfg| cfg.workflow_panel.push(workflow_profile("wf-a")))
+        .await;
+    assert_eq!(h.refusal().await, "review-comparison-unverified");
+    let params = h.track_params("primary");
+    let undecided = h.job("reviewer.review", params, vec![]).await;
+    assert_eq!(undecided["state"], "failed");
+    assert_eq!(undecided["error_code"], "workspace_error");
+    assert_eq!(h.refusal().await, "review-comparison-unverified");
+    let after = h.check_writes().await.split_off(written.len());
+    assert!(!after.iter().any(|w| w.ends_with(" success")), "{after:?}");
+    h.svc.store().shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_approval_from_before_panels_counts_only_while_one_reviewer_is_required() {
+    let workflow_panel =
+        |cfg: &mut ReviewerConfig| cfg.workflow_panel = vec![workflow_profile("wf")];
+    let ordinary = create_pr_repo("acme", "loop");
     for (h, reason) in [
         (LoopHarness::start().await, None),
+        (
+            LoopHarness::configured(ordinary, workflow_panel).await,
+            None,
+        ),
+        (
+            LoopHarness::with_repo(workflow_pr()).await,
+            Some("review-missing"),
+        ),
+        (
+            LoopHarness::configured(workflow_pr(), workflow_panel).await,
+            Some("review-missing"),
+        ),
         (
             LoopHarness::with_panel(|_| {}).await,
             Some("review-missing"),

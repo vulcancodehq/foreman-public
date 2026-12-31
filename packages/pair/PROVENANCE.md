@@ -124,6 +124,8 @@ New local rows use `adapted` for the asset inventory; their blob IDs identify th
 - Host metadata omits version for generator stamping; host READMEs describe generated copies. The session smoke invokes the standalone installer verifier.
 - All other imported files retain source bytes. The runner's unreachable ../codex/plugins/pair/skills fallback remains unchanged.
 
+- 2026-12-31 (#2287): `skills/review-rubric.md` makes `low` findings advisories that do not block the approval. `skills/implement/references/review-loop.md` and `hosts/claude/README.md` describe the advisory section, parking on approval without addressing advisories, and the round check and explicit review for an optional fix after approval.
+
 ## Exclusions
 
 - Distribution assembly replaces upstream scripts/{releases,release,release-fixture,smoke-release}.mjs and release-files.json with local generators and tests.

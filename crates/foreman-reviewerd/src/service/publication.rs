@@ -130,11 +130,10 @@ impl ReviewRun<'_> {
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .token;
         self.telemetry.protect(&token);
-        let commentable = if result
-            .settled
-            .findings
+        let findings = &result.settled.findings;
+        let commentable = if findings
             .iter()
-            .any(|f| f.path.is_some() && f.line.is_some())
+            .any(|f| f.severity.requests_changes() && f.path.is_some() && f.line.is_some())
         {
             svc.fetch_commentable_lines(&token, &params.repo, anchor)
                 .await
@@ -159,7 +158,7 @@ impl ReviewRun<'_> {
                 base_ref_name: anchor.base_ref_name.clone(),
                 merge_base_sha: anchor.merge_base_sha.clone(),
                 verdict: result.settled.verdict,
-                findings: result.settled.findings.clone(),
+                findings: findings.clone(),
                 review_url: None,
                 session_id: result.session_id.clone(),
                 created_at: svc.clock.now_unix(),
@@ -167,7 +166,7 @@ impl ReviewRun<'_> {
             .await
             .map_err(store_failed)?;
 
-        let (comments, entries) = place_findings(&result.settled.findings, &commentable);
+        let placed = place_findings(findings, &commentable);
         let mode = result
             .payload
             .review_mode
@@ -182,7 +181,8 @@ impl ReviewRun<'_> {
                 result.settled.verdict.as_str()
             ),
             &result.summary,
-            &entries,
+            &placed.unplaced,
+            &placed.advisories,
             &format!(
                 "{mode}{}\n\n{}",
                 inputs.context.summary(),
@@ -192,7 +192,7 @@ impl ReviewRun<'_> {
         Ok(ReadyReview {
             token,
             body,
-            comments,
+            comments: placed.comments,
         })
     }
 }

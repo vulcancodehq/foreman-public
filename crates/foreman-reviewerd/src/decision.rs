@@ -341,14 +341,11 @@ pub fn after_discussion(
     max_exchanges: u32,
 ) -> LoopDecision {
     let decision = LoopDecision::new(round, history.spent, max_rounds);
-    let open: Vec<_> = open_findings(&history.rounds)
-        .into_iter()
-        .filter(|o| o.round == round || o.finding.severity.requests_changes())
-        .collect();
+    let open = open_findings(&history.rounds);
     if open.is_empty() {
         return decision.then(
             NextStep::Stop,
-            "every finding of the loop is settled, so the discussion approves the PR",
+            "every blocking finding of the loop is settled, so the discussion approves the PR",
         );
     }
     let divergence: Vec<_> = open
@@ -468,7 +465,7 @@ mod tests {
                 Full,
                 2,
                 vec![finding("", Low, None)],
-                HandBack,
+                Stop,
                 vec![],
             ),
             (
@@ -477,7 +474,7 @@ mod tests {
                 Full,
                 0,
                 vec![finding("", Low, None)],
-                ReReview,
+                Stop,
                 vec![],
             ),
             (
@@ -1238,26 +1235,27 @@ mod tests {
 
     #[test]
     fn growth_over_two_earlier_reviews_stops_a_loop_with_open_findings() {
-        let decide = |(rounds, initial): (u32, u64), lines, spent, findings, bloat_lines| {
-            let earlier = |number| LoopRound {
-                changed_lines: Some(initial),
-                ..refused(
-                    number,
-                    vec![finding(&format!("{number}.1"), Low, None)],
-                    vec![turn(&format!("{number}.1"), Implementer, Discuss, "no")],
-                )
+        let decide =
+            |(rounds, initial): (u32, u64), severity, lines, spent, findings, bloat_lines| {
+                let earlier = |number| LoopRound {
+                    changed_lines: Some(initial),
+                    ..refused(
+                        number,
+                        vec![finding(&format!("{number}.1"), severity, None)],
+                        vec![turn(&format!("{number}.1"), Implementer, Discuss, "no")],
+                    )
+                };
+                let mut history = LoopHistory {
+                    rounds: (1..=rounds).map(earlier).collect(),
+                    ..LoopHistory::default()
+                };
+                history.spent.rounds = spent;
+                let settled = settle_review(9, findings, vec![], &open_findings(&history.rounds));
+                let mut limits = capped(5);
+                limits.bloat_lines = bloat_lines;
+                let got = after_review(&history, (Full, "head9", Some(lines)), 9, &settled, limits);
+                (got.next, got.stop_cause)
             };
-            let mut history = LoopHistory {
-                rounds: (1..=rounds).map(earlier).collect(),
-                ..LoopHistory::default()
-            };
-            history.spent.rounds = spent;
-            let settled = settle_review(9, findings, vec![], &open_findings(&history.rounds));
-            let mut limits = capped(5);
-            limits.bloat_lines = bloat_lines;
-            let got = after_review(&history, (Full, "head9", Some(lines)), 9, &settled, limits);
-            (got.next, got.stop_cause)
-        };
         let bloat = Some(LoopStopCause::Bloat);
         let pr_2189 = (3, 2_170);
         for (earlier, lines, spent, limit, next, cause) in [
@@ -1270,15 +1268,22 @@ mod tests {
             ((1, 100), 9_000, 1, Some(600), ReReview, None),
             ((2, 9_000), 100, 2, Some(600), ReReview, None),
         ] {
-            let got = decide(earlier, lines, spent, vec![finding("", High, None)], limit);
+            let got = decide(
+                earlier,
+                Low,
+                lines,
+                spent,
+                vec![finding("", High, None)],
+                limit,
+            );
             assert_eq!(got, (next, cause), "{earlier:?} {lines} {spent} {limit:?}");
         }
-        for (findings, next) in [
-            (vec![], Stop),
-            (vec![divergence("")], HandBack),
-            (vec![finding("", High, Some("3.1"))], AskUser),
+        for (severity, findings, next) in [
+            (Low, vec![], Stop),
+            (Low, vec![divergence("")], HandBack),
+            (High, vec![finding("", High, Some("3.1"))], AskUser),
         ] {
-            let got = decide(pr_2189, 2_849, 4, findings, Some(600));
+            let got = decide(pr_2189, severity, 2_849, 4, findings, Some(600));
             assert_eq!(got, (next, None));
         }
     }
@@ -1514,6 +1519,17 @@ mod tests {
                 "all settled, at the cap",
                 both(vec![closed("1.1"), closed("1.2")]),
                 3,
+                Stop,
+                vec![],
+            ),
+            (
+                "a low finding of the round is unanswered",
+                vec![refused(
+                    1,
+                    vec![finding("1.1", High, None), finding("1.2", Low, None)],
+                    vec![closed("1.1")],
+                )],
+                1,
                 Stop,
                 vec![],
             ),

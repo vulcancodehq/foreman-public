@@ -342,7 +342,7 @@ impl ReviewerService {
             )
         };
         let summary = format!(
-            "Every finding of round {round} was settled in discussion at {head_sha}, so {approval}."
+            "Every blocking finding of round {round} was settled in discussion at {head_sha}, so {approval}."
         );
         let body = review_body(
             &format!(
@@ -350,6 +350,7 @@ impl ReviewerService {
                 track.label()
             ),
             &summary,
+            &[],
             &[],
             &track.profile.attribution(),
         );

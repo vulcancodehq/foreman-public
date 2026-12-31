@@ -30,6 +30,8 @@ const MAX_CHECK_RUN_PAGES: usize = 5;
 const MAX_FINAL_PR_READS: usize = 4;
 pub(crate) const MAX_GITHUB_TEXT_BYTES: usize = 65_000;
 pub(crate) const MAX_TITLE_BYTES: usize = 300;
+const MAX_ADVISORIES_BYTES: usize = 8_000;
+const MAX_ADVISORY_DETAIL_BYTES: usize = 1_000;
 
 pub(super) struct PullHead {
     pub(super) sha: String,
@@ -550,32 +552,53 @@ impl BodyEntry {
             detail: detail.replace('\n', "\n  "),
         }
     }
+
+    fn render(&self, detail_max: usize) -> String {
+        if detail_max == 0 {
+            return format!("\n\n{}", self.head);
+        }
+        format!("\n\n{}\n\n  {}", self.head, clip(&self.detail, detail_max))
+    }
+}
+
+fn advisories_section(advisories: &[BodyEntry]) -> String {
+    if advisories.is_empty() {
+        return String::new();
+    }
+    let mut section = "\n\n### Advisories (non-blocking)".to_owned();
+    for (index, advisory) in advisories.iter().enumerate() {
+        let entry = advisory.render(MAX_ADVISORY_DETAIL_BYTES);
+        if section.len() + entry.len() > MAX_ADVISORIES_BYTES {
+            let dropped = advisories.len() - index;
+            section.push_str(&format!("\n\n{dropped} more advisories did not fit."));
+            break;
+        }
+        section.push_str(&entry);
+    }
+    section
 }
 
 pub(super) fn review_body(
     heading: &str,
     summary: &str,
     entries: &[BodyEntry],
+    advisories: &[BodyEntry],
     footer: &str,
 ) -> String {
+    let advisories = advisories_section(advisories);
     let render = |summary_max: usize, detail_max: usize, shown: usize| {
         let mut body = format!("{heading}\n\n{}", clip(summary, summary_max));
         if shown > 0 {
             body.push_str("\n\n### Findings without an inline diff location");
         }
         for entry in &entries[..shown] {
-            body.push_str("\n\n");
-            body.push_str(&entry.head);
-            if detail_max > 0 {
-                body.push_str("\n\n  ");
-                body.push_str(clip(&entry.detail, detail_max));
-            }
+            body.push_str(&entry.render(detail_max));
         }
         if shown < entries.len() {
             let dropped = entries.len() - shown;
             body.push_str(&format!("\n\n{dropped} more findings did not fit."));
         }
-        body + "\n\n" + footer
+        body + &advisories + "\n\n" + footer
     };
     for (summary_max, detail_max) in [(usize::MAX, usize::MAX), (30_000, 4_000), (30_000, 400)] {
         let body = render(summary_max, detail_max, entries.len());
@@ -591,17 +614,25 @@ pub(super) fn review_body(
             used <= 45_000
         })
         .count();
-    render(10_000, 0, shown)
+    render(10_000usize.saturating_sub(advisories.len()), 0, shown)
+}
+
+pub(super) struct PlacedFindings {
+    pub(super) comments: Vec<Value>,
+    pub(super) unplaced: Vec<BodyEntry>,
+    pub(super) advisories: Vec<BodyEntry>,
 }
 
 /// Splits findings into inline review comments and body entries. GitHub rejects the whole review
 /// when one comment is outside the diff, so anything not known to be commentable goes in the body.
+/// Findings that do not request changes are advisories, which always go in the body.
 pub(super) fn place_findings(
     findings: &[ReviewFinding],
     commentable: &HashMap<String, HashSet<u32>>,
-) -> (Vec<Value>, Vec<BodyEntry>) {
-    let (mut comments, mut unplaced) = (Vec::new(), Vec::new());
+) -> PlacedFindings {
+    let (mut comments, mut unplaced, mut advisories) = (Vec::new(), Vec::new(), Vec::new());
     for f in findings {
+        let blocks = f.severity.requests_changes();
         let kind = match f.category {
             FindingCategory::Defect => "",
             FindingCategory::Divergence => "Divergence from filed intent: ",
@@ -615,7 +646,7 @@ pub(super) fn place_findings(
         let label = format!("{}{again}", f.severity.as_str());
         match (f.path.as_deref(), f.line) {
             (Some(path), Some(line))
-                if commentable.get(path).is_some_and(|l| l.contains(&line)) =>
+                if blocks && commentable.get(path).is_some_and(|l| l.contains(&line)) =>
             {
                 let body = format!(
                     "{}\n**{label}: {title}**\n\n{}",
@@ -638,14 +669,20 @@ pub(super) fn place_findings(
                     (Some(path), None) => format!(" (`{path}`)"),
                     (None, _) => String::new(),
                 };
-                unplaced.push(BodyEntry::new(
-                    format!("- **{label}**{place}: {title}"),
-                    &f.body,
-                ));
+                let entry = BodyEntry::new(format!("- **{label}**{place}: {title}"), &f.body);
+                if blocks {
+                    unplaced.push(entry);
+                } else {
+                    advisories.push(entry);
+                }
             }
         }
     }
-    (comments, unplaced)
+    PlacedFindings {
+        comments,
+        unplaced,
+        advisories,
+    }
 }
 
 /// Opens a finding's inline comment, where the PR does not show it and no clipping can reach it, so

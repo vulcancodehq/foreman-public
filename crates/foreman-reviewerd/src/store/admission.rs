@@ -388,7 +388,10 @@ impl ReviewerStore {
                     !job.approves() && job.record.is_some_and(|r| r.round == round)
                 });
                 let existing_turns = super::discussions::finding_turns(tx, &lid, round, &fid)?;
-                if !in_latest || is_closed_by(&existing_turns) {
+                if !in_latest
+                    || !finding.severity.requests_changes()
+                    || is_closed_by(&existing_turns)
+                {
                     return Ok(AdmitOutcome::FindingNotOpen);
                 }
                 let reviewer_turns = existing_turns

@@ -1121,7 +1121,7 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
                     vec![ReviewFinding {
                         id: String::new(),
                         category: FindingCategory::Defect,
-                        severity: FindingSeverity::Low,
+                        severity: FindingSeverity::Medium,
                         path: Some("feature.txt".into()),
                         line: Some(8),
                         title: "Stale".into(),
@@ -1209,7 +1209,11 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
     );
     let body = review["body"].as_str().unwrap();
     assert!(!body.contains("1.1") && !body.contains("[1."));
-    assert!(body.contains("- **low** (`feature.txt:9`): Outside the diff"));
+    let (blocking, advisories) = body
+        .split_once("\n\n### Advisories (non-blocking)\n\n")
+        .unwrap();
+    assert!(advisories.starts_with("- **low** (`feature.txt:9`): Outside the diff\n\n"));
+    assert!(!blocking.contains("**low**") && !advisories.contains("**high**"));
     assert!(body.contains("- **medium**: Oversized"));
     assert!(
         body.contains("- **high** (`a? @team ??.rs:1`): After the oversized one\n\n  Still listed")
@@ -4418,6 +4422,22 @@ fn approval() -> Result<ReviewBackendOutput, BackendError> {
     Ok(reviewed(ReviewVerdict::Approve, "s", vec![]))
 }
 
+fn advisory() -> ReviewFinding {
+    ReviewFinding {
+        severity: FindingSeverity::Low,
+        ..blocking("Advice")
+    }
+}
+
+fn advice() -> Result<ReviewBackendOutput, BackendError> {
+    Ok(reviewed(ReviewVerdict::Comment, "s", vec![advisory()]))
+}
+
+fn changes_and_advice() -> Result<ReviewBackendOutput, BackendError> {
+    let findings = vec![blocking("Must fix"), advisory()];
+    Ok(reviewed(ReviewVerdict::RequestChanges, "s", findings))
+}
+
 fn request_for_changes() -> Result<ReviewBackendOutput, BackendError> {
     let findings = vec![blocking("Finding")];
     Ok(reviewed(ReviewVerdict::RequestChanges, "s", findings))
@@ -4553,12 +4573,14 @@ impl LoopHarness {
 async fn the_check_succeeds_only_after_every_required_reviewer_approved_the_head() {
     for order in [TRACKS, ["secondary", "primary"]] {
         let h = LoopHarness::with_panel(|_| {}).await;
-        for id in 1..=2 {
-            let first = h.track(order[0], approval()).await;
+        for (id, answer) in [(1, approval as fn() -> _), (2, advice)] {
+            let first = h.track(order[0], answer()).await;
+            assert_eq!(first["loop"]["next"], "stop", "{order:?}");
             assert_eq!(first["check_run_id"], id, "{order:?}");
             assert_eq!(h.refusal().await, "review-pending", "{order:?}");
-            let second = h.track(order[1], approval()).await;
+            let second = h.track(order[1], answer()).await;
             assert_eq!(second["check_run_id"], id, "{order:?}");
+            assert_eq!(second["verdict"], "approve", "{order:?}");
             assert!(h.arms().await, "{order:?}");
             let writes = h.check_writes().await;
             let expected = [format!("{id} in_progress"), format!("{id} success")];
@@ -4571,6 +4593,15 @@ async fn the_check_succeeds_only_after_every_required_reviewer_approved_the_head
                 h.repo
                     .commit_on_branch("feat/review", "next.txt", &[b'0' + id as u8], "next");
             assert_eq!(h.refusal().await, "review-missing", "{order:?}");
+        }
+        for (post, reviewer) in h.posted("/reviews").await.iter().zip(order.iter().cycle()) {
+            let event = if *reviewer == "secondary" {
+                "COMMENT"
+            } else {
+                "APPROVE"
+            };
+            assert_eq!(post["event"], event, "{order:?}");
+            assert_eq!(post["comments"], json!([]), "{order:?}");
         }
         h.svc.store().shutdown().await.unwrap();
     }
@@ -5060,7 +5091,7 @@ async fn a_discussion_flips_the_check_once_no_required_reviewer_blocks() {
         let h = LoopHarness::with_panel(|_| {}).await;
         let mut reviews = HashMap::new();
         for reviewer in order {
-            let review = h.track(reviewer, request_for_changes()).await;
+            let review = h.track(reviewer, changes_and_advice()).await;
             assert_eq!(review["verdict"], "request_changes");
             reviews.insert(reviewer, review);
         }

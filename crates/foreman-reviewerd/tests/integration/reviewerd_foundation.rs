@@ -1699,16 +1699,18 @@ async fn store_atomic_admission_discuss_lifecycle_and_orphan_recovery() {
             base_ref_name: "main".into(),
             merge_base_sha: BASE_B.into(),
             verdict: ReviewVerdict::RequestChanges,
-            findings: vec![ReviewFinding {
-                id: "F1".into(),
-                severity: FindingSeverity::High,
-                category: FindingCategory::Defect,
-                path: Some("feature.txt".into()),
-                line: Some(1),
-                title: "Clarify".into(),
-                body: "Clarify v2".into(),
-                previous: None,
-            }],
+            findings: vec![
+                ReviewFinding {
+                    path: Some("feature.txt".into()),
+                    line: Some(1),
+                    ..blocking_finding()
+                },
+                ReviewFinding {
+                    id: "F2".into(),
+                    severity: FindingSeverity::Low,
+                    ..blocking_finding()
+                },
+            ],
             review_url: None,
             session_id: Some("sess-1".into()),
             created_at: 1010,
@@ -1726,6 +1728,14 @@ async fn store_atomic_admission_discuss_lifecycle_and_orphan_recovery() {
         .await
         .unwrap();
     assert!(matches!(resp, AdmitOutcome::Admitted((_, 1))));
+    let advisory = || FindingTarget::primary("acme/app", 21, &first.loop_id, 1, "F2");
+    let note = store.record_respond_turn(advisory(), "noted", None, 1011);
+    assert!(matches!(note.await.unwrap(), AdmitOutcome::Admitted(_)));
+    let refused = store.admit_discuss_job(advisory(), None, 1, (1012, Default::default()));
+    assert!(matches!(
+        refused.await.unwrap(),
+        AdmitOutcome::FindingNotOpen
+    ));
 
     let AdmitOutcome::Admitted(disc) = store
         .admit_discuss_job(

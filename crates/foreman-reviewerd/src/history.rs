@@ -33,7 +33,8 @@ pub const ABSOLUTE_BLOAT_LINES: u64 = 600;
 
 const CARRIED_OVER: &str = "This review did not settle the finding, so it stays open.";
 
-/// A finding that the reviewer has neither closed nor raised again since its last approval.
+/// A finding that requests changes and that the reviewer has neither closed nor raised again since
+/// its last approval.
 #[derive(Debug, Clone)]
 pub struct OpenFinding<'a> {
     pub round: u32,
@@ -440,7 +441,7 @@ pub fn open_findings(rounds: &[LoopRound]) -> Vec<OpenFinding<'_>> {
         open.extend(
             findings
                 .iter()
-                .filter(|finding| !is_closed(round, finding))
+                .filter(|finding| finding.severity.requests_changes() && !is_closed(round, finding))
                 .map(|finding| OpenFinding {
                     round: round.record.round,
                     label: labels.of(round, finding),
@@ -452,10 +453,10 @@ pub fn open_findings(rounds: &[LoopRound]) -> Vec<OpenFinding<'_>> {
 }
 
 /// Numbers the findings, records which open findings the answer closes, and gives the verdict that
-/// the findings call for: changes for any `medium` or more severe finding, a comment for `low` ones
-/// alone, and otherwise an approval. A divergence is at least `medium`, and a finding that is raised
-/// again keeps at least its earlier severity. An open finding that requests changes and that the
-/// answer ignores is carried over, so silence cannot approve it.
+/// the findings call for: changes for any `medium` or more severe finding, and otherwise an
+/// approval, with `low` findings as advisories. A divergence is at least `medium`, and a finding
+/// that is raised again keeps at least its earlier severity. An open finding that requests changes
+/// and that the answer ignores is carried over, so silence cannot approve it.
 pub fn settle_review(
     round: u32,
     mut findings: Vec<ReviewFinding>,
@@ -522,10 +523,8 @@ pub fn settle_review(
     SettledReview {
         verdict: if findings.iter().any(|f| f.severity.requests_changes()) {
             ReviewVerdict::RequestChanges
-        } else if findings.is_empty() {
-            ReviewVerdict::Approve
         } else {
-            ReviewVerdict::Comment
+            ReviewVerdict::Approve
         },
         findings,
         ignored: ignored_count,
@@ -774,7 +773,7 @@ pub(crate) mod tests {
     fn a_finding_stays_open_until_the_reviewer_closes_it_or_raises_it_again() {
         use DiscussionActor::{Implementer, Reviewer};
         use FindingDisposition::{Maintained, Resolved, Withdrawn};
-        use FindingSeverity::High;
+        use FindingSeverity::{High, Low};
         let first = |turns| {
             let findings = ["1.1", "1.2"].map(|id| finding(id, High, None));
             round(1, ReviewVerdict::RequestChanges, findings.into(), turns)
@@ -837,6 +836,16 @@ pub(crate) mod tests {
                 vec!["1.1", "1.2"],
             ),
             ("contradictory approval", vec![contradictory], vec!["1.1"]),
+            (
+                "low beside a blocking finding",
+                vec![round(
+                    1,
+                    ReviewVerdict::RequestChanges,
+                    vec![finding("1.1", Low, None), finding("1.2", High, None)],
+                    vec![],
+                )],
+                vec!["1.2"],
+            ),
             ("colliding ID", chosen(None), vec!["1/2.1", "2/2.1", "2.2"]),
             (
                 "colliding ID raised again",
@@ -861,7 +870,7 @@ pub(crate) mod tests {
     fn the_verdict_follows_the_severity_of_the_findings_and_the_open_ones() {
         use FindingDisposition::Resolved;
         use FindingSeverity::{Blocker, High, Low, Medium};
-        use ReviewVerdict::{Approve, Comment, RequestChanges};
+        use ReviewVerdict::{Approve, RequestChanges};
         let divergence = |severity| ReviewFinding {
             category: FindingCategory::Divergence,
             ..finding("", severity, None)
@@ -894,7 +903,7 @@ pub(crate) mod tests {
                 vec![new(Low), new(Low)],
                 vec![],
                 vec![],
-                Comment,
+                Approve,
                 vec![None, None],
                 vec![Low, Low],
             ),
@@ -957,7 +966,7 @@ pub(crate) mod tests {
                 vec![again("7.7", Low)],
                 vec!["1.1"],
                 vec![&high],
-                Comment,
+                Approve,
                 vec![None],
                 vec![Low],
             ),

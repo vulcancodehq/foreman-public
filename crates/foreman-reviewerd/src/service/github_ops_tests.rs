@@ -81,9 +81,9 @@ async fn only_a_definite_refusal_means_that_nothing_was_posted() {
 
 #[test]
 fn review_body_fits_github_and_drops_findings_last() {
-    let finding = |n: usize, title: usize, body: usize| ReviewFinding {
+    let finding = |severity, n: usize, title: usize, body: usize| ReviewFinding {
         id: format!("F{n}"),
-        severity: FindingSeverity::High,
+        severity,
         category: FindingCategory::Divergence,
         path: Some("a` @team `.rs".to_owned()),
         line: Some(9),
@@ -91,18 +91,47 @@ fn review_body_fits_github_and_drops_findings_last() {
         body: "\u{1F6A8}".repeat(body),
         previous: None,
     };
-    for (name, summary, count, title, body, all_listed) in [
-        ("everything fits", 33_000, 100, 20, 10, true),
-        ("long text", 80_000, 100, 295, 20_000, true),
-        ("long titles", 80_000, 100, 70_000, 1, true),
-        ("too many findings", 33_000, 17_000, 1, 1, false),
+    for (name, summary, count, title, body, all_listed, advisories, all_advised) in [
+        ("everything fits", 33_000, 100, 20, 10, true, 3, true),
+        ("long text", 80_000, 100, 295, 20_000, true, 100, false),
+        ("long titles", 80_000, 100, 70_000, 1, true, 100, false),
+        (
+            "too many findings",
+            33_000,
+            17_000,
+            1,
+            1,
+            false,
+            17_000,
+            false,
+        ),
     ] {
-        let findings: Vec<_> = (0..count).map(|n| finding(n, title, body)).collect();
-        let (_, unplaced) = place_findings(&findings, &HashMap::new());
+        let findings: Vec<_> = (0..count)
+            .map(|n| finding(FindingSeverity::High, n, title, body))
+            .chain((0..advisories).map(|n| finding(FindingSeverity::Low, n, title, body)))
+            .collect();
+        let commentable = HashMap::from([("b.rs".to_owned(), HashSet::from([9]))]);
+        let placed = place_findings(&findings, &commentable);
+        assert!(placed.comments.is_empty(), "{name}");
         let summary = "s".repeat(summary);
-        let text = review_body("heading", &summary, &unplaced, "footer");
+        let text = review_body(
+            "heading",
+            &summary,
+            &placed.unplaced,
+            &placed.advisories,
+            "footer",
+        );
         assert!(text.len() <= MAX_GITHUB_TEXT_BYTES, "{name}");
         assert!(text.ends_with("\n\nfooter"), "{name}");
+        let (text, advised) = text
+            .split_once("\n\n### Advisories (non-blocking)")
+            .unwrap();
+        assert!(advised.len() <= 8_100, "{name}");
+        let shown = advised.matches("\n\n- **low** (`").count();
+        assert!(shown > 0, "{name}");
+        assert_eq!(shown == advisories, all_advised, "{name}");
+        let dropped = format!("{} more advisories did not fit.", advisories - shown);
+        assert_eq!(advised.contains(&dropped), !all_advised, "{name}");
         let listed = text.matches("\n\n- **").count();
         assert_eq!(
             text.matches("- **high** (`a? @team ?.rs:9`): Divergence from filed intent: `t")

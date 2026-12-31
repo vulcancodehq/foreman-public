@@ -130,7 +130,7 @@ async fn mock_github_http(state: MockGithubState) -> MockServer {
 }
 
 enum BackendBehavior {
-    CommentWithFinding,
+    RequestChanges,
     MutateHeadToStale(String),
     BlockUntilCancel(Arc<Notify>),
 }
@@ -150,7 +150,7 @@ impl ReviewBackend for TestReviewBackend {
         let kind = request.kind;
         self.captured_prompts.lock().unwrap().push(request.prompt);
         let block = match &*self.behavior.lock().unwrap() {
-            BackendBehavior::CommentWithFinding => false,
+            BackendBehavior::RequestChanges => false,
             BackendBehavior::MutateHeadToStale(new_sha) => {
                 self.github.lock().unwrap().0 = new_sha.clone();
                 false
@@ -170,15 +170,15 @@ impl ReviewBackend for TestReviewBackend {
             }
             let answer = match kind {
                 Question::Review | Question::Verification => ReviewerAnswer::Review {
-                    verdict: ReviewVerdict::Comment,
-                    summary: "One nit".into(),
+                    verdict: ReviewVerdict::RequestChanges,
+                    summary: "One defect".into(),
                     findings: vec![ReviewFinding {
                         id: String::new(),
                         category: FindingCategory::Defect,
-                        severity: FindingSeverity::Low,
+                        severity: FindingSeverity::Medium,
                         path: Some("app.txt".into()),
                         line: Some(1),
-                        title: "Nitpick".into(),
+                        title: "Unclear".into(),
                         body: "Consider a comment".into(),
                         previous: None,
                     }],
@@ -247,7 +247,7 @@ impl InProcessReviewer {
 
         let github: MockGithubState = Arc::new(Mutex::new((head_sha.clone(), base_sha.clone())));
         let backend = Arc::new(TestReviewBackend {
-            behavior: Mutex::new(BackendBehavior::CommentWithFinding),
+            behavior: Mutex::new(BackendBehavior::RequestChanges),
             github: github.clone(),
             captured_prompts: Arc::new(Mutex::new(Vec::new())),
         });
@@ -371,7 +371,7 @@ fn reviewer_ops_end_to_end_against_real_reviewerd() {
     );
     assert_eq!(
         (c, rev["state"].as_str(), rev["verdict"].as_str()),
-        (EXIT_OK, Some("completed"), Some("comment")),
+        (EXIT_OK, Some("completed"), Some("request_changes")),
         "err={err}"
     );
     assert_eq!(rev["loop"]["next"], "re_review");

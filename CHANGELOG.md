@@ -1,5 +1,196 @@
 # Changelog
 
+## 0.342.0 — 2026-12-31
+
+### feat(pane-bridge): show harness and DeepSeek logos in hc panes
+
+#### What changed
+
+- `hc` panes of `foreman-pane-bridge` report `claude`, `codex`, `antigravity` or `deepseek` as their app, and `foreman` if none of these is known. Herdr Desktop shows the matching logo, and the logo changes in place when the agent changes.
+- `docs/unattended.md` describes the logos and the Herdr Desktop entry for a DeepSeek icon.
+
+#### Why
+
+Every mirrored pane showed the same generic icon, whatever ran in it.
+
+#### Decisions
+
+- A DeepSeek model decides before the harness, and a known harness before a native route. Gemini models on `agy` keep the Antigravity logo.
+- The app is a closed set, so a status frame stays within its 512 bytes. A state update without an app counts as `foreman`.
+- The bridge does not write the Herdr Desktop configuration.
+
+### feat(pane-bridge): name hc panes after their issue
+
+#### What changed
+
+- `hc` panes of `foreman-pane-bridge` are named `<repo4>-lane-<issue>`, `<repo4>-design-<issue>`, `<repo4>-review-<issue>-<round>`, `<repo4>-discuss-<issue>-<round>`, `<repo4>-qa-<issue>` and `<repo4>-coord`, without `fm-` and without a hash. Sidecar panes fall back to `pr<pr>` if no issue is known.
+- A name that `hc` already has gets `-2` up to `-16`. After 16 taken names the terminal has no name.
+- A lane that starts or resumes unseen gets its pane and log reader once its row is known, the lanes query fails or 2 seconds pass.
+
+#### Why
+
+The prefix and the hash hid the issue in the Herdr Desktop sidebar, and review panes named the pull request instead of the issue.
+
+#### Decisions
+
+- `hc` cannot rename a terminal, so the bridge waits up to 2 seconds to learn whether a new lane is a designer.
+- A base name has at most 29 bytes, so that every suffix fits the 32 bytes of `hc`. Only the number is cut, never the round.
+
+### feat(coordinator): skip re-confirmation for mechanical batch body edits
+
+#### What changed
+
+`/foreman-file` applies body edits to issues it created in the current batch under the batch's existing authority when they only link returned issue numbers, insert interaction items already shown, or make mechanical lint repairs that preserve scope and every `Done when` item. A dry run and an unchanged re-read still come first. Scope changes, unnamed relations, new leaves, unnamed RFC paths and external edits still require confirmation, and issues that predate the batch stay untouched.
+
+Draft paths no longer include backticked tokens that start with `@`, so sibling leaves that name the same scoped package do not trigger `sibling-leaves-unlinked`.
+
+#### Why
+
+Filing an Epic asked the founder to confirm trivial edits to issues the same batch had just created, and lint treated scoped package names as shared repository paths.
+
+#### Decisions
+
+- `foreman issue-write --body-file` already refuses unauthorized `Done when` changes, so no new flag is needed.
+- The exclusion lives in the shared draft-path definition, so `synthetic-seed-unordered` and refinement overlap hints follow it too. The contract stays at version 2 because the change only narrows a warning.
+
+### feat(relayd): add workflow host policy, broker client, and pair push routing
+
+#### What changed
+
+- `relayd.json` accepts a `workflows` block, which is off by default. It lists the Tier 1, Tier 2 and denied workflow paths and the hosted runners of each repository. `relay.policy` reports the paths when the block is enabled.
+- The relay's broker client can request the workflow push and merge tokens. Nothing calls it yet.
+- `pair push` sends granted workflow files to the relay as a separate `relay.workflow_commit` request. If a push also has other changes, those are committed first and the workflow commit follows. `pair push` still refuses ungranted workflow files, workflow deletions and workflow files on `pr-pictures`.
+
+#### Why
+
+These are the parts that a lane needs before it can publish a workflow change that its issue names. The relay does not serve `relay.workflow_commit` yet, and no lane receives workflow grants, so behaviour does not change until later PRs add both.
+
+#### Decisions
+
+- A mixed push creates two commits. If the second one fails, the error names the first commit so that the lane can continue from the branch tip.
+- Enabling `workflows` without an explicit repository and path is refused, as are wildcards and repeated entries.
+
+### feat(relayd): add typed relay.workflow_commit RPC and isolation tests
+
+#### What changed
+
+- The relay serves `relay.workflow_commit`, which commits granted `.github/workflows/*` files to the lane's own issue branch. It checks the lane capability, the host policy, the grants and the branch, then compares each file with the live default branch.
+- The relay requests the workflow push token only after every check passes, and removes it from every reply. It uses the ordinary lane token to read GitHub.
+- A request that passes the file checks but names a branch that does not exist gets `branch_not_found`, so `pair push` can create the branch and retry.
+
+#### Why
+
+Lanes need one narrow way to publish a workflow change that their issue names. `relay.graphql` still refuses every workflow file. No lane receives workflow grants yet, so nothing can use the operation until a later PR adds them.
+
+#### Decisions
+
+- One query reads the branch tip, the default branch and the base files, so that all of them describe the same moment.
+- Symlinked, truncated or non-text base files count as unreadable and are refused.
+- Tier 2 files are accepted only when the relay is PR-only.
+
+### feat(relayd): add workflow PR classifier and founder workflow landing RPCs
+
+#### What changed
+
+- The founder can call `relay.classify_workflow_pr` to learn whether a pull request, at one exact head commit, changes no workflow file, is eligible for automated landing, needs a founder, or could not be verified.
+- The founder can call `relay.workflow_land` to merge an eligible pull request or arm auto-merge on it. The relay classifies the pull request again first, and uses the workflow merge token only for that one mutation.
+- Lanes are refused both operations. A PR-only relay refuses every landing.
+
+#### Why
+
+A pull request that changes `.github/workflows/*` may land without a founder only when every change is proven safe. `foremand` needs one place that decides this and holds the token for it. Nothing calls these operations yet, and lane merge requests are not guarded until a later PR.
+
+#### Decisions
+
+- The relay reads the pull request again after it lists the files. If the head, the base or the file count moved, the verdict is `unknown`.
+- Both names of a renamed file count as changed. A file list that does not match the pull request's file count is `unknown`.
+- A workflow pull request whose base is not the default branch, or that changes more than 16 workflow files, needs a founder.
+- A host without a workflow policy for the repository holds every workflow pull request.
+
+### feat(relayd): add unconditional lane workflow landing guard and dispatch refusal tests
+
+#### What changed
+
+- The relay classifies every pull request that a lane merges with `gh pr merge` or arms with `enablePullRequestAutoMerge`, and pins the request to the classified head commit. A plain `--disable-auto` is unchanged.
+- A pull request without workflow changes lands with the lane token. One that is eligible for automated landing uses the workflow merge token, in a request that does nothing else. Any other is refused.
+- `gh pr merge` needs exactly one pull request number, URL or branch. `enablePullRequestAutoMerge` needs its input in a GraphQL variable.
+
+#### Why
+
+Hosts share one lanes App, so a host without a workflow policy could otherwise land a workflow change that another host holds.
+
+#### Decisions
+
+- The guard runs on every host. Without a workflow policy for the repository, every workflow pull request needs a founder.
+- A branch selector is refused when a fork has an open pull request from a branch of the same name. Use the number instead.
+
+### feat(foremand): persist per-file workflow grants across launch and resume
+
+#### What changed
+
+- At launch, `foremand` intersects the issue's `touches` with the `workflows` policy of `foreman-relayd` and stores the resulting per-file grants on the lane. The lane's capability carries them.
+- Every mint checks the stored grants again against the current policy and sidecars. A resume never reads the issue body for grants, so an edited issue cannot add one.
+- A grant is minted only when the broker, relay, reviewer and, with Visual QA enabled, `foreman-qad` accept workflow claims and the broker's `workflow_app` covers the repository. Otherwise the lane starts without workflow authority.
+- The new `workflow_scope_decided` event reports the granted files, the refused files and the reasons. Lanes that touch no workflow file cause no extra sidecar requests and no event.
+
+#### Why
+
+A lane needs bounded authority to publish routine workflow edits, and that authority must not grow after launch. See [design record 0005](../docs/design/0005-autonomous-workflow-publication.md).
+
+#### Decisions
+
+- The stored grants are the ceiling for the whole attempt. A resume narrows only the minted capability, so a grant can return when the policy or a sidecar recovers.
+- A stored Tier 2 grant becomes Tier 1 when the host allows the file only in Tier 1. A stored Tier 1 grant is dropped when the host allows only Tier 2.
+
+### feat(foremand): guard PR landing with 4-state workflow classification
+
+#### What changed
+
+- Before `foremand` arms or merges a PR, previews `foreman rearm` or parks a lane after approval because its PR is already armed, `foreman-relayd` classifies the PR at its exact head.
+- A PR without workflow changes lands as before. One with only Tier 1 workflow changes lands through `relay.workflow_land`, by squash only. If GitHub reports a clean status, `foremand` checks the required checks and its authority again, then asks the relay to merge.
+- A PR that needs the founder is refused. An inconclusive answer, another head commit or an unreachable relay also lands nothing, and an arm owed after approval is tried again.
+- Disarming never asks for a classification, and `disable_auto_merge` refuses before one.
+- `foreman rearm` exits `1` for a definite refusal and keeps `2` for failures that decided nothing.
+
+#### Why
+
+A lane could arm a PR and then push a workflow file, and `foremand` would have confirmed or landed it without the relay's verdict. See [design record 0005](../docs/design/0005-autonomous-workflow-publication.md).
+
+#### Decisions
+
+- A host whose `foreman-relayd` is down can no longer arm or merge any PR through `foremand`, because it cannot rule out workflow changes.
+- A founder hold settles the arm owed after approval. An inconclusive verdict keeps it owed, so that a failed GitHub read does not strand the PR.
+
+### feat(doctor): add workflow publication readiness checks and update docs
+
+#### What changed
+
+- `foreman doctor` reports `workflow_publication` as `disabled`, `locally_ready` or `incompatible` for the repositories that the relay enables. A ready host also lists the `externally_unverified` GitHub settings that a founder must audit.
+- The check fails on every host whose broker configures `workflows` for lane tokens.
+- The setup, isolation and command guides cover the opt-in configuration, the relay operations and the audit.
+
+#### Why
+
+Workflow publication depends on settings in three daemons and on GitHub. A founder needs to see a local mismatch before a lane does, and which settings doctor cannot verify.
+
+#### Decisions
+
+- A relay that does not know `relay.policy` counts as `disabled`, because it predates workflow publication. Any other failure to read the policy fails the check.
+- The check skips when the relay probe did not pass, because that probe already reports the cause.
+- `allow_tier2` on a relay without `pr_only` fails, because the relay would refuse every Tier 2 change.
+
+### feat(foremand): guard manual armed-PR parking with workflow classification
+
+#### What changed
+
+- `foreman park-armed` and `pair land --park-armed` park a lane for an open, armed PR only after `foreman-relayd` classifies the PR at its live head as free of workflow changes or as Tier 1 only.
+- If the PR needs the founder, or the relay is unreachable, inconclusive or answers for another head commit, `foremand` refuses with `conflict`. The lane keeps running with its capability.
+- A merged PR still settles its lane without asking the relay.
+
+#### Why
+
+Requested parking was the last path that accepted an armed PR without the relay's verdict. See [design record 0005](../docs/design/0005-autonomous-workflow-publication.md).
+
 ## 0.341.0 — 2026-12-31
 
 ### feat(reviewerd): make low review findings non-blocking advisories

@@ -36,6 +36,8 @@ export interface NativeBundleManifest {
 export interface ExpectedNotices {
   repoRoot: string;
   target: ReleaseTarget;
+  /** Defaults to the packages that this checkout ships. */
+  packages?: readonly string[];
   expectedNoticesSha256?: string;
 }
 
@@ -92,10 +94,10 @@ export function buildManifest(
 /** Accepts only the reviewed notices for the bundle's target. */
 export function assertStagedNotices(
   bundleDir: string,
-  { repoRoot, target, expectedNoticesSha256 }: ExpectedNotices,
+  { repoRoot, target, packages, expectedNoticesSha256 }: ExpectedNotices,
 ): void {
   const content = readContained(realpathSync(bundleDir), NOTICES_PATH);
-  validateThirdPartyNotices(decodeUtf8(content), target);
+  validateThirdPartyNotices(decodeUtf8(content), target, packages);
   assert.equal(
     sha256(content),
     expectedNoticesSha256 ?? reviewedNoticesSha256(repoRoot, target),

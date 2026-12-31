@@ -1,0 +1,29 @@
+{
+  "packages": [
+    "foreman-brokerd",
+    "foreman-cli",
+    "foreman-coordinatord",
+    "foreman-diagd",
+    "foreman-pane-bridge",
+    "foreman-qad",
+    "foreman-relayd",
+    "foreman-reviewerd",
+    "foreman-roles-helper",
+    "foreman-rundir-helper",
+    "foremand",
+    "pair-cli",
+    "vps-observe"
+  ],
+  "nativeBinaries": [
+    "foreman",
+    "foreman-brokerd",
+    "foreman-coordinatord",
+    "foreman-diagd",
+    "foreman-pane-bridge",
+    "foreman-qad",
+    "foreman-relayd",
+    "foreman-reviewerd",
+    "foremand",
+    "pair"
+  ]
+}

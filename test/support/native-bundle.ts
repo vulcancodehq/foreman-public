@@ -5,6 +5,7 @@ import type { ReleaseTarget } from "../../scripts/packaging/homebrew.ts";
 import type { NativeBundleManifest } from "../../scripts/packaging/native-bundle.ts";
 import {
   NATIVE_BINARIES,
+  ROOT_HELPERS,
   type StageNativeBundleOptions,
 } from "../../scripts/packaging/native-release.ts";
 import {
@@ -87,17 +88,33 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.`,
 export const TEST_ONLY_RE =
   /foreman-(?:e2e|bench|test-support)|macos-e2e|test-support/;
 
-const ROOT_HELPERS = [
-  "foreman-roles-helper",
-  "foreman-rundir-helper",
-  "vps-observe",
-];
-
 const TEST_BINARIES = [
   "foreman-e2e-brokerd",
   "foreman-e2e-foreman",
   "foreman-e2e-foremand",
   "foreman-e2e-pair",
+];
+
+/** One package of `cargo metadata --no-deps`. */
+export const program = (name: string, ...binaries: string[]) => ({
+  name,
+  targets: [
+    { name: name.replaceAll("-", "_"), kind: ["lib"] },
+    ...binaries.map((binary) => ({ name: binary, kind: ["bin"] })),
+  ],
+});
+
+/** Every kind of workspace package, with all released programs. */
+export const workspace = [
+  program("foreman-git"),
+  program("foreman-cli", "foreman"),
+  program("pair-cli", "pair"),
+  ...NATIVE_BINARIES.filter((name) => !["foreman", "pair"].includes(name)).map(
+    (name) => program(name, name),
+  ),
+  ...ROOT_HELPERS.map((name) => program(name, name)),
+  program("foreman-e2e", "foreman-e2e-pair"),
+  program("foreman-bench", "foreman-bench"),
 ];
 
 /** Accepts exactly the production programs and no test-only path. */
@@ -115,7 +132,6 @@ export function assertProductionBundle(
       ...ROOT_HELPERS.map((name) => `share/foreman/libexec/${name}`),
     ].sort(),
   );
-  assert.equal(programs.length, 13);
   const paths = [...Object.keys(manifest.files), ...entries];
   assert.deepEqual(
     paths.filter((path) => TEST_ONLY_RE.test(path)),

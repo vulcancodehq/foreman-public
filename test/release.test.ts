@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -14,6 +16,14 @@ import { after, test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { isMap, isSeq, parseDocument } from "yaml";
 import { jsonRecord, readJsonRecord } from "../scripts/distribution/json.ts";
+import {
+  ROOT_HELPERS,
+  deriveBinaryInventory,
+  parseBinaryInventory,
+  readBinaryInventory,
+  releaseBuildArgs,
+  smokeCheckBinaries,
+} from "../scripts/packaging/binary-inventory.ts";
 import {
   extractWorkspaceMembers,
   syncCargoWorkspaceVersion,
@@ -37,6 +47,11 @@ import {
   type PublicationResult,
   type PublicationSource,
 } from "../scripts/packaging/publish-release.ts";
+import { stageNativeBundle } from "../scripts/packaging/native-release.ts";
+import {
+  NATIVE_BINARIES,
+  SHIPPED_CARGO_PACKAGES,
+} from "../scripts/packaging/released-programs.ts";
 import { resolveBaseline } from "../scripts/packaging/release-baseline.ts";
 import {
   parseBuildProvenance,
@@ -50,6 +65,7 @@ import {
   draftIntentWriter,
   releaseStateStore,
 } from "../scripts/packaging/release-state.ts";
+import { bundleOptions, program, workspace } from "./support/native-bundle.ts";
 import {
   hostRelease,
   releaseHost,
@@ -1940,6 +1956,326 @@ test("syncCargoWorkspaceVersion fails closed on missing or malformed [workspace.
     }
   } finally {
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+const reviewed = {
+  packages: SHIPPED_CARGO_PACKAGES,
+  nativeBinaries: NATIVE_BINARIES,
+};
+
+test("the binary inventory names exactly the released programs", () => {
+  assert.deepEqual([...NATIVE_BINARIES].sort(), [
+    "foreman",
+    "foreman-brokerd",
+    "foreman-coordinatord",
+    "foreman-diagd",
+    "foreman-pane-bridge",
+    "foreman-qad",
+    "foreman-relayd",
+    "foreman-reviewerd",
+    "foremand",
+    "pair",
+  ]);
+  assert.deepEqual(ROOT_HELPERS, [
+    "foreman-roles-helper",
+    "foreman-rundir-helper",
+    "vps-observe",
+  ]);
+  assert.equal(SHIPPED_CARGO_PACKAGES.length, 13);
+  assert.deepEqual(deriveBinaryInventory({ packages: workspace }), {
+    packages: SHIPPED_CARGO_PACKAGES,
+    nativeBinaries: NATIVE_BINARIES,
+  });
+});
+
+const without = (name: string) => workspace.filter((pkg) => pkg.name !== name);
+
+const refusedMetadata = [
+  [undefined, /./],
+  [{}, /Missing packages/],
+  [{ packages: [] }, /No package names/],
+  [{ packages: [{ name: "a" }] }, /Missing targets/],
+  [{ packages: [{ name: "a", targets: [{}] }] }, /Missing kind/],
+  [
+    { packages: [...workspace, { name: "extra", targets: [] }] },
+    /Package extra has no targets/,
+  ],
+  ...[[], [""], [" "], ["bin "], ["BIN"], [1], [null], ["lib", ""]].map(
+    (kind) =>
+      [
+        {
+          packages: [
+            ...workspace,
+            { name: "extra", targets: [{ name: "extra", kind }] },
+          ],
+        },
+        /Invalid target kind/,
+      ] as const,
+  ),
+  [
+    { packages: [...workspace, program("other", "pair")] },
+    /Duplicate binary name/,
+  ],
+  [
+    { packages: [...workspace, program("pair-cli", "other")] },
+    /Duplicate package name/,
+  ],
+  [{ packages: without("vps-observe") }, /Root helper vps-observe/],
+  [
+    {
+      packages: [
+        ...without("vps-observe"),
+        program("vps-observe", "vps-observe", "extra"),
+      ],
+    },
+    /Root helper vps-observe/,
+  ],
+  [
+    {
+      packages: [...without("vps-observe"), program("renamed", "vps-observe")],
+    },
+    /Root helper vps-observe/,
+  ],
+  [{ packages: without("foreman-e2e") }, /Missing unreleased package/],
+] as const;
+
+test("the binary inventory refuses unsafe, ambiguous and incomplete metadata", () => {
+  for (const name of [
+    "../evil",
+    "foo;rm",
+    "Foo",
+    "foo_bar",
+    "-p",
+    "$(id)",
+    "a b",
+    "foo\n",
+    "",
+  ]) {
+    for (const pkg of [program(name, "ok"), program("ok", name)])
+      assert.throws(
+        () => deriveBinaryInventory({ packages: [...workspace, pkg] }),
+        /Invalid (?:package|binary) name/,
+        name,
+      );
+    assert.throws(
+      () =>
+        parseBinaryInventory({ ...reviewed, nativeBinaries: ["pair", name] }),
+      /Invalid native binary name/,
+      name,
+    );
+  }
+  for (const [metadata, error] of refusedMetadata)
+    assert.throws(() => deriveBinaryInventory(metadata), error);
+});
+
+test("the inventory snapshot keeps helpers, unreleased crates and releases apart", () => {
+  assert.deepEqual(parseBinaryInventory(reviewed), reviewed);
+  assert.deepEqual(readBinaryInventory(), reviewed);
+  const { packages, nativeBinaries } = reviewed;
+  for (const [change, error] of [
+    ...ROOT_HELPERS.flatMap((helper) => [
+      [
+        { nativeBinaries: [...nativeBinaries, helper] },
+        /Root helper listed as a native binary/,
+      ] as const,
+      [
+        { packages: packages.filter((name) => name !== helper) },
+        /Missing root helper/,
+      ] as const,
+    ]),
+    ...["foreman-e2e", "foreman-bench"].flatMap((name) => [
+      [{ packages: [...packages, name] }, /Unreleased package/] as const,
+      [
+        { nativeBinaries: [...nativeBinaries, name] },
+        /Unreleased package/,
+      ] as const,
+    ]),
+    [{ packages: [...packages, "pair-cli"] }, /Duplicate package/],
+    [{ nativeBinaries: [...nativeBinaries, "pair"] }, /Duplicate native/],
+    [{ nativeBinaries: [] }, /No native binary names/],
+    [{ packages: "pair-cli" }, /Missing packages/],
+    [{ packages: undefined }, /Missing packages/],
+    [{ extra: [] }, /Unexpected or missing/],
+  ] as const)
+    assert.throws(
+      () => parseBinaryInventory({ ...reviewed, ...change }),
+      error,
+    );
+});
+
+test("a new binary package joins the build and the smoke check", () => {
+  const work = mkdtempSync(join(tmpdir(), "foreman-inventory-new-"));
+
+  after(() => rmSync(work, { recursive: true, force: true }));
+
+  const inventory = deriveBinaryInventory({
+    packages: [...workspace, program("new-tool-cli", "new-tool")],
+  });
+  assert.deepEqual(
+    inventory.nativeBinaries.filter((name) => !NATIVE_BINARIES.includes(name)),
+    ["new-tool"],
+  );
+  const args = releaseBuildArgs(inventory, "aarch64-apple-darwin");
+  assert.equal(args[args.indexOf("new-tool-cli") - 1], "-p");
+  for (const name of inventory.nativeBinaries)
+    writeFileSync(
+      join(work, name),
+      name === "foreman"
+        ? `#!/bin/sh\n[ "$*" = "--version --json" ] && echo '{"version":"1.2.3"}'\n`
+        : `#!/bin/sh\n[ "$*" = --version ] && echo "${name} 1.2.3"\n`,
+      { mode: 0o755 },
+    );
+  smokeCheckBinaries(inventory, work, "1.2.3");
+  assert.throws(
+    () => smokeCheckBinaries(inventory, work, "1.2.4"),
+    /foreman has the wrong version/,
+  );
+  writeFileSync(join(work, "new-tool"), "#!/bin/sh\necho new-tool 1.2.2\n");
+  assert.throws(
+    () => smokeCheckBinaries(inventory, work, "1.2.3"),
+    /new-tool has the wrong version/,
+  );
+  rmSync(join(work, "new-tool"));
+  assert.throws(() => smokeCheckBinaries(inventory, work, "1.2.3"), /ENOENT/);
+});
+
+function inventoryLab() {
+  const work = mkdtempSync(join(tmpdir(), "foreman-inventory-cli-"));
+
+  after(() => rmSync(work, { recursive: true, force: true }));
+
+  const metadata = join(work, "metadata.json");
+  const recorded = join(work, "args");
+  const snapshot = join(work, "scripts/packaging/binary-inventory.json");
+  mkdirSync(join(work, "scripts/packaging"), { recursive: true });
+  writeFileSync(
+    join(work, "cargo"),
+    `#!/bin/sh\n[ "$1" = metadata ] && exec cat "${metadata}"\nprintf '%s\\n' "$PWD" "$@" > "${recorded}"\n`,
+    { mode: 0o755 },
+  );
+
+  return {
+    work,
+    snapshot,
+    /** Runs a packaging script and returns the Cargo command that it reached. */
+    run: (packages: unknown, script: string, ...args: string[]) => {
+      writeFileSync(metadata, JSON.stringify({ packages }));
+      rmSync(recorded, { force: true });
+      const { status, stderr } = spawnSync(
+        process.execPath,
+        [join(import.meta.dirname, "../scripts/packaging", script), ...args],
+        {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${work}:${process.env.PATH}` },
+        },
+      );
+      const cargo = existsSync(recorded)
+        ? readFileSync(recorded, "utf8").trim().split("\n")
+        : undefined;
+
+      return { status, stderr, cargo };
+    },
+  };
+}
+
+const TARGET_FLAGS = ["--target", "aarch64-apple-darwin"];
+const extended = [...workspace, program("new-tool-cli", "new-tool")];
+
+test("the inventory CLI builds the live workspace and refuses a stale snapshot", () => {
+  const { run: runScript } = inventoryLab();
+
+  const build = (packages: unknown, ...flags: string[]) =>
+    runScript(
+      packages,
+      "binary-inventory.ts",
+      "build",
+      ...TARGET_FLAGS,
+      ...flags,
+    );
+
+  for (const [result, error] of [
+    [build(extended), /is out of date/],
+    [build([]), /No package names/],
+    [build(workspace, "--version", "1.2.3"), /Usage/],
+  ] as const) {
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, error);
+    assert.equal(result.cargo, undefined);
+  }
+  const built = build(workspace);
+  assert.equal(built.status, 0, built.stderr);
+  assert.deepEqual(built.cargo, [
+    join(import.meta.dirname, ".."),
+    "build",
+    "--locked",
+    "--release",
+    ...TARGET_FLAGS,
+    ...SHIPPED_CARGO_PACKAGES.flatMap((name) => ["-p", name]),
+  ]);
+});
+
+test("packaging commands compare --repo-root with its own snapshot", () => {
+  const { work, snapshot, run: runScript } = inventoryLab();
+  const root = ["--repo-root", work];
+  const commands = [
+    ["binary-inventory.ts", "build", ...TARGET_FLAGS, ...root],
+    ["third-party-notices.ts", "check", ...TARGET_FLAGS, ...root],
+    [
+      "third-party-notices.ts",
+      "generate",
+      ...TARGET_FLAGS,
+      "--out",
+      join(work, "notices.md"),
+      ...root,
+    ],
+  ] as const;
+  const smoke = ["smoke", ...TARGET_FLAGS, "--version", "1.2.3", ...root];
+  writeFileSync(snapshot, JSON.stringify(reviewed));
+  for (const [script, ...args] of commands) {
+    const { status, stderr, cargo } = runScript(extended, script, ...args);
+    assert.equal(status, 2);
+    assert.match(stderr, /is out of date/);
+    assert.equal(cargo, undefined);
+  }
+  const stale = runScript(extended, "binary-inventory.ts", ...smoke);
+  assert.match(stale.stderr, /is out of date/);
+
+  writeFileSync(snapshot, "{}");
+  const updated = runScript(extended, "binary-inventory.ts", "update", ...root);
+  assert.equal(updated.status, 0, updated.stderr);
+  assert.deepEqual(
+    readBinaryInventory(work),
+    deriveBinaryInventory({ packages: extended }),
+  );
+  for (const [script, ...args] of commands) {
+    const { stderr, cargo } = runScript(extended, script, ...args);
+    assert.doesNotMatch(stderr, /is out of date/);
+    assert.equal(cargo?.[0], realpathSync(work));
+    assert.ok(cargo.includes("new-tool-cli"));
+  }
+  const matching = runScript(extended, "binary-inventory.ts", ...smoke);
+  assert.match(matching.stderr, /ENOENT/);
+});
+
+test("staging follows the snapshot of its repository root", async () => {
+  const { work, snapshot } = inventoryLab();
+  const options = {
+    ...bundleOptions(work, "aarch64-apple-darwin"),
+    repoRoot: work,
+  };
+  for (const [name, error] of [
+    ["new-tool", /Missing required native binary: .*new-tool/],
+    ["vps-observe", /Root helper listed as a native binary/],
+  ] as const) {
+    writeFileSync(
+      snapshot,
+      JSON.stringify({
+        ...reviewed,
+        nativeBinaries: [...NATIVE_BINARIES, name],
+      }),
+    );
+    await assert.rejects(stageNativeBundle(options), error);
   }
 });
 

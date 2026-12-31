@@ -1,22 +1,9 @@
 import assert from "node:assert/strict";
 import type { Notice } from "./crate-licenses.ts";
 import type { ReleaseTarget } from "./homebrew.ts";
+import { SHIPPED_CARGO_PACKAGES } from "./released-programs.ts";
 
-export const SHIPPED_CARGO_PACKAGES = [
-  "foreman-cli",
-  "foreman-roles-helper",
-  "foreman-rundir-helper",
-  "pair-cli",
-  "foremand",
-  "foreman-brokerd",
-  "foreman-relayd",
-  "foreman-reviewerd",
-  "foreman-qad",
-  "foreman-diagd",
-  "foreman-coordinatord",
-  "foreman-pane-bridge",
-  "vps-observe",
-] as const;
+export { SHIPPED_CARGO_PACKAGES };
 
 export interface NoticeEntry {
   name: string;
@@ -29,6 +16,7 @@ export interface NoticeEntry {
 export interface NoticesDocument {
   target: ReleaseTarget;
   toolchain: string;
+  packages: readonly string[];
   libraries: { name: string; details: string[]; text: string }[];
   rust: NoticeEntry[];
   crates: NoticeEntry[];
@@ -45,12 +33,14 @@ const BUNDLED = "## Bundled C Libraries";
 const RUST = "## Rust Standard Library";
 const CRATES = "## Shipped Third-Party Crates";
 const TEXTS = "## License and Notice Texts";
-const SHIPPED = [...SHIPPED_CARGO_PACKAGES].sort().join(", ");
 
 const COPYRIGHT_RE =
   /^[\s/*#]*((?:portions )?(?:copyright\s*(?:\(c\)|©|\d{4}|the\s)|©|\(c\)\s*\d{4}).*)$/gim;
 const PLACEHOLDER_RE = /[[{<](?:yyyy|year)/i;
 const REFERENCE_RE = /\[TEXT-\d{3,}\]/g;
+
+const shippedPackages = (packages: readonly string[]) =>
+  [...packages].sort().join(", ");
 
 function fenced(text: string): string {
   const runs = [...text.matchAll(/`+/g)].map(([run]) => run.length);
@@ -127,7 +117,7 @@ export function renderNoticesDocument(document: NoticesDocument): string {
     TITLE,
     `Target: ${target}`,
     `Toolchain: ${toolchain}`,
-    `Shipped Packages: ${SHIPPED}`,
+    `Shipped Packages: ${shippedPackages(document.packages)}`,
     `Third-Party Crates: ${crates.length}`,
     `Bundled C Libraries: ${bundled.length}`,
     BUNDLED,
@@ -206,6 +196,7 @@ function references(entries: readonly Section[]): Set<string> {
 export function validateThirdPartyNotices(
   content: string,
   expectedTarget: ReleaseTarget,
+  packages: readonly string[] = SHIPPED_CARGO_PACKAGES,
 ): void {
   const [title, ...sections] = parseSections(content);
   assert.equal(title?.heading, TITLE, "Third-party notices lack their title");
@@ -219,7 +210,7 @@ export function validateThirdPartyNotices(
   assert.equal(header.get("Target"), expectedTarget, "Wrong notices target");
   assert.equal(
     header.get("Shipped Packages"),
-    SHIPPED,
+    shippedPackages(packages),
     "Wrong shipped packages in third-party notices",
   );
   const [bundled = [], rust = [], crates = [], texts = []] =

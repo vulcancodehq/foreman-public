@@ -17,6 +17,7 @@ import { isMap, isSeq, parseDocument } from "yaml";
 import {
   NATIVE_BINARIES,
   RELEASE_TARGETS,
+  ROOT_HELPERS,
   renderHomebrewFormula,
   stageNativeBundle,
   writeSha256Sums,
@@ -112,11 +113,7 @@ test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256
 test("stageNativeBundle fails closed on missing or non-executable binary", async () => {
   const work = mkdtempSync(join(tmpdir(), "foreman-native-fail-"));
   try {
-    for (const helper of [
-      "foreman-roles-helper",
-      "foreman-rundir-helper",
-      "vps-observe",
-    ]) {
+    for (const helper of ROOT_HELPERS) {
       const options = bundleOptions(work, "aarch64-apple-darwin");
       rmSync(join(options.targetDir, helper));
       await assert.rejects(

@@ -5,6 +5,10 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { jsonRecord } from "../distribution/json.ts";
 import {
+  currentBinaryInventory,
+  updateBinaryInventory,
+} from "./binary-inventory.ts";
+import {
   assertLicensed,
   readCrateNotices,
   type ShippedPackage,
@@ -49,6 +53,8 @@ export interface NoticesInput {
   lock: string;
   /** Channel that `rust-toolchain.toml` pins. */
   toolchain: string;
+  /** Workspace packages that the release ships. */
+  packages?: readonly string[];
   reviewed: ReviewedNotices;
 }
 
@@ -206,17 +212,23 @@ function bundledSqlite(crates: readonly ShippedCrate[]) {
 }
 
 export function renderThirdPartyNotices(input: NoticesInput): GeneratedNotices {
-  const { target, toolchain, reviewed } = input;
+  const {
+    target,
+    toolchain,
+    reviewed,
+    packages = SHIPPED_CARGO_PACKAGES,
+  } = input;
   const crates = resolveShippedCrates(input);
   const sqlite = bundledSqlite(crates);
   const content = renderNoticesDocument({
     target,
     toolchain,
+    packages,
     libraries: sqlite ? [sqlite.library] : [],
     rust: libraryEntries(input),
     crates: crates.map(({ pkg }) => crateEntry(pkg, reviewed)),
   });
-  validateThirdPartyNotices(content, target);
+  validateThirdPartyNotices(content, target, packages);
 
   return {
     content,
@@ -254,6 +266,7 @@ function cargo(repoRoot: string, args: readonly string[]): string {
 export function generateThirdPartyNotices(
   repoRoot: string,
   target: ReleaseTarget,
+  packages: readonly string[] = currentBinaryInventory(repoRoot).packages,
 ): GeneratedNotices {
   const metadata: unknown = JSON.parse(
     cargo(repoRoot, [
@@ -273,13 +286,14 @@ export function generateThirdPartyNotices(
     "none",
     "--format",
     "{p}|{f}",
-    ...SHIPPED_CARGO_PACKAGES.flatMap((name) => ["-p", name]),
+    ...packages.flatMap((name) => ["-p", name]),
   ]);
 
   return renderThirdPartyNotices({
     target,
     tree,
     metadata,
+    packages,
     lock: readFileSync(join(repoRoot, "Cargo.lock"), "utf8"),
     toolchain: readDependencyPins(repoRoot).toolchainChannel,
     reviewed: loadReviewedNotices(join(repoRoot, "packaging", "notices")),
@@ -307,10 +321,16 @@ function check(args: string[], repoRoot: string): void {
   });
   const { target, "all-targets": all = false } = values;
   assert.ok(all === (target === undefined), USAGE);
-  for (const selected of target
+  const selectedTargets = target
     ? [assertReleaseTarget(target)]
-    : RELEASE_TARGETS) {
-    const { inventory } = generateThirdPartyNotices(repoRoot, selected);
+    : RELEASE_TARGETS;
+  const { packages } = currentBinaryInventory(repoRoot);
+  for (const selected of selectedTargets) {
+    const { inventory } = generateThirdPartyNotices(
+      repoRoot,
+      selected,
+      packages,
+    );
     assertInventory(repoRoot, selected, inventory);
     console.log(`Third-party notices match the inventory for ${selected}`);
   }
@@ -318,10 +338,11 @@ function check(args: string[], repoRoot: string): void {
 
 function updateInventory(args: string[], repoRoot: string): void {
   parseArgs({ args, options: {} });
+  const { packages } = updateBinaryInventory(repoRoot);
   const targets = Object.fromEntries(
     RELEASE_TARGETS.map((target) => [
       target,
-      generateThirdPartyNotices(repoRoot, target).inventory,
+      generateThirdPartyNotices(repoRoot, target, packages).inventory,
     ]),
   );
   const path = inventoryPath(repoRoot);

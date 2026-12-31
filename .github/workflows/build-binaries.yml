@@ -77,20 +77,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "$TARGET" \
-            -p foreman-cli \
-            -p foreman-roles-helper \
-            -p foreman-rundir-helper \
-            -p pair-cli \
-            -p foremand \
-            -p foreman-brokerd \
-            -p foreman-relayd \
-            -p foreman-reviewerd \
-            -p foreman-qad \
-            -p foreman-diagd \
-            -p foreman-coordinatord \
-            -p foreman-pane-bridge \
-            -p vps-observe
+          node scripts/packaging/binary-inventory.ts build --target "$TARGET"
       - name: Smoke-check binary versions
         shell: bash
         env:
@@ -98,15 +85,9 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
-          bin_dir="target/$TARGET/release"
-          foreman_json=$("$bin_dir/foreman" --version --json)
-          foreman_ver=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$foreman_json")
-          test "$foreman_ver" = "$VERSION"
-          for bin in pair foremand foreman-brokerd foreman-relayd foreman-reviewerd foreman-qad foreman-diagd foreman-coordinatord foreman-pane-bridge; do
-            out=$("$bin_dir/$bin" --version)
-            echo "$out"
-            test "$out" = "$bin $VERSION"
-          done
+          node scripts/packaging/binary-inventory.ts smoke \
+            --target "$TARGET" \
+            --version "$VERSION"
       - name: Stage native release bundle
         shell: bash
         env:

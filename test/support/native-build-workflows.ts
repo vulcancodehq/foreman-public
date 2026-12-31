@@ -4,7 +4,6 @@ import { parseDocument } from "yaml";
 import { jsonRecord } from "../../scripts/distribution/json.ts";
 import { list, type Fields } from "../../scripts/packaging/json-fields.ts";
 import { RELEASE_TARGETS } from "../../scripts/packaging/native-release.ts";
-import { SHIPPED_CARGO_PACKAGES } from "../../scripts/packaging/third-party-notices.ts";
 import { TEST_ONLY_RE } from "./native-bundle.ts";
 
 const RUNNERS = {
@@ -27,13 +26,27 @@ done
 `,
 };
 
-const BUILD = "cargo build --locked --release";
+const BUILD = "node scripts/packaging/binary-inventory.ts build";
 const BUILD_STEP = {
   name: "Build native release binaries",
   shell: "bash",
   env: { TARGET: "${{ matrix.target }}" },
   run: `set -euo pipefail
-${[`${BUILD} --target "$TARGET"`, ...SHIPPED_CARGO_PACKAGES.map((name) => `  -p ${name}`)].join(" \\\n")}
+${BUILD} --target "$TARGET"
+`,
+};
+
+const SMOKE_STEP = {
+  name: "Smoke-check binary versions",
+  shell: "bash",
+  env: {
+    TARGET: "${{ matrix.target }}",
+    VERSION: "${{ steps.release.outputs.version }}",
+  },
+  run: `set -euo pipefail
+node scripts/packaging/binary-inventory.ts smoke \\
+  --target "$TARGET" \\
+  --version "$VERSION"
 `,
 };
 
@@ -48,11 +61,11 @@ const mentionsCargo = (value: string) =>
     value.replace(/\\\n|["'\\]/g, "").replace(/\bCargo\.(?:lock|toml)\b/g, ""),
   );
 
-/** Requires both approved steps word for word, and no mention of Cargo outside them. */
+/** Requires the approved steps word for word, and no mention of Cargo outside them. */
 function assertOnlyShippedBuild(workflow: Fields): void {
   const jobs = jsonRecord(workflow.jobs);
   const steps = list(jsonRecord(jobs.build), "steps");
-  const approved = [PATH_STEP, BUILD_STEP];
+  const approved = [PATH_STEP, BUILD_STEP, SMOKE_STEP];
 
   const isApproved = (step: unknown) =>
     approved.some((expected) => isDeepStrictEqual(step, expected));
@@ -114,7 +127,7 @@ export function assertRefusesOtherBuilds(
   name: keyof typeof RUNNERS,
 ): void {
   verifyBuildWorkflow(yaml, name);
-  const other = 'bin_dir="target/$TARGET/release"';
+  const other = "notices=dist-native-notices/THIRD_PARTY_NOTICES.md";
 
   const insert = (before: string) => (command: string) =>
     yaml.replace(before, () => `${command}\n          ${before}`);
@@ -123,8 +136,8 @@ export function assertRefusesOtherBuilds(
     ...OTHER_FLAGS.map((flag) => yaml.replace(BUILD, `${BUILD} ${flag}`)),
     ...OTHER_COMMANDS.map(insert(BUILD)),
     insert(BUILD)('tool=car; "${tool}go" build --all'),
-    yaml.replace(BUILD, "cargo build --release"),
-    yaml.replace(/-p pair-cli \\\n/, "\\\n"),
+    yaml.replace(BUILD, "cargo build --locked --release"),
+    yaml.replace("binary-inventory.ts smoke", "binary-inventory.ts build"),
     yaml.replace(`- name: ${BUILD_STEP.name}`, "$&\n        if: always()"),
     yaml.replace(
       /^( +- name: Build native(?:.*\n)+?)(?= +- name: Smoke)/m,
@@ -151,7 +164,6 @@ export function verifyBuildWorkflow(yaml: string, name: keyof typeof RUNNERS) {
   const workflow = parseDocument(yaml);
   assert.deepEqual(workflow.errors, []);
   assert.ok(yaml.includes("ref: refs/tags/${{ steps.release.outputs.tag }}"));
-  assert.match(yaml, /test "\$out" = "\$bin \$VERSION"/);
   assertOnlyShippedBuild(jsonRecord(workflow.toJS()));
   assert.doesNotMatch(yaml, TEST_ONLY_RE);
   assert.doesNotMatch(

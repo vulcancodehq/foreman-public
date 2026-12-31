@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { ROOT_HELPERS, readBinaryInventory } from "./binary-inventory.ts";
 import {
   NOTICES_PATH,
   assertStagedNotices,
@@ -32,34 +33,18 @@ import {
   type ReleaseTarget,
   type RenderHomebrewFormulaOptions,
 } from "./homebrew.ts";
+import { NATIVE_BINARIES } from "./released-programs.ts";
 
 export {
   DEFAULT_REPO,
+  NATIVE_BINARIES,
   RELEASE_TARGETS,
+  ROOT_HELPERS,
   renderHomebrewFormula,
   writeSha256Sums,
   type ReleaseTarget,
   type RenderHomebrewFormulaOptions,
 };
-
-export const NATIVE_BINARIES = [
-  "foreman",
-  "pair",
-  "foremand",
-  "foreman-brokerd",
-  "foreman-relayd",
-  "foreman-reviewerd",
-  "foreman-qad",
-  "foreman-diagd",
-  "foreman-coordinatord",
-  "foreman-pane-bridge",
-] as const;
-
-const ROOT_HELPERS = [
-  "foreman-roles-helper",
-  "foreman-rundir-helper",
-  "vps-observe",
-] as const;
 
 const LAUNCHD_PLIST_RE = /^com\.vulcancodehq\.foreman\.[a-z]+\.plist$/;
 const QA_SHIMS = [
@@ -110,8 +95,12 @@ function stageExecutable(src: string, dest: string): void {
   copyFileWithMode(src, dest, 0o755);
 }
 
-function stageBinaries(targetDir: string, bundleDir: string): void {
-  for (const binary of NATIVE_BINARIES) {
+function stageBinaries(
+  nativeBinaries: readonly string[],
+  targetDir: string,
+  bundleDir: string,
+): void {
+  for (const binary of nativeBinaries) {
     stageExecutable(join(targetDir, binary), join(bundleDir, "bin", binary));
   }
   for (const helper of ROOT_HELPERS) {
@@ -209,15 +198,16 @@ export async function stageNativeBundle(
   const { repoRoot, targetDir, version, noticesPath, outDir } = options;
   assert.match(version, SEMVER_RE, `Invalid semver: ${version}`);
   const target = assertReleaseTarget(options.target);
+  const { packages, nativeBinaries } = readBinaryInventory(repoRoot);
   const bundleName = `foreman-${version}-${target}`;
   const stageRoot = mkdtempSync(join(tmpdir(), "foreman-native-stage-"));
   const bundleDir = join(stageRoot, bundleName);
   mkdirSync(bundleDir, { recursive: true });
   try {
-    stageBinaries(targetDir, bundleDir);
+    stageBinaries(nativeBinaries, targetDir, bundleDir);
     stageShareAssets(repoRoot, bundleDir);
     copyFileWithMode(noticesPath, join(bundleDir, NOTICES_PATH), 0o644);
-    assertStagedNotices(bundleDir, options);
+    assertStagedNotices(bundleDir, { ...options, packages });
     const manifest = buildManifest(bundleDir, version, target);
     const manifestPath = join(bundleDir, "NATIVE-MANIFEST.json");
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {

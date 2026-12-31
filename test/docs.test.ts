@@ -144,6 +144,93 @@ test("doc CLI validator rejects unknown root flags, short flags, chains, and tra
   }
 });
 
+const mirrorHygiene: [string, RegExp][] = [
+  [
+    "home directory",
+    /\/Users\/|(?<![\w.~}-]|<[\w-]+>)\/home\/|\b[A-Za-z]:(?:\\+|\/)(?i:users)[\\/]/,
+  ],
+  [
+    "temporary folder",
+    /\/private\/tmp\/|\/var\/folders\/|(?<![\w.~}-]|<[\w-]+>)\/tmp\//,
+  ],
+  ["local state directory", /\/\.local\/state\//],
+  ["private key", /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY/],
+  [
+    "token",
+    /\b(?:gh[pousr]_\w{20,}|github_pat_\w{20,}|sk-[\w-]{20,}|xox[abeoprs]-[\w-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{30,})/,
+  ],
+];
+
+function hygieneFindings(text: string): string[] {
+  return text
+    .split("\n")
+    .flatMap((line, index) =>
+      mirrorHygiene
+        .filter(([, pattern]) => pattern.test(line))
+        .map(([name]) => `${index + 1}: ${name}`),
+    );
+}
+
+test("RFC hygiene rejects local paths and credentials inside fenced blocks", () => {
+  const secret = "A1b2".repeat(10);
+  const rejected: Record<string, string[]> = {
+    "home directory": [
+      "/Users/dev/repo",
+      "file:///home/dev/repo",
+      "echo result >/home/dev/report",
+      String.raw`C:\Users\dev`,
+      String.raw`C:\\Users\\dev`,
+      String.raw`c:\users\dev`,
+      "C:/USERS/dev",
+    ],
+    "temporary folder": [
+      "/tmp/run",
+      "echo result >/tmp/run/output",
+      "echo result 2>>/tmp/run/output",
+      "/private/tmp/run",
+      "/var/folders/ab/run",
+      "/private/var/folders/ab/run",
+    ],
+    "local state directory": ["~/.local/state/foreman/run"],
+    "private key": ["", "OPENSSH ", "RSA "].map(
+      (kind) => `-----BEGIN ${kind}${"PRIVATE KEY"}-----`,
+    ),
+    token: [
+      `ghp_${secret}`,
+      `ghs_${secret}`,
+      `github_pat_${secret}`,
+      `sk-ant-${secret}`,
+      `xoxb-${secret}`,
+      `AKIA${"A1B2".repeat(4)}`,
+      `AIza${secret}`,
+    ],
+  };
+  for (const [name, samples] of Object.entries(rejected))
+    for (const sample of samples)
+      assert.deepEqual(
+        hygieneFindings(`# RFC\n\n\`\`\`sh\nrun "${sample}"\n\`\`\``),
+        [`4: ${name}`],
+        sample,
+      );
+  for (const text of [
+    "~/.config/herdr-app/settings.json",
+    "<run-dir>/tmp/output and <run-dir>/home/index.md",
+    "docs/home/index.md and target/tmp/output",
+    "https://example.com/home/page",
+    "GET /users/{id} with a ghp_ token or an sk-ant- key",
+  ])
+    assert.deepEqual(hygieneFindings(text), [], text);
+});
+
+test("checked-in RFCs contain no local paths or credentials", () => {
+  for (const file of docs.filter((file) => file.startsWith("docs/rfcs/")))
+    assert.deepEqual(
+      hygieneFindings(readFileSync(resolve(root, file), "utf8")),
+      [],
+      file,
+    );
+});
+
 test("live documentation foreman and pair CLI spans exist in Rust CLIs", () => {
   const files = [
     "README.md",

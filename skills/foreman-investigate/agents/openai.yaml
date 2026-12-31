@@ -1,5 +1,5 @@
 interface:
   display_name: "Foreman investigate"
-  short_description: "Answer technical questions with pinned source and bounded evidence"
+  short_description: "Answer technical questions or draft private RFCs from pinned source"
 policy:
   allow_implicit_invocation: false

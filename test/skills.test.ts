@@ -1,17 +1,124 @@
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { rustCliSpanFlags } from "./support/rust-inventory.ts";
-import { readRendered } from "./support/skill-text.ts";
+import { renderSkill } from "./support/skill-text.ts";
 
-test("investigation command examples use supported Rust CLI flags and read-only GitHub operations", () => {
-  const skill = readRendered("foreman-investigate");
-  const spans = [...skill.matchAll(/`([^`\n]+)`/g)].map((match) => match[1]!);
-  for (const span of spans.filter((span) => span.startsWith("foreman "))) {
-    assert.doesNotThrow(() => rustCliSpanFlags(span), span);
-  }
-  for (const span of spans.filter((span) => span.startsWith("gh ")))
-    assert.match(
-      span,
-      /^gh (?:issue view|pr view|repo view|api repos\/<repo>\/commits\/<(?:default|commit)>)/,
-    );
+const directory = "skills/foreman-investigate";
+const source = new Map(
+  readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry): [string, string] => {
+      const path = join(entry.parentPath, entry.name);
+
+      return [relative(directory, path), readFileSync(path, "utf8")];
+    }),
+);
+
+const readOnlyGithub =
+  /^gh (?:(?:issue|pr) (?:view|list)|repo view|api repos\/<repo>\/commits\/<(?:default|commit)>)(?= |$)/;
+const apiWriteFlag = /[\s"'](?:-[XfF]|--(?:method|field|raw-field|input)\b)/;
+
+function commandsIn(text: string, binary: "foreman" | "gh"): string[] {
+  const joined = text.replace(/\\\r?\n[ \t]*/g, " ");
+  const occurrence = new RegExp(
+    `(?<![\\w.-])(?=(${binary}(?=\\s)[^\`\\n]*))`,
+    "g",
+  );
+
+  return [...joined.matchAll(occurrence)].map(([, command = ""]) => command);
+}
+
+function fencesWithBackticks(text: string): string[] {
+  const fence =
+    /^(?:[ \t>]|[-*+] |\d+[.)] )*(`{3,}|~{3,})[ \t]*([^\s`]*)[^\n]*\n([\s\S]*?)(?:^[ \t>]*\1[`~]*[ \t]*$|(?![\s\S]))/gm;
+
+  return [...text.matchAll(fence)]
+    .filter(
+      ([, , language, body = ""]) =>
+        language !== "markdown" && body.includes("`"),
+    )
+    .map(([block]) => block);
+}
+
+function disallowedGithubCommands(text: string): string[] {
+  return commandsIn(text, "gh").filter(
+    (command) => !readOnlyGithub.test(command) || apiWriteFlag.test(command),
+  );
+}
+
+function validateForemanCommands(text: string): void {
+  for (const command of commandsIn(text, "foreman")) rustCliSpanFlags(command);
+}
+
+test("the read-only GitHub check rejects writes wherever gh appears", () => {
+  for (const text of [
+    "`gh pr merge <n>`",
+    "`gh issue create --repo <repo>`",
+    "`gh issue view <n> && gh pr merge <n>`",
+    "`gh api repos/<repo>/commits/<default> -X POST`",
+    "`gh api repos/<repo>/commits/<default> -XPOST`",
+    "`gh api repos/<repo>/issues`",
+    "`echo ready && gh pr merge <n>`",
+    "`echo $(gh pr merge <n>)`",
+    '`gh pr view "$(gh pr create --fill)"`',
+    "```sh\ngh api repos/<repo>/commits/<default> \\\n  -X POST\n```",
+    "```sh\ngh pr create\n```",
+    "```powershell\ngh pr merge 123\n```",
+  ])
+    assert.equal(disallowedGithubCommands(text).length, 1, text);
 });
+
+test("the Foreman command check rejects unknown flags wherever foreman appears", () => {
+  const valid = "foreman context --skill investigate --json";
+  const invalid = "foreman context --unknown-context-flag";
+  for (const wrap of [
+    (command: string) => `\`${command}\``,
+    (command: string) => `\`echo ready && ${command}\``,
+    (command: string) => `\`\`\`markdown\nRun \`${command}\`.\n\`\`\``,
+    (command: string) => `\`\`\`powershell\n${command}\n\`\`\``,
+    (command: string) =>
+      `\`\`\`sh\n${command.replace(" --", " \\\n  --")}\n\`\`\``,
+  ]) {
+    assert.doesNotThrow(() => validateForemanCommands(wrap(valid)));
+    assert.throws(() => validateForemanCommands(wrap(invalid)), wrap(invalid));
+  }
+});
+
+test("fenced commands reject backticks that would hide later arguments", () => {
+  for (const command of [
+    "foreman context --args-file `mktemp` --unknown-context-flag",
+    'gh api repos/<repo>/commits/<default> -H "X: `id`" -X POST',
+  ])
+    for (const text of [
+      `\`\`\`sh\n${command}\n\`\`\``,
+      `\`\`\`\n${command}\n\`\`\``,
+      `~~~powershell\n${command}\n~~~`,
+      `1. \`\`\`sh\n   ${command}\n   \`\`\``,
+      `\`\`\`sh\n${command}`,
+      `\`\`\`markdown\nRun \`foreman state\`.\n\`\`\`\n\n\`\`\`sh\n${command}\n\`\`\``,
+    ])
+      assert.equal(fencesWithBackticks(text).length, 1, text);
+
+  for (const text of [
+    "```sh\nforeman state\n```\n\nRun `foreman state`.\n\n```sh\nforeman plan\n```",
+    "```markdown\nRun `foreman state`.\n```",
+  ])
+    assert.deepEqual(fencesWithBackticks(text), [], text);
+});
+
+for (const host of ["claude", "codex", "agy"] as const)
+  test(`investigation ${host} commands use supported Rust CLI flags and read-only GitHub operations`, () => {
+    const rendered = renderSkill(source, host);
+    for (const [file, text] of rendered) {
+      assert.deepEqual(fencesWithBackticks(text), [], file);
+      assert.doesNotThrow(() => validateForemanCommands(text), file);
+    }
+
+    for (const file of ["SKILL.md", "references/rfc-workflow.md"]) {
+      const text = rendered.get(file);
+      assert.ok(text, `missing rendered file: ${file}`);
+      assert.deepEqual(disallowedGithubCommands(text), [], file);
+    }
+  });

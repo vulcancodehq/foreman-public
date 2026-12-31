@@ -260,3 +260,5 @@ Delegated reviewer (#774): `bin/pair.mjs` gains `serve` and the lane-side client
 - 2026-12-30 (#2164): removes the imported reviewer output schemas (`discussion`, `findings` and `verification`) from `skills/`. They served the retired Node.js runner; `foreman-reviewerd` builds in its own output schemas. `README.md` and `hosts/claude/README.md` drop the references.
 
 - 2026-12-30 (#2165): `config.schema.json` deprecates `reviewer_runner`, `reviewer_user`, `broker_runner`, `broker_user`, `qa_runner` and `qa_user`, accepts any value for them and drops `dependentRequired`. `hosts/claude/README.md` lists them with the ignored keys.
+
+- 2026-12-31 (#2288): `skills/review-rubric.md` drops the boundary-audit exception from the later-round rules, because `foreman-reviewerd` no longer asks for one. A follow-up reopens accepted code only when the new commits changed its behavior.

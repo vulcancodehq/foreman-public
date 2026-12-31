@@ -2372,6 +2372,9 @@ async fn a_later_round_settles_the_open_findings_of_its_loop() {
         ["settled", "settled", "open"]
     );
     assert!(!prompt.contains("[begin changes since the last round"));
+    assert!(prompt.contains("Only settle the findings marked open"));
+    assert!(!prompt.contains("Review those changes"));
+    assert!(!prompt.contains("Review the whole diff again"));
 
     let approve = || Some(reviewed(ReviewVerdict::Approve, "s", vec![]));
     h.review("new_loop", approve()).await;
@@ -3174,7 +3177,7 @@ async fn recorded_lines(h: &LoopHarness, job: &Value) -> Vec<Option<u64>> {
 }
 
 #[tokio::test]
-async fn a_growing_pr_reports_its_growth_and_then_gets_a_boundary_audit() {
+async fn a_growing_pr_with_recurring_findings_keeps_its_follow_ups_incremental() {
     const BAN: &str = "do not reopen other code";
     let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
         cfg.review_mode = ReviewMode::Split;
@@ -3213,12 +3216,14 @@ async fn a_growing_pr_reports_its_growth_and_then_gets_a_boundary_audit() {
     let first = h.review("full", None).await;
     assert_eq!(first["review_mode"]["mode"], "split");
     push(&"line\n".repeat(500));
-    let second = h.review("follow_up", answer("b.txt")).await;
+    let second = h.review("follow_up", answer("a.txt")).await;
+    let warning = &second["loop"]["oscillation_warning"];
+    assert_eq!(warning["consecutive_heads"], 2);
     assert!(h.last_prompt().contains(BAN));
     push(&"line\n".repeat(501));
     let third = h.review("follow_up", answer("c.txt")).await;
     let prompt = h.last_prompt();
-    assert!(!prompt.contains(BAN) && prompt.contains("needs a boundary audit"));
+    assert!(prompt.contains(BAN) && !prompt.contains("needs a boundary audit"));
     assert_eq!(
         recorded_lines(&h, &first).await,
         [Some(2), Some(502), Some(503)]
@@ -3291,7 +3296,6 @@ async fn a_growing_pr_reports_its_growth_and_then_gets_a_boundary_audit() {
     let fourth = h.review("follow_up", answer("d.txt")).await;
     assert_eq!(fourth["state"], "completed");
     assert_eq!(fourth["loop"]["diff_growth"], Value::Null);
-    assert!(h.last_prompt().contains(BAN));
 
     db.execute(
         "UPDATE review_jobs SET state = 'stale' WHERE job_id = ?1",

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::comparison::JobComparisonAnchor;
 use crate::context::{MAX_CONTEXT_BYTES, ReviewContext, clip_middle};
-use crate::history::{BoundaryAuditContext, MAX_HISTORY_BYTES, render_finding};
+use crate::history::{MAX_HISTORY_BYTES, render_finding};
 use crate::performance::{PROMPT_BLOCK_NAME, prompt_block_overhead};
 use crate::rpc::{DiscussParams, MAX_INLINE_TEXT_BYTES, ReviewParams};
 use crate::split::{Candidate, Concern, ModeSelection};
@@ -113,7 +113,6 @@ pub struct EarlierRounds<'a> {
     pub history: String,
     pub open_findings: usize,
     pub range: ChangedRange,
-    pub boundary_audit: Option<BoundaryAuditContext>,
 }
 
 /// How the PR changed since the latest round.
@@ -743,8 +742,6 @@ pub(crate) fn build_review_prompt<'a>(
     blocks
 }
 
-const BOUNDARY_AUDIT: &str = " This round therefore needs a boundary audit. Inspect the whole diff, including code you already accepted, for a shared cause: an async, lock or transaction boundary in the wrong place, or cloned twin APIs. Report such a cause as a finding at that boundary. Still give every open finding its own outcome, and do not raise settled findings again.";
-
 const VERIFICATION_TASK: &str = "Their findings are the candidates in the candidates block. Check each candidate on its own against the code at the head, and try to disprove its failure scenario. Report as findings only the failures that you confirm, by the rubric. Merge candidates with one root cause into one finding, and settle contradictory candidates against the code. Return the rubric's JSON object with one more field, `verification`, that decides every candidate exactly once: `{\"verification\":[{\"id\":\"correctness.1\",\"decision\":\"kept|duplicate|rejected\",\"reason\":\"...\",\"merged_into\":1}]}`. Give a specific reason for every decision. `merged_into` is the position in `findings`, from 1, of the finding that a `kept` or `duplicate` candidate became, and null for a `rejected` one. Every finding needs at least one `kept` candidate.";
 
 /// Asks the verifier of a split review to confirm or reject the concern reviewers' findings.
@@ -849,45 +846,21 @@ fn later_round_question(scope: ReviewScope, earlier: &EarlierRounds<'_>) -> Stri
             earlier.latest.head_sha
         ),
     };
-    let shows_changes = !matches!(earlier.range, ChangedRange::NotShown);
-    question.push_str(match (scope, shows_changes, &earlier.boundary_audit) {
-        (ReviewScope::FollowUp, true, None) => {
-            " Review those changes as fresh code, and do not reopen other code."
+    question.push_str(match (scope, &earlier.range) {
+        (ReviewScope::FollowUp, ChangedRange::Since(_)) => {
+            " Review those changes as fresh code, including what they break directly and the callers they affect in any file, and do not reopen other code that you already accepted."
         }
-        (ReviewScope::FollowUp, true, Some(_)) => " Review those changes as fresh code.",
-        _ => " Review the whole diff again.",
+        (ReviewScope::FollowUp, ChangedRange::SameHead) => {
+            " Only settle the findings marked open, and do not look for new issues."
+        }
+        _ => " Review the whole diff again, including unchanged code that you already accepted.",
     });
-    if let Some(audit) = &earlier.boundary_audit {
-        push_boundary_audit(&mut question, audit);
-    }
     let _ = write!(
         question,
         " Earlier findings marked open: {}.",
         earlier.open_findings
     );
     question
-}
-
-fn push_boundary_audit(question: &mut String, audit: &BoundaryAuditContext) {
-    let BoundaryAuditContext {
-        prior_oscillation_heads,
-        initial_lines,
-        current_lines,
-        prior_whole_rounds,
-    } = *audit;
-    if let Some(heads) = prior_oscillation_heads {
-        let _ = write!(
-            question,
-            " Blocking findings recurred on {heads} consecutive reviewed heads."
-        );
-    }
-    if let Some(initial) = initial_lines {
-        let _ = write!(
-            question,
-            " The PR changed {initial} lines at the first of the last {prior_whole_rounds} whole-PR reviews and changes {current_lines} now."
-        );
-    }
-    question.push_str(BOUNDARY_AUDIT);
 }
 
 /// Asks about one finding. A `fresh` session has not seen the PR, so it also gets the rubric, the
@@ -1389,20 +1362,19 @@ mod tests {
     }
 
     #[test]
-    fn a_boundary_audit_replaces_the_ban_on_reopening_code_and_fits_every_backend() {
-        const BAN: &str = "do not reopen other code";
+    fn a_later_round_asks_for_what_its_scope_and_range_allow_and_fits_every_backend() {
+        use ReviewScope::{FollowUp, Full};
+        type Range = fn() -> ChangedRange;
+        const CHANGES: &str = "do not reopen other code";
+        const SETTLE: &str = "Only settle the findings marked open";
+        const WHOLE: &str =
+            "Review the whole diff again, including unchanged code that you already accepted";
         let latest = crate::history::tests::round(3, ReviewVerdict::RequestChanges, vec![], vec![]);
-        let audit = BoundaryAuditContext {
-            prior_oscillation_heads: Some(410_000_041),
-            initial_lines: Some(123_400_001),
-            current_lines: 567_800_001,
-            prior_whole_rounds: 430_000_043,
-        };
         let (mut params, anchor) = review_request();
-        params.scope = ReviewScope::FollowUp;
         params.notes = Some("n".repeat(MAX_INLINE_TEXT_BYTES));
         params.context_text = params.notes.clone();
         let context = ReviewContext::default();
+        let same_head = || ChangedRange::SameHead;
         let since = || {
             ChangedRange::Since(DiffSummary {
                 patch: "r".repeat(MAX_RANGE_BYTES),
@@ -1410,51 +1382,52 @@ mod tests {
                 truncated: false,
             })
         };
+        let not_shown = || ChangedRange::NotShown;
+        let cases: [(ReviewScope, Range, &str); 6] = [
+            (FollowUp, since, CHANGES),
+            (FollowUp, same_head, SETTLE),
+            (FollowUp, not_shown, WHOLE),
+            (Full, since, WHOLE),
+            (Full, same_head, WHOLE),
+            (Full, not_shown, WHOLE),
+        ];
         for (backend, limit) in [
             (HarnessKind::Codex, MAX_PROMPT_BYTES),
             (HarnessKind::Agy, MAX_AGY_PROMPT_BYTES),
         ] {
-            for range in [|| ChangedRange::SameHead, since, || ChangedRange::NotShown] {
-                let shown = !matches!(range(), ChangedRange::NotShown);
-                let prompt = |boundary_audit| {
-                    let task = ReviewTask::Whole {
-                        diff: DiffSummary {
-                            patch: "d".repeat(DEFAULT_MAX_DIFF_BYTES),
-                            numstat: "1\t0\tsrc/main.rs\n".repeat(DEFAULT_MAX_NUMSTAT_BYTES / 16),
-                            truncated: false,
-                        },
-                        earlier: Some(EarlierRounds {
-                            latest: &latest.record,
-                            history: "h".repeat(MAX_HISTORY_BYTES),
-                            open_findings: 47,
-                            range: range(),
-                            boundary_audit,
-                        }),
-                        mode: ModeSelection::later_review(1),
-                        changed_lines: 1,
-                    };
-                    let prompt = build_review_prompt(
-                        (&params, 4),
-                        &anchor,
-                        context_prompt(&context),
-                        &task,
-                        None,
-                    )
-                    .finish(backend);
-                    assert!(prompt.len() <= limit, "{} bytes", prompt.len());
-                    let question = prompt.strip_prefix(REVIEW_RUBRIC).unwrap();
-                    question.split_once("\n[begin ").unwrap().0.to_owned()
+            for (scope, range, expected) in cases {
+                params.scope = scope;
+                let task = ReviewTask::Whole {
+                    diff: DiffSummary {
+                        patch: "d".repeat(DEFAULT_MAX_DIFF_BYTES),
+                        numstat: "1\t0\tsrc/main.rs\n".repeat(DEFAULT_MAX_NUMSTAT_BYTES / 16),
+                        truncated: false,
+                    },
+                    earlier: Some(EarlierRounds {
+                        latest: &latest.record,
+                        history: "h".repeat(MAX_HISTORY_BYTES),
+                        open_findings: 47,
+                        range: range(),
+                    }),
+                    mode: ModeSelection::later_review(1),
+                    changed_lines: 1,
                 };
-                let ordinary = prompt(None);
-                assert_eq!(ordinary.contains(BAN), shown);
-                assert!(!ordinary.contains(BOUNDARY_AUDIT));
-                let audited = prompt(Some(audit));
-                assert!(!audited.contains(BAN) && audited.contains(BOUNDARY_AUDIT));
-                for count in ["410000041", "123400001", "567800001", "430000043"] {
-                    assert!(audited.contains(count) && !ordinary.contains(count));
+                let prompt = build_review_prompt(
+                    (&params, 4),
+                    &anchor,
+                    context_prompt(&context),
+                    &task,
+                    None,
+                )
+                .finish(backend);
+                assert!(prompt.len() <= limit, "{} bytes", prompt.len());
+                let question = prompt.strip_prefix(REVIEW_RUBRIC).unwrap();
+                let (question, _) = question.split_once("\n[begin ").unwrap();
+                for instruction in [CHANGES, SETTLE, WHOLE] {
+                    let shown = question.contains(instruction);
+                    assert_eq!(shown, instruction == expected, "{question}");
                 }
-                let open = " Earlier findings marked open: 47.";
-                assert!(ordinary.contains(open) && audited.contains(open));
+                assert!(question.contains(" Earlier findings marked open: 47."));
             }
         }
     }

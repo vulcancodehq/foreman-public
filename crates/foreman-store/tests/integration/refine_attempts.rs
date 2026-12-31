@@ -1,6 +1,9 @@
-use foreman_protocol::observability::{RefineAttemptSummary, RefineFailureCode, RefineOutcome};
-use foreman_store::RefineAttemptPosition;
+use foreman_protocol::observability::{
+    ClosureFollowupResolution, ClosureFollowupSummary, ClosureGapKind, ClosureReviewSummary,
+    ClosureSourceKind, LeakedStage, RefineAttemptSummary, RefineFailureCode, RefineOutcome,
+};
 use foreman_store::test_support::TempStore;
+use foreman_store::{ClosureFollowupPosition, ClosureReviewPosition, RefineAttemptPosition};
 
 const T0_MS: i64 = 1_700_000_000_000;
 const DAY_MS: i64 = 86_400_000;
@@ -64,4 +67,87 @@ async fn attempts_survive_a_restart_and_page_across_equal_times() {
         let ids: Vec<_> = page.iter().map(|row| row.attempt_id.as_str()).collect();
         assert_eq!(ids, expected);
     }
+}
+
+#[tokio::test]
+async fn closure_reviews_page_newest_first_and_expire() {
+    let store = TempStore::open().unwrap();
+    let review = |id: &str, created_at_ms| ClosureReviewSummary {
+        review_id: id.into(),
+        repo: "acme/app".into(),
+        source_issue: 2,
+        source_kind: ClosureSourceKind::Goal,
+        reviewed_leaves: 3,
+        has_rfc: true,
+        product_gaps: 0,
+        production_items: 1,
+        created_at_ms,
+    };
+    let rows = [
+        review("c", T0_MS + 1),
+        review("b", T0_MS),
+        review("a", T0_MS),
+    ];
+    let expired = review("old", T0_MS - 91 * DAY_MS);
+    for row in [&expired, &rows[1], &rows[0], &rows[2]] {
+        store.record_closure_review(row.clone()).await.unwrap();
+    }
+    let (mut after, mut listed) = (None, Vec::new());
+    loop {
+        let page = store.list_closure_reviews((None, None), i64::MAX, after, 1);
+        let Some(row) = page.await.unwrap().pop() else {
+            break;
+        };
+        after = Some(ClosureReviewPosition {
+            created_at_ms: row.created_at_ms,
+            review_id: row.review_id.clone(),
+        });
+        listed.push(row);
+    }
+    assert_eq!(listed, rows);
+}
+
+#[tokio::test]
+async fn closure_followups_keep_their_first_record_until_it_expires() {
+    let store = TempStore::open().unwrap();
+    let followup = |repo: &str, followup_issue, created_at_ms| ClosureFollowupSummary {
+        repo: repo.into(),
+        source_issue: 2,
+        followup_issue,
+        wave: 1,
+        resolution: ClosureFollowupResolution::Created,
+        gap_kind: ClosureGapKind::SiblingParity,
+        leaked_stage: LeakedStage::PairReviewer,
+        created_at_ms,
+    };
+    let rows = [
+        followup("acme/web", 9, T0_MS + 1),
+        followup("acme/web", 8, T0_MS),
+        followup("acme/app", 10, T0_MS),
+        followup("acme/app", 9, T0_MS),
+    ];
+    let expired = followup("acme/web", 9, T0_MS - 91 * DAY_MS);
+    let repeated = ClosureFollowupSummary {
+        resolution: ClosureFollowupResolution::Reused,
+        gap_kind: ClosureGapKind::Hygiene,
+        ..followup("acme/app", 9, T0_MS + 1)
+    };
+    for row in [&expired, &rows[3], &rows[1], &rows[2], &rows[0], &repeated] {
+        store.record_closure_followup(row.clone()).await.unwrap();
+    }
+    let (mut after, mut listed) = (None, Vec::new());
+    loop {
+        let page = store.list_closure_followups((None, None), i64::MAX, after, 1);
+        let Some(row) = page.await.unwrap().pop() else {
+            break;
+        };
+        after = Some(ClosureFollowupPosition {
+            created_at_ms: row.created_at_ms,
+            repo: row.repo.clone(),
+            source_issue: row.source_issue,
+            followup_issue: row.followup_issue,
+        });
+        listed.push(row);
+    }
+    assert_eq!(listed, rows);
 }

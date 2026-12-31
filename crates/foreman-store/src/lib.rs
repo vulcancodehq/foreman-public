@@ -3,6 +3,7 @@
 //! Each store runs writes on a dedicated thread and reads through a read-only pool.
 //! Schema migrations are append-only and checked against the applied SHA-256 digests.
 
+pub mod closure_observability;
 pub mod error;
 pub mod events;
 pub mod governance;
@@ -25,6 +26,7 @@ pub mod tracker;
 pub use foreman_protocol;
 pub use foreman_protocol::sha256_hex;
 
+pub use closure_observability::{ClosureFollowupPosition, ClosureReviewPosition};
 pub use error::{StoreError, StoreResult, sql_to_u32, sql_to_u64, u64_to_sql};
 pub use events::{EventPruneStats, EventRecord, GLOBAL_EVENT_REPO, NewEvent, WatchCommit};
 pub use governance::{

@@ -4418,6 +4418,52 @@ async fn activity_slo_joins_the_log_with_stored_history_of_the_requested_repo() 
         assert_eq!(cursor.is_string(), more);
     }
 
+    for (id, repo, ago, has_rfc, product_gaps) in [
+        ("a", "acme/app", 60, true, 0),
+        ("b", "acme/app", 50, false, 2),
+        ("c", "acme/app", 3_601, true, 5),
+        ("d", "acme/web", 40, true, 7),
+    ] {
+        let created_at_ms = (NOW - ago) * 1_000;
+        let review = json!({
+            "review_id": id, "repo": repo, "source_issue": 2, "source_kind": "epic",
+            "reviewed_leaves": 3, "has_rfc": has_rfc, "product_gaps": product_gaps,
+            "production_items": 1, "created_at_ms": created_at_ms,
+        });
+        let followup = json!({
+            "repo": repo, "source_issue": 2, "followup_issue": ago, "wave": 1,
+            "resolution": "created", "gap_kind": "impl_escape", "leaked_stage": "refiner",
+            "created_at_ms": created_at_ms,
+        });
+        let store = &h.core().store;
+        let review = serde_json::from_value(review).unwrap();
+        store.record_closure_review(review).await.unwrap();
+        let followup = serde_json::from_value(followup).unwrap();
+        store.record_closure_followup(followup).await.unwrap();
+    }
+    for (op, field, id, expected) in [
+        (
+            "closure_reviews",
+            "reviews",
+            "review_id",
+            [json!("b"), json!("a"), json!("c")],
+        ),
+        (
+            "closure_followups",
+            "followups",
+            "followup_issue",
+            [json!(50), json!(60), json!(3_601)],
+        ),
+    ] {
+        let mut params = json!({ "repo": "Acme/App", "limit": 1 });
+        for (index, expected) in expected.iter().enumerate() {
+            let page = rpc_ok(sock, &format!("observability.list_{op}"), params.clone()).await;
+            assert_eq!(&page[field][0][id], expected, "{op}");
+            assert_eq!(page["next_cursor"].is_string(), index < 2, "{op}");
+            params["cursor"] = page["next_cursor"].clone();
+        }
+    }
+
     let line = |repo: &str, ago: i64| {
         format!(
             " INFO foremand::admission: admission evidence session=\"{repo}\" observed_unix={} eligible_issue_revisions=\"[{{}}]\" occupied_slots=0 active_lanes=0 admitted_batch=\"[5]\" in_flight_refinements=\"[4]\" hold_reason=\"none\"\n",
@@ -4460,6 +4506,16 @@ async fn activity_slo_joins_the_log_with_stored_history_of_the_requested_repo() 
     assert_eq!(
         measured["refinements"]["outcomes"],
         json!({ "verifier_rejected": 3 })
+    );
+    let split = |gaps: u64| json!({ "reviews": 1, "reviewed_leaves": 3, "product_gaps": gaps });
+    assert_eq!(
+        measured["closure"],
+        json!({
+            "reviews": 2, "zero_gap_reviews": 1, "zero_gap_ratio": 0.5, "reviewed_leaves": 6,
+            "followups": 2, "followups_by_gap_kind": { "impl_escape": 2 },
+            "followups_by_leaked_stage": { "refiner": 2 },
+            "with_rfc": split(0), "without_rfc": split(2),
+        })
     );
     for (hold, unknown) in [("paused", 50.0), ("no free slot", 60.0)] {
         let held = lines

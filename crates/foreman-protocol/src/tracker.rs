@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::admin::{AuthorityAction, AuthorityCheckResult};
+use crate::observability::{ClosureGapKind, LeakedStage};
 use crate::types::LaneState;
 use crate::wire_enum;
 
@@ -181,6 +182,10 @@ pub enum IssueWriteOp {
         parent: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remediation_for: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_kind: Option<ClosureGapKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leaked_stage: Option<LeakedStage>,
         body: String,
     },
     CreateEpic {
@@ -231,6 +236,10 @@ pub enum IssueWriteOp {
         add_sub_issue: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_kind: Option<ClosureGapKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leaked_stage: Option<LeakedStage>,
     },
     AppendDecision {
         issue: u64,

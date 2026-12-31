@@ -1,7 +1,10 @@
+use foreman_contract::body::extract_rfc_paths;
+use foreman_contract::goal_review_counts;
+use foreman_protocol::observability::ClosureSourceKind;
 use foreman_protocol::{
     AppendQuestionTarget, AuthorityAction, AuthorityBasis, AuthorityDecisionKind, DecisionAuthor,
-    IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep, IssueWriteOp, IssueWriteResult,
-    IssueWriteSteps, QuestionOwner, TrackerAuthorityView,
+    IssueRelationKind, IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep, IssueWriteOp,
+    IssueWriteResult, IssueWriteSteps, QuestionOwner, TrackerAuthorityView,
 };
 use foreman_store::IssueRecord;
 
@@ -12,6 +15,7 @@ use crate::tracker_body::{
     AppendInput, PlannedBody, body_revision, is_question_id, plan_append_decision,
     plan_append_question, plan_migrate_question, remaining_questions,
 };
+use crate::tracker_ops::close::record_closure_review;
 use crate::tracker_ops::{
     EDIT_GATES, check_rev_format, eval_authority, has_label, invalid, is_open,
     load_issue_for_write, new_iw_result, require_pos, review_scope_change, today_utc,
@@ -181,7 +185,49 @@ pub(in crate::tracker_ops) async fn handle_issue_append(
         };
         apply_guarded_body_gate(core, &mut rec, planned, changes, &mut res).await?;
     }
+    if res.action == IssueWriteAction::Appended && !dry_run {
+        record_goal_review(core, &rec, res.heading.as_deref()).await;
+    }
     Ok(res)
+}
+
+async fn record_goal_review(core: &DaemonCore, rec: &IssueRecord, heading: Option<&str>) {
+    let today = today_utc(core);
+    let recorded = heading.and_then(|text| goal_review_counts(rec.number, &rec.body, text, &today));
+    let Some((covered, counts)) = recorded else {
+        return;
+    };
+    let has_rfc = !extract_rfc_paths(&rec.body).is_empty()
+        || parent_epic_cites_rfc(core, rec)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(issue = rec.number, %error, "could not read the parent Epic");
+                false
+            });
+    let source = (ClosureSourceKind::Goal, covered, has_rfc);
+    record_closure_review(core, rec, source, counts).await;
+}
+
+async fn parent_epic_cites_rfc(core: &DaemonCore, rec: &IssueRecord) -> ForemandResult<bool> {
+    let relations = core
+        .store
+        .list_issue_relations(&rec.repo, Some(IssueRelationKind::SubIssue))
+        .await?;
+    let Some(link) = relations
+        .iter()
+        .find(|rel| rel.child_or_blocker == rec.number)
+    else {
+        return Ok(false);
+    };
+    let parent = core
+        .store
+        .get_issue(&rec.repo, link.parent_or_blocked)
+        .await?;
+    Ok(parent.is_some_and(|parent| {
+        let epic = parent.issue_type.as_deref();
+        epic.is_some_and(|kind| kind.eq_ignore_ascii_case("epic"))
+            && !extract_rfc_paths(&parent.body).is_empty()
+    }))
 }
 
 async fn check_parking(

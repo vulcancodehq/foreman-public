@@ -83,16 +83,16 @@ pub use models::{
     ALLOWED_AI_CREDENTIAL_ENV, HarnessKind, MAX_SESSION_ID_BYTES, is_valid_session_id,
 };
 pub use parity::{
-    ActivityEventSummary, ActivityLaneCounts, ActivityLatency, ActivityRefinements,
-    ActivityRepoSummary, ActivityReportParams, ActivityReportResult, ActivitySloSummary,
-    AdmissionLogStatus, ConfigExplainRow, ConfigExplainStatus, HandoverFindingSummary,
-    HandoverGoalPause, HandoverIssueSummary, HandoverNoticeSummary, HandoverParams,
-    HandoverPrSummary, HandoverQuestionSummary, HandoverReadyItem, HandoverRefinableItem,
-    HandoverResult, IssueDerivedState, ProjectBoardStatus, ProjectSyncEntry, ProjectSyncOpKind,
-    ProjectSyncParams, ProjectSyncResult, RecoveryPromptParams, RecoveryPromptResult,
-    RepoConfigParams, RepoConfigResult, RepoInitAction, RepoInitLabelEntry, RepoInitLabelStatus,
-    RepoInitParams, RepoInitResult, RepoLaneRow, RepoLanesParams, RepoLanesResult,
-    RepoStateIssueRow, RepoStateParams, RepoStateResult,
+    ActivityClosureSplit, ActivityClosureSummary, ActivityEventSummary, ActivityLaneCounts,
+    ActivityLatency, ActivityRefinements, ActivityRepoSummary, ActivityReportParams,
+    ActivityReportResult, ActivitySloSummary, AdmissionLogStatus, ConfigExplainRow,
+    ConfigExplainStatus, HandoverFindingSummary, HandoverGoalPause, HandoverIssueSummary,
+    HandoverNoticeSummary, HandoverParams, HandoverPrSummary, HandoverQuestionSummary,
+    HandoverReadyItem, HandoverRefinableItem, HandoverResult, IssueDerivedState,
+    ProjectBoardStatus, ProjectSyncEntry, ProjectSyncOpKind, ProjectSyncParams, ProjectSyncResult,
+    RecoveryPromptParams, RecoveryPromptResult, RepoConfigParams, RepoConfigResult, RepoInitAction,
+    RepoInitLabelEntry, RepoInitLabelStatus, RepoInitParams, RepoInitResult, RepoLaneRow,
+    RepoLanesParams, RepoLanesResult, RepoStateIssueRow, RepoStateParams, RepoStateResult,
 };
 pub use redact::{is_sensitive_key, redact_secrets};
 pub use refine_measure::{

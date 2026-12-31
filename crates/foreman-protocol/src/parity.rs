@@ -234,6 +234,32 @@ pub struct ActivityRefinements {
     pub total: Option<ActivityLatency>,
 }
 
+/// Closure reviews with, or without, an RFC cited by the reviewed work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityClosureSplit {
+    pub reviews: u64,
+    pub reviewed_leaves: u64,
+    pub product_gaps: u64,
+}
+
+/// Closure reviews and follow-ups that were recorded in the window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityClosureSummary {
+    pub reviews: u64,
+    /// Reviews without a `product:` item.
+    pub zero_gap_reviews: u64,
+    /// `None` if there is no review.
+    pub zero_gap_ratio: Option<f64>,
+    pub reviewed_leaves: u64,
+    pub followups: u64,
+    pub followups_by_gap_kind: BTreeMap<String, u64>,
+    pub followups_by_leaked_stage: BTreeMap<String, u64>,
+    pub with_rfc: ActivityClosureSplit,
+    pub without_rfc: ActivityClosureSplit,
+}
+
 /// How long eligible work had no running lane. Minutes add up over repositories.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +277,9 @@ pub struct ActivitySloSummary {
     pub barrier_delay_minutes: f64,
     pub barrier_delay_events: u64,
     pub refinements: ActivityRefinements,
+    /// `None` from a `foremand` that records no closure reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<ActivityClosureSummary>,
 }
 
 /// Aggregate lane counts over an activity window.

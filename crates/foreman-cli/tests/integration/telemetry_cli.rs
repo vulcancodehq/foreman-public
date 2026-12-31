@@ -1,9 +1,11 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
+use std::sync::{Arc, Mutex};
 
 use foreman_protocol::observability::ERR_PAGE_TOO_SMALL;
 use foreman_protocol::{ERR_FORBIDDEN, EXIT_OK, EXIT_USAGE_OR_ERROR, RpcError};
+use foreman_test_support::MockUnixRpcServer;
 use serde_json::{Value, json};
 
 use crate::history_support::{
@@ -68,12 +70,11 @@ fn foremand(
     );
     let op = "observability.list_refine_attempts";
     let attempts = listing(op, "attempts", "started_at_ms", attempts);
-    move |called, params| {
-        if called == op {
-            attempts(called, params)
-        } else {
-            lanes(called, params)
-        }
+    move |called, params| match called {
+        "observability.list_closure_reviews" => Ok(page("reviews", &[], params, 2)),
+        "observability.list_closure_followups" => Ok(page("followups", &[], params, 2)),
+        _ if called == op => attempts(called, params),
+        _ => lanes(called, params),
     }
 }
 
@@ -117,7 +118,88 @@ fn refinement_attempts_are_merged_filtered_and_scrubbed() {
 }
 
 #[test]
-fn an_older_foremand_exports_without_refinement_attempts() {
+fn closure_records_are_merged_and_scrubbed() {
+    let review = json!({
+        "review_id": ATTEMPT, "repo": "acme/app", "source_issue": 2, "source_kind": "epic",
+        "reviewed_leaves": 3, "has_rfc": true, "product_gaps": 0, "production_items": 1,
+        "created_at_ms": 2_000,
+    });
+    let followup = json!({
+        "repo": "acme/app", "source_issue": 2, "followup_issue": 9, "wave": 1,
+        "resolution": "reused", "gap_kind": "sibling_parity", "leaked_stage": "post_deploy",
+        "created_at_ms": 4_000,
+    });
+    let lanes = foremand(
+        vec![generation(json!({"started_at_ms": 3_000}))],
+        Vec::new(),
+    );
+    let rows = |op, field, row: &Value| listing(op, field, "created_at_ms", vec![row.clone()]);
+    let reviews = rows("observability.list_closure_reviews", "reviews", &review);
+    let followups = rows(
+        "observability.list_closure_followups",
+        "followups",
+        &followup,
+    );
+    let host = Host::new().foremand(move |op, params| match op {
+        "observability.list_closure_reviews" => reviews(op, params),
+        "observability.list_closure_followups" => followups(op, params),
+        _ => lanes(op, params),
+    });
+    let export = |args: &[&str]| {
+        let (status, out, err) = host.run(&[&["telemetry", "export"][..], args].concat());
+        assert_eq!(status, Some(EXIT_OK), "{err}");
+        records(&out)
+    };
+    let exported = |row: &Value, kind: &str| {
+        let mut row = row.clone();
+        row["schema_version"] = json!(1);
+        row["kind"] = json!(kind);
+        row
+    };
+    let all = export(&[]);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0], exported(&followup, "closure_followup"));
+    assert_eq!(all[1]["kind"], "lane_generation");
+    assert_eq!(all[2], exported(&review, "closure_review"));
+    let scrubbed = export(&["--scrub-repo-names"]);
+    assert_eq!(scrubbed.len(), 3);
+    assert!(scrubbed.iter().all(|row| !row.to_string().contains("acme")));
+}
+
+#[test]
+fn closure_attribution_flags_need_each_other_and_a_followup() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let server = MockUnixRpcServer::start("daemon.sock", move |op, params| {
+        seen.lock().unwrap().push(params["op"].clone());
+        unknown_op(op)
+    });
+    let mut host = Host::new();
+    host.set("FOREMAN_SOCKET", server.socket_path.display().to_string());
+    let (kind, stage) = (["--gap-kind", "hygiene"], ["--leaked-stage", "refiner"]);
+    let both = [kind, stage].concat();
+    let attach = ["2", "--add-sub-issue", "6"];
+    for args in [
+        [&attach[..], &kind].concat(),
+        [&attach[..], &stage].concat(),
+        [&["2"][..], &both].concat(),
+        [&attach[..], &both, &["--close", "--completed-epic"]].concat(),
+        [&attach[..], &["--gap-kind", "other"], &stage].concat(),
+    ] {
+        let (status, _, err) = host.run(&[&["issue-write", "acme/app"][..], &args].concat());
+        assert_eq!(status, Some(EXIT_USAGE_OR_ERROR), "{args:?}: {err}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    host.run(&[&["issue-write", "acme/app"][..], &attach, &both].concat());
+    let sent = requests.lock().unwrap();
+    assert_eq!(
+        (&sent[0]["gap_kind"], &sent[0]["leaked_stage"]),
+        (&json!("hygiene"), &json!("refiner"))
+    );
+}
+
+#[test]
+fn an_older_foremand_exports_without_refinement_attempts_or_closure_records() {
     let lanes = vec![generation(json!({}))];
     let host = Host::new().foremand(listing(
         "observability.list_generations",
@@ -127,7 +209,13 @@ fn an_older_foremand_exports_without_refinement_attempts() {
     ));
     let (status, out, err) = host.run(&["telemetry", "export"]);
     assert_eq!((status, records(&out).len()), (Some(EXIT_OK), 1), "{err}");
-    assert!(err.contains("refinement attempts"), "{err}");
+    for missing in [
+        "refinement attempts",
+        "closure reviews",
+        "closure follow-ups",
+    ] {
+        assert!(err.contains(missing), "{err}");
+    }
 }
 
 fn records(output: &str) -> Vec<Value> {

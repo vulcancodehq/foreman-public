@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use foreman_contract::body::{closure_remediation_carrier, closure_remediation_marker};
+use foreman_protocol::observability::{ClosureGapKind, LeakedStage};
 use foreman_protocol::{BlockerRef, FilingBasis, IssueLinkage, IssueWriteOp};
 
 use crate::error::ForemandResult;
@@ -13,6 +14,42 @@ const EXCLUDED_LABELS: [&str; 4] = [
     "foreman: hold",
     "foreman: paused",
 ];
+
+/// The closure review that a follow-up issue belongs to, and what let the gap through.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tracker_ops) struct ClosureAttribution {
+    pub source_issue: u64,
+    pub gap_kind: ClosureGapKind,
+    pub leaked_stage: LeakedStage,
+}
+
+/// Pairs the attribution flags with the `source_issue`, which only `required_flag` supplies.
+pub(in crate::tracker_ops) fn closure_attribution(
+    flags: (Option<ClosureGapKind>, Option<LeakedStage>),
+    source_issue: Option<u64>,
+    required_flag: &str,
+    reasons: &mut Vec<String>,
+) -> Option<ClosureAttribution> {
+    let (gap_kind, leaked_stage) = match flags {
+        (None, None) => return None,
+        (Some(gap_kind), Some(leaked_stage)) => (gap_kind, leaked_stage),
+        _ => {
+            reasons.push("--gap-kind and --leaked-stage must be supplied together".to_owned());
+            return None;
+        }
+    };
+    let Some(source_issue) = source_issue else {
+        reasons.push(format!(
+            "--gap-kind and --leaked-stage require {required_flag}"
+        ));
+        return None;
+    };
+    Some(ClosureAttribution {
+        source_issue,
+        gap_kind,
+        leaked_stage,
+    })
+}
 
 #[derive(Default)]
 pub(super) struct IssueDraft {
@@ -44,6 +81,7 @@ impl IssueDraft {
                 parent,
                 remediation_for,
                 body,
+                ..
             } => {
                 let body = stamp_remediation(body, remediation_for, reasons)?;
                 validate_managed(&issue_type, &labels, reasons);

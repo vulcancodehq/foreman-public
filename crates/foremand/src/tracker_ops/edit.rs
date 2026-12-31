@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use foreman_contract::vocab::{ISSUE_TYPES, vocabulary};
+use foreman_protocol::observability::{ClosureFollowupResolution, ClosureGapKind, LeakedStage};
 use foreman_protocol::{
     BlockerRef, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult,
 };
@@ -11,6 +12,7 @@ use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::plan_remove_label_op;
 use crate::tracker_body::{body_revision, remaining_questions};
 
+use super::create::{closure_attribution, record_closure_followup};
 use super::{
     EDIT_GATES, check_rev_format, has_label, invalid, is_open, load_issue_for_write, load_repo,
     new_iw_result, parse_repo_cfg, record_relation, require_pos, review_scope_change,
@@ -26,6 +28,7 @@ struct EditRequest {
     milestone: Option<String>,
     labels: LabelRequest,
     links: RelationRequest,
+    attribution: (Option<ClosureGapKind>, Option<LeakedStage>),
 }
 
 impl EditRequest {
@@ -43,6 +46,8 @@ impl EditRequest {
             remove_blocked_by,
             add_sub_issue,
             parent,
+            gap_kind,
+            leaked_stage,
         } = op
         else {
             unreachable!()
@@ -87,6 +92,7 @@ impl EditRequest {
                 add_sub_issue,
                 parent,
             },
+            attribution: (gap_kind, leaked_stage),
         })
     }
 
@@ -385,6 +391,13 @@ pub(super) async fn handle_issue_edit(
     res.remaining = remaining_questions(body.unwrap_or(&rec.body));
     let labels = request.labels.plan(&repo_rec, &rec, &mut res)?;
     request.validate_fields(&mut res.reasons);
+    let child = request.links.add_sub_issue;
+    let attribution = closure_attribution(
+        request.attribution,
+        request.links.add_sub_issue.map(|_| issue),
+        "--add-sub-issue",
+        &mut res.reasons,
+    );
     let links = request.links.resolve(repo, issue)?;
     if !res.reasons.is_empty() {
         return Ok(res);
@@ -397,6 +410,10 @@ pub(super) async fn handle_issue_edit(
         links,
     };
     edit.apply(core, &mut rec, &mut res).await?;
+    if res.action == IssueWriteAction::Edited {
+        let reused = ClosureFollowupResolution::Reused;
+        record_closure_followup(core, &res, attribution, (child, reused)).await;
+    }
     Ok(res)
 }
 

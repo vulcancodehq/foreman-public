@@ -613,12 +613,14 @@ async fn later_migrations_leave_new_facts_of_existing_generations_unknown() {
     assert_eq!(row.metrics, Default::default());
     let attempts = store.list_refine_attempts((None, None), i64::MAX, None, 1);
     assert_eq!(attempts.await.unwrap(), []);
+    let reviews = store.list_closure_reviews((None, None), i64::MAX, None, 1);
+    assert_eq!(reviews.await.unwrap(), []);
     store.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 23)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 24)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1474,7 +1476,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         foremand_versions,
         vec![
-            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23
+            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24
         ]
     );
     foremand_store.shutdown().await.unwrap();
@@ -1497,7 +1499,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         full_versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
         ]
     );
 

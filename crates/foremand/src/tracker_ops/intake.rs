@@ -158,6 +158,8 @@ async fn resolve_destination(
                         linkage: IssueLinkage::None,
                         parent: None,
                         remediation_for: None,
+                        gap_kind: None,
+                        leaked_stage: None,
                         body: body_marked,
                     }
                 };
@@ -306,6 +308,8 @@ async fn link_destination(
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )

@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::capability::LaneAccount;
 use crate::models::HarnessKind;
 use crate::types::{LaneState, ParseEnumError};
+use crate::wire_enum;
 
 /// Returned when not even one item fits the caller's response budget.
 pub const ERR_PAGE_TOO_SMALL: &str = "page_too_small";
@@ -234,13 +235,13 @@ pub struct RefineAttemptSummary {
     pub warning_count: u64,
 }
 
-/// Parameters of `observability.list_refine_attempts`.
+/// Parameters of the listings of refinement attempts, closure reviews and closure follow-ups.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListRefineAttemptsParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// Earliest `started_at_ms`.
+    /// Earliest `started_at_ms` or `created_at_ms`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +257,102 @@ pub struct ListRefineAttemptsParams {
 pub struct ListRefineAttemptsResult {
     pub cutoff_ms: i64,
     pub attempts: Vec<RefineAttemptSummary>,
+    pub next_cursor: Option<String>,
+}
+
+wire_enum!(
+    /// What a closure review covered.
+    "snake_case",
+    pub enum ClosureSourceKind {
+        Epic,
+        Goal,
+    }
+);
+
+wire_enum!(
+    /// Whether a closure follow-up was filed for the gap or existed before.
+    "snake_case",
+    pub enum ClosureFollowupResolution {
+        Created,
+        Reused,
+    }
+);
+
+wire_enum!(
+    /// Why a closure review found a gap.
+    "snake_case",
+    pub enum ClosureGapKind {
+        IntentGap,
+        SiblingParity,
+        DeferredScope,
+        ImplEscape,
+        PolicyGate,
+        ProdVerify,
+        Hygiene,
+    }
+);
+
+wire_enum!(
+    /// The stage that should have caught a gap before the closure review.
+    "snake_case",
+    pub enum LeakedStage {
+        Investigation,
+        Refiner,
+        Verifier,
+        Implementer,
+        PairReviewer,
+        Tooling,
+        PostDeploy,
+    }
+);
+
+/// One completed closure review. Exported as telemetry, so it must never hold free text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureReviewSummary {
+    pub review_id: String,
+    pub repo: String,
+    pub source_issue: u64,
+    pub source_kind: ClosureSourceKind,
+    pub reviewed_leaves: u64,
+    pub has_rfc: bool,
+    pub product_gaps: u64,
+    pub production_items: u64,
+    pub created_at_ms: i64,
+}
+
+/// One issue that follows up a closure review. Exported as telemetry, so it must never hold free
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosureFollowupSummary {
+    pub repo: String,
+    pub source_issue: u64,
+    pub followup_issue: u64,
+    pub wave: u64,
+    pub resolution: ClosureFollowupResolution,
+    pub gap_kind: ClosureGapKind,
+    pub leaked_stage: LeakedStage,
+    pub created_at_ms: i64,
+}
+
+/// Parameters of `observability.list_closure_reviews`.
+pub type ListClosureReviewsParams = ListRefineAttemptsParams;
+
+/// Parameters of `observability.list_closure_followups`.
+pub type ListClosureFollowupsParams = ListRefineAttemptsParams;
+
+/// Newest-first page of `observability.list_closure_reviews`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListClosureReviewsResult {
+    pub cutoff_ms: i64,
+    pub reviews: Vec<ClosureReviewSummary>,
+    pub next_cursor: Option<String>,
+}
+
+/// Newest-first page of `observability.list_closure_followups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListClosureFollowupsResult {
+    pub cutoff_ms: i64,
+    pub followups: Vec<ClosureFollowupSummary>,
     pub next_cursor: Option<String>,
 }
 

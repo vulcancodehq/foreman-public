@@ -8,8 +8,9 @@ use foreman_host_config::models::{ALL_EFFORTS, find_model};
 use foreman_host_config::providers::is_valid_provider_id;
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
 use foreman_protocol::observability::{
-    AssessmentSummary, GenerationSummary, ListAssessmentsParams, ListGenerationsParams,
-    ListJobsParams, ListRefineAttemptsParams, RefineAttemptSummary, ReviewJobSummary,
+    AssessmentSummary, ClosureFollowupSummary, ClosureReviewSummary, GenerationSummary,
+    ListAssessmentsParams, ListGenerationsParams, ListJobsParams, ListRefineAttemptsParams,
+    RefineAttemptSummary, ReviewJobSummary,
 };
 use foreman_protocol::telemetry::{ExportCatalogue, TelemetryExportRecord, TelemetryExporter};
 use foreman_protocol::{ERR_UNKNOWN_OP, EXIT_OK};
@@ -99,6 +100,8 @@ struct Feeds {
     assessments: Option<Listing<AssessmentSummary>>,
     reviews: Option<Listing<ReviewJobSummary>>,
     refinements: Option<Listing<RefineAttemptSummary>>,
+    closure_reviews: Option<Listing<ClosureReviewSummary>>,
+    closure_followups: Option<Listing<ClosureFollowupSummary>>,
     since_ms: Option<i64>,
     unavailable: Vec<Service>,
 }
@@ -142,19 +145,20 @@ impl Feeds {
                 reasons.join("; ")
             )));
         }
-        let refinements = ListRefineAttemptsParams {
+        let filter = ListRefineAttemptsParams {
             repo,
             since_ms,
             limit,
             ..ListRefineAttemptsParams::default()
         };
-        let refinements = match lanes.as_ref().map(|_| Listing::open(rpc, &refinements)) {
-            Some(Err(error)) if error.remote_code() == Some(ERR_UNKNOWN_OP) => {
-                notice("exporting without refinement attempts: foremand is too old to list them");
-                None
-            }
-            listing => listing.transpose()?,
-        };
+        let running = lanes.is_some();
+        let refinements = known(running, "refinement attempts", || {
+            Listing::open(rpc, &filter)
+        })?;
+        let closure_reviews = known(running, "closure reviews", || Listing::open(rpc, &filter))?;
+        let closure_followups = known(running, "closure follow-ups", || {
+            Listing::open(rpc, &filter)
+        })?;
         for failure in &failures {
             notice(&format!("exporting without {failure}"));
         }
@@ -163,6 +167,8 @@ impl Feeds {
             assessments,
             reviews,
             refinements,
+            closure_reviews,
+            closure_followups,
             since_ms,
             unavailable: failures.iter().map(HistoryError::service).collect(),
         })
@@ -179,6 +185,8 @@ impl Feeds {
             head(&mut self.assessments, self.since_ms)?.map(|at| (at, Reverse(1))),
             head(&mut self.reviews, self.since_ms)?.map(|at| (at, Reverse(2))),
             head(&mut self.refinements, self.since_ms)?.map(|at| (at, Reverse(3))),
+            head(&mut self.closure_reviews, self.since_ms)?.map(|at| (at, Reverse(4))),
+            head(&mut self.closure_followups, self.since_ms)?.map(|at| (at, Reverse(5))),
         ]
         .into_iter()
         .flatten()
@@ -193,8 +201,12 @@ impl Feeds {
             Some((_, Reverse(2))) => {
                 take(&mut self.reviews)?.map(|row| (Service::Reviewerd, exporter.review_job(&row)))
             }
-            Some(_) => take(&mut self.refinements)?
+            Some((_, Reverse(3))) => take(&mut self.refinements)?
                 .map(|row| (Service::Foremand, exporter.refine_attempt(&row))),
+            Some((_, Reverse(4))) => take(&mut self.closure_reviews)?
+                .map(|row| (Service::Foremand, exporter.closure_review(&row))),
+            Some(_) => take(&mut self.closure_followups)?
+                .map(|row| (Service::Foremand, exporter.closure_followup(&row))),
         })
     }
 }
@@ -206,6 +218,26 @@ fn available<R>(
     match listing {
         Err(error) if error.is_unavailable() => {
             failures.push(error);
+            Ok(None)
+        }
+        listing => listing.map(Some),
+    }
+}
+
+/// Opens a listing of a running `foremand`, or goes on without one that it is too old to know.
+fn known<R>(
+    running: bool,
+    rows: &str,
+    open: impl FnOnce() -> Result<Listing<R>, HistoryError>,
+) -> Result<Option<Listing<R>>, HistoryError> {
+    if !running {
+        return Ok(None);
+    }
+    match open() {
+        Err(error) if error.remote_code() == Some(ERR_UNKNOWN_OP) => {
+            notice(&format!(
+                "exporting without {rows}: foremand is too old to list them"
+            ));
             Ok(None)
         }
         listing => listing.map(Some),

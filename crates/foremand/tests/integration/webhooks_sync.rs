@@ -4703,6 +4703,8 @@ impl IssueOrderingRig {
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         }
     }

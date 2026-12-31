@@ -1,11 +1,17 @@
+use foreman_contract::body::extract_rfc_paths;
 use foreman_contract::schema::is_valid_calendar_date;
-use foreman_contract::{ClosureReviewInput, ClosureSubIssue, ProductLinks, closure_review_reasons};
+use foreman_contract::{
+    ClosureItemCounts, ClosureReviewInput, ClosureSubIssue, ProductLinks, closure_review_reasons,
+    epic_review_counts,
+};
+use foreman_protocol::observability::{ClosureReviewSummary, ClosureSourceKind};
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, IssueCloseMode, IssueRelationKind, IssueWriteAction,
     IssueWriteOp, IssueWriteResult, LaneState,
 };
 use foreman_store::{IssueRecord, IssueRelation};
 use serde_json::json;
+use uuid::Uuid;
 
 use super::{
     authorize_basis, has_label, invalid, is_closed, is_merged, is_open, load_issue_for_write,
@@ -47,7 +53,8 @@ pub(super) async fn handle_issue_close(
         }
     }
 
-    res.reasons = validate_close(core, &rec, live.as_ref(), &mode, dry_run).await?;
+    let (reasons, leaves) = validate_close(core, &rec, live.as_ref(), &mode, dry_run).await?;
+    res.reasons = reasons;
     if !res.reasons.is_empty() {
         return Ok(res);
     }
@@ -92,9 +99,48 @@ pub(super) async fn handle_issue_close(
             res.reasons.push(failure);
             return Ok(res);
         }
+        record_epic_review(core, &rec, &mode, leaves).await;
     }
     res.action = IssueWriteAction::Closed;
     Ok(res)
+}
+
+async fn record_epic_review(
+    core: &DaemonCore,
+    rec: &IssueRecord,
+    mode: &IssueCloseMode,
+    leaves: u64,
+) {
+    if matches!(mode, IssueCloseMode::CompletedEpic)
+        && let Some(counts) = epic_review_counts(&rec.body)
+    {
+        let has_rfc = !extract_rfc_paths(&rec.body).is_empty();
+        let source = (ClosureSourceKind::Epic, leaves, has_rfc);
+        record_closure_review(core, rec, source, counts).await;
+    }
+}
+
+/// Records a review that GitHub already holds, so a store failure is only logged.
+pub(super) async fn record_closure_review(
+    core: &DaemonCore,
+    rec: &IssueRecord,
+    (source_kind, reviewed_leaves, has_rfc): (ClosureSourceKind, u64, bool),
+    counts: ClosureItemCounts,
+) {
+    let review = ClosureReviewSummary {
+        review_id: Uuid::new_v4().to_string(),
+        repo: rec.repo.clone(),
+        source_issue: rec.number,
+        source_kind,
+        reviewed_leaves,
+        has_rfc,
+        product_gaps: counts.product_gaps,
+        production_items: counts.production_items,
+        created_at_ms: core.clock.now_utc().timestamp_millis(),
+    };
+    if let Err(error) = core.store.record_closure_review(review).await {
+        tracing::warn!(issue = rec.number, %error, "could not record a closure review");
+    }
 }
 
 fn close_authority(
@@ -138,8 +184,9 @@ async fn validate_close(
     live: Option<&LiveIssue>,
     mode: &IssueCloseMode,
     dry_run: bool,
-) -> ForemandResult<Vec<String>> {
+) -> ForemandResult<(Vec<String>, u64)> {
     let mut reasons = Vec::new();
+    let mut leaves = 0;
     let closed = is_closed(&rec.state);
     match mode {
         IssueCloseMode::MergedPr { merged_pr } => {
@@ -152,6 +199,7 @@ async fn validate_close(
                 Some(_) => ProductLinks::Live,
                 None => ProductLinks::Cached,
             };
+            leaves = children.len() as u64;
             reasons = epic_close_reasons(rec, &children, &today_utc(core), links);
         }
         IssueCloseMode::NotPlanned { .. } | IssueCloseMode::Duplicate { .. } if !closed => {
@@ -178,7 +226,7 @@ async fn validate_close(
             ));
         }
     }
-    Ok(reasons)
+    Ok((reasons, leaves))
 }
 
 async fn merged_close_reasons(

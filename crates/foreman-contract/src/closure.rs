@@ -308,6 +308,59 @@ fn decision_prose(body: &str, headings: &[Heading], heading: &Heading) -> String
     outside_fences(&lines[heading.line + 1..end].join("\n"))
 }
 
+/// How many items of each gated kind a closure review lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosureItemCounts {
+    pub product_gaps: u64,
+    pub production_items: u64,
+}
+
+impl ClosureItemCounts {
+    fn of(items: &[String]) -> Self {
+        let count = |wanted: &str| {
+            let kinds = items.iter().filter_map(|item| item_resolution(item));
+            kinds.filter(|(kind, _)| *kind == wanted).count() as u64
+        };
+        Self {
+            product_gaps: count("product"),
+            production_items: count("production"),
+        }
+    }
+}
+
+/// Counts the items of an Epic's `## Closure review`, or returns `None` without one.
+pub fn epic_review_counts(body: &str) -> Option<ClosureItemCounts> {
+    let review = section(body, "Closure review")?;
+    let prose = outside_fences(&review.content);
+    Some(ClosureItemCounts::of(&review_rows(&prose).1))
+}
+
+/// Returns the number of issues that the goal closure review under `heading` covers, with its
+/// item counts. Returns `None` for a pointer to another carrier, or if the body of `carrier` alone
+/// makes the review invalid.
+pub fn goal_review_counts(
+    carrier: u64,
+    body: &str,
+    heading: &str,
+    today: &str,
+) -> Option<(u64, ClosureItemCounts)> {
+    let headings = headings(body);
+    let text = heading.trim_start_matches('#').trim();
+    let heading = headings
+        .iter()
+        .rfind(|found| found.text == text && is_goal_review_heading(found))?;
+    let answers = parse_decisions(body).answers;
+    let mut answers = answers.iter().filter(|answer| answer.heading == text);
+    if !answers.any(|answer| answer.who == "coordinator") {
+        return None;
+    }
+    let record = goal_record(&decision_prose(body, &headings, heading));
+    let valid = record.covers.contains(&carrier)
+        && record_body_reasons(body, &record, today, |_, _, _| Vec::new()).is_empty();
+    let covered = record.covers.len() as u64;
+    valid.then(|| (covered, ClosureItemCounts::of(&record.items)))
+}
+
 /// Remediation evidence recorded in an issue's closure reviews.
 pub struct ClosureRemediations {
     /// Issues that resolve `product:` items in any recorded Epic or goal closure review.
@@ -386,8 +439,6 @@ fn record_reasons(
     today: &str,
 ) -> Vec<String> {
     let issue = &carrier.issue;
-    let headings = headings(&issue.body);
-    let decisions = parse_decisions(&issue.body);
     let mut reasons = Vec::new();
     if !record.covers.contains(&issue.number) {
         reasons.push("carrier requires a Covers: line including itself".into());
@@ -395,7 +446,35 @@ fn record_reasons(
     if !carrier.reviewable() {
         reasons.push("carrier is not a reviewed completed target".into());
     }
-    if headings
+    let check_link = |kind: &str, index, number| {
+        if kind == "product" {
+            return Vec::new();
+        }
+        evidence.read(number).map_or_else(Vec::new, |target| {
+            let linked = ClosureSubIssue {
+                number,
+                body: &target.issue.body,
+                labels: &target.issue.labels,
+                state_reason: target.state_reason.as_deref(),
+            };
+            let required = "a local issue carrying needs: human or the foreman-verification marker";
+            check_verification(index, number, &[linked], required)
+        })
+    };
+    reasons.extend(record_body_reasons(&issue.body, record, today, check_link));
+    reasons
+}
+
+/// Checks a goal review against its carrier's body, and leaves linked issues to `check_link`.
+fn record_body_reasons(
+    body: &str,
+    record: &GoalRecord,
+    today: &str,
+    mut check_link: impl FnMut(&str, usize, u64) -> Vec<String>,
+) -> Vec<String> {
+    let decisions = parse_decisions(body);
+    let mut reasons = Vec::new();
+    if headings(body)
         .iter()
         .filter(|h| h.level == 2 && static_regex!(r"(?i)^choices made\b").is_match(&h.text))
         .count()
@@ -406,24 +485,12 @@ fn record_reasons(
     if record.items.is_empty() && !record.no_gaps {
         reasons.push("closure review has no items or No gaps found.".into());
     }
-    reasons.extend(record.items.iter().enumerate().flat_map(|(idx, item)| {
-        item_reasons(idx + 1, item, today, &decisions, |kind, index, number| {
-            if kind == "product" {
-                return Vec::new();
-            }
-            evidence.read(number).map_or_else(Vec::new, |target| {
-                let linked = ClosureSubIssue {
-                    number,
-                    body: &target.issue.body,
-                    labels: &target.issue.labels,
-                    state_reason: target.state_reason.as_deref(),
-                };
-                let required =
-                    "a local issue carrying needs: human or the foreman-verification marker";
-                check_verification(index, number, &[linked], required)
-            })
-        })
-    }));
+    let items = record.items.iter().enumerate();
+    reasons.extend(
+        items.flat_map(|(idx, item)| {
+            item_reasons(idx + 1, item, today, &decisions, &mut check_link)
+        }),
+    );
     reasons
 }
 

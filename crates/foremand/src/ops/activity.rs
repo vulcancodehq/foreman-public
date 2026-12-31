@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, NaiveTime};
 use foreman_contract::schema::is_valid_calendar_date;
-use foreman_protocol::observability::{RefineAttemptSummary, RefineOutcome};
+use foreman_protocol::observability::{
+    ClosureFollowupSummary, ClosureReviewSummary, RefineAttemptSummary, RefineOutcome,
+};
 use foreman_protocol::{
-    ActivityEventSummary, ActivityLaneCounts, ActivityLatency, ActivityRefinements,
-    ActivityRepoSummary, ActivityReportParams, ActivityReportResult, ActivitySloSummary,
-    AdmissionLogStatus, LaneState,
+    ActivityClosureSummary, ActivityEventSummary, ActivityLaneCounts, ActivityLatency,
+    ActivityRefinements, ActivityRepoSummary, ActivityReportParams, ActivityReportResult,
+    ActivitySloSummary, AdmissionLogStatus, LaneState,
 };
 use foreman_store::format_rfc3339_utc;
 use foreman_store::sql::{RowExt as _, query_vec};
@@ -538,6 +540,52 @@ fn summarize_refinements(attempts: &[RefineAttemptSummary]) -> ActivityRefinemen
     summary
 }
 
+fn summarize_closure(
+    reviews: &[ClosureReviewSummary],
+    followups: &[ClosureFollowupSummary],
+) -> ActivityClosureSummary {
+    let total = reviews.len() as u64;
+    let zero_gap = reviews.iter().filter(|row| row.product_gaps == 0).count() as u64;
+    let mut summary = ActivityClosureSummary {
+        reviews: total,
+        zero_gap_reviews: zero_gap,
+        zero_gap_ratio: (total > 0).then(|| zero_gap as f64 / total as f64),
+        reviewed_leaves: reviews.iter().map(|row| row.reviewed_leaves).sum(),
+        followups: followups.len() as u64,
+        ..ActivityClosureSummary::default()
+    };
+    for row in reviews {
+        let split = if row.has_rfc {
+            &mut summary.with_rfc
+        } else {
+            &mut summary.without_rfc
+        };
+        split.reviews += 1;
+        split.reviewed_leaves += row.reviewed_leaves;
+        split.product_gaps += row.product_gaps;
+    }
+    for row in followups {
+        let kind = row.gap_kind.as_str().to_owned();
+        *summary.followups_by_gap_kind.entry(kind).or_default() += 1;
+        let stage = row.leaked_stage.as_str().to_owned();
+        *summary.followups_by_leaked_stage.entry(stage).or_default() += 1;
+    }
+    summary
+}
+
+async fn closure_summary(
+    core: &DaemonCore,
+    repo: Option<&str>,
+    (since, until): (i64, i64),
+) -> ForemandResult<ActivityClosureSummary> {
+    let filter = (repo.map(str::to_ascii_lowercase), Some(since * 1000));
+    let (cutoff_ms, all) = (until * 1000 + 999, i64::MAX as usize);
+    let store = &core.store;
+    let reviews = store.list_closure_reviews(filter.clone(), cutoff_ms, None, all);
+    let followups = store.list_closure_followups(filter, cutoff_ms, None, all);
+    Ok(summarize_closure(&reviews.await?, &followups.await?))
+}
+
 async fn activity_slo(
     core: &DaemonCore,
     repo: Option<&str>,
@@ -593,6 +641,7 @@ async fn activity_slo(
         barrier_delay_minutes: minutes(sum.barrier),
         barrier_delay_events: sum.barrier_events,
         refinements: summarize_refinements(&attempts),
+        closure: Some(closure_summary(core, repo, (since, until)).await?),
     })
 }
 

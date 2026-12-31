@@ -16,10 +16,11 @@ use foreman_ipc::peer::{
 };
 use foreman_ipc::{IpcError, SyncRpcConfig, SyncUnixRpcClient, current_euid, non_empty_os_path};
 use foreman_protocol::observability::{
-    AssessmentSummary, CaptureStatus, ERR_PAGE_TOO_SMALL, GenerationSummary, ListAssessmentsResult,
-    ListGenerationsResult, ListJobsResult, ListRefineAttemptsResult, MAX_GENERATIONS_PAGE,
-    MAX_SIDECAR_PAGE, RefineAttemptSummary, ReviewJobSummary, TranscriptMode, TranscriptPage,
-    TranscriptStatus,
+    AssessmentSummary, CaptureStatus, ClosureFollowupSummary, ClosureReviewSummary,
+    ERR_PAGE_TOO_SMALL, GenerationSummary, ListAssessmentsResult, ListClosureFollowupsResult,
+    ListClosureReviewsResult, ListGenerationsResult, ListJobsResult, ListRefineAttemptsResult,
+    MAX_GENERATIONS_PAGE, MAX_SIDECAR_PAGE, RefineAttemptSummary, ReviewJobSummary, TranscriptMode,
+    TranscriptPage, TranscriptStatus,
 };
 use foreman_protocol::redact::{MAX_ENCODED_RECORD_BYTES, neutralize_controls};
 use foreman_protocol::{EXIT_USAGE_OR_ERROR, RepoSlug, SocketEndpoint, StatusParams};
@@ -322,7 +323,7 @@ pub(crate) struct TranscriptEnd {
 }
 
 /// Position of a row in its newest-first listing.
-type Key<'a> = (i64, &'a str, u32);
+type Key<'a> = (i64, &'a str, (u64, u64));
 
 /// A row of one of the newest-first listings.
 pub(crate) trait Row: DeserializeOwned {
@@ -345,7 +346,11 @@ impl Row for GenerationSummary {
     }
 
     fn key(&self) -> Key<'_> {
-        (self.started_at_ms, &self.attempt_id, self.generation)
+        (
+            self.started_at_ms,
+            &self.attempt_id,
+            (self.generation.into(), 0),
+        )
     }
 
     fn repo(&self) -> &str {
@@ -363,7 +368,44 @@ impl Row for RefineAttemptSummary {
     }
 
     fn key(&self) -> Key<'_> {
-        (self.started_at_ms, &self.attempt_id, 0)
+        (self.started_at_ms, &self.attempt_id, (0, 0))
+    }
+
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+}
+
+impl Row for ClosureReviewSummary {
+    const SERVICE: Service = Service::Foremand;
+    const OP: &'static str = "observability.list_closure_reviews";
+    type Page = ListClosureReviewsResult;
+
+    fn split(page: Self::Page) -> (Vec<Self>, Option<String>) {
+        (page.reviews, page.next_cursor)
+    }
+
+    fn key(&self) -> Key<'_> {
+        (self.created_at_ms, &self.review_id, (0, 0))
+    }
+
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+}
+
+impl Row for ClosureFollowupSummary {
+    const SERVICE: Service = Service::Foremand;
+    const OP: &'static str = "observability.list_closure_followups";
+    type Page = ListClosureFollowupsResult;
+
+    fn split(page: Self::Page) -> (Vec<Self>, Option<String>) {
+        (page.followups, page.next_cursor)
+    }
+
+    fn key(&self) -> Key<'_> {
+        let issues = (self.source_issue, self.followup_issue);
+        (self.created_at_ms, &self.repo, issues)
     }
 
     fn repo(&self) -> &str {
@@ -381,7 +423,7 @@ impl Row for ReviewJobSummary {
     }
 
     fn key(&self) -> Key<'_> {
-        (self.order_ts_ms, &self.job_id, 0)
+        (self.order_ts_ms, &self.job_id, (0, 0))
     }
 
     fn repo(&self) -> &str {
@@ -399,7 +441,7 @@ impl Row for AssessmentSummary {
     }
 
     fn key(&self) -> Key<'_> {
-        (self.started_at_ms, &self.assessment_id, 0)
+        (self.started_at_ms, &self.assessment_id, (0, 0))
     }
 
     fn repo(&self) -> &str {
@@ -413,7 +455,7 @@ pub(crate) struct Listing<R> {
     params: Value,
     rows: VecDeque<R>,
     more: bool,
-    last: Option<(i64, String, u32)>,
+    last: Option<(i64, String, (u64, u64))>,
 }
 
 impl<R: Row> Listing<R> {

@@ -13,10 +13,11 @@ use crate::capability::LaneAccount;
 use crate::ids::{RepoSlug, sha256_hex, validate_commit_sha};
 use crate::models::HarnessKind;
 use crate::observability::{
-    AssessmentStatus, AssessmentSummary, AssessmentTargetKind, CaptureStatus, CorrelationSource,
-    DispositionCounts, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationRoute,
-    GenerationSummary, ParkDisposition, QaPhases, RefineAttemptSummary, RefineFailureCode,
-    RefineOutcome, ReviewJobSummary, ReviewPhases, SeverityCounts, StreamMetrics, VerifierCounts,
+    AssessmentStatus, AssessmentSummary, AssessmentTargetKind, CaptureStatus,
+    ClosureFollowupSummary, ClosureReviewSummary, CorrelationSource, DispositionCounts,
+    GenerationExitCode, GenerationOutcome, GenerationRole, GenerationRoute, GenerationSummary,
+    ParkDisposition, QaPhases, RefineAttemptSummary, RefineFailureCode, RefineOutcome,
+    ReviewJobSummary, ReviewPhases, SeverityCounts, StreamMetrics, VerifierCounts,
 };
 use crate::types::LaneState;
 use crate::wire_enum;
@@ -317,6 +318,8 @@ enum Body {
     ReviewJob(Box<ReviewJobRecord>),
     QaAssessment(Box<QaAssessmentRecord>),
     RefineAttempt(Box<RefineAttemptRecord>),
+    ClosureReview(Box<ClosureReviewSummary>),
+    ClosureFollowup(Box<ClosureFollowupSummary>),
 }
 
 /// One exported line. Only [`TelemetryExporter`] makes one, so it holds no stored free text.
@@ -503,6 +506,25 @@ impl TelemetryExporter {
             warning_count: row.warning_count,
         };
         Some(Body::RefineAttempt(Box::new(record)).into())
+    }
+
+    /// Returns `None` if the row's repository or ID is not valid.
+    pub fn closure_review(&self, row: &ClosureReviewSummary) -> Option<TelemetryExportRecord> {
+        let record = ClosureReviewSummary {
+            repo: self.repo(&row.repo)?,
+            review_id: uuid(&row.review_id)?.to_string(),
+            ..row.clone()
+        };
+        Some(Body::ClosureReview(Box::new(record)).into())
+    }
+
+    /// Returns `None` if the row's repository is not valid.
+    pub fn closure_followup(&self, row: &ClosureFollowupSummary) -> Option<TelemetryExportRecord> {
+        let record = ClosureFollowupSummary {
+            repo: self.repo(&row.repo)?,
+            ..row.clone()
+        };
+        Some(Body::ClosureFollowup(Box::new(record)).into())
     }
 }
 

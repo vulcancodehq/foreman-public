@@ -1,19 +1,21 @@
-//! Founder-only reads of lane generations and refinement attempts. Every page, envelope and cursor included, stays within
-//! the caller's byte budget, and so does every error.
+//! Founder-only reads of lane generations, refinement attempts and closure reviews. Every page,
+//! envelope and cursor included, stays within the caller's byte budget, and so does every error.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use foreman_git::RepoSlug;
 use foreman_protocol::observability::{
-    ERR_PAGE_TOO_SMALL, LaneDetailParams, LaneDetailResult, ListGenerationsParams,
-    ListGenerationsResult, ListRefineAttemptsParams, ListRefineAttemptsResult,
-    MAX_GENERATIONS_PAGE, MIN_OBSERVABILITY_RESPONSE_BYTES,
+    ERR_PAGE_TOO_SMALL, LaneDetailParams, LaneDetailResult, ListClosureFollowupsResult,
+    ListClosureReviewsResult, ListGenerationsParams, ListGenerationsResult,
+    ListRefineAttemptsParams, ListRefineAttemptsResult, MAX_GENERATIONS_PAGE,
+    MIN_OBSERVABILITY_RESPONSE_BYTES,
 };
 use foreman_protocol::{
     ERR_NOT_FOUND, MAX_CONTROL_FRAME_BYTES, RpcError, RpcResponse, parse_strict_params,
 };
 use foreman_store::{
-    GenerationFilter, GenerationPosition, LaneDetailItem, LaneDetailPosition, RefineAttemptPosition,
+    ClosureFollowupPosition, ClosureReviewPosition, GenerationFilter, GenerationPosition,
+    LaneDetailItem, LaneDetailPosition, RefineAttemptPosition,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,35 @@ use crate::core::DaemonCore;
 use crate::error::ERR_INVALID_PARAMS;
 
 const DEFAULT_PAGE: u32 = 50;
+
+/// Answers one page of `Store::$list`, whose rows hold every field of the `$position`.
+macro_rules! list_rows {
+    ($core:expr, $params:expr, $op:expr, $list:ident, $result:ident { $rows:ident },
+     $position:ident { $($key:ident),+ }) => {
+        async {
+            let p: ListRefineAttemptsParams = parse_strict_params($params, $op)?;
+            let limit = page_limit(p.limit)?;
+            let budget = response_budget(p.max_response_bytes)?;
+            let filter = (repo_key(p.repo)?, p.since_ms);
+            let (cutoff_ms, after) = list_start($core, p.cursor.as_deref())?;
+            let rows = $core.store.$list(filter, cutoff_ms, after, limit + 1).await;
+            let rows = rows.map_err(|error| map_err(error.into()))?;
+            fit_page(&rows, limit, budget, |page, continues| {
+                let last = page.last().filter(|_| continues);
+                let next_cursor = last.map(|last| {
+                    let after = $position { $($key: last.$key.to_owned()),+ };
+                    encode_cursor(&ListCursor { cutoff_ms, after })
+                });
+                to_value($result {
+                    cutoff_ms,
+                    $rows: page.to_vec(),
+                    next_cursor: next_cursor.transpose()?,
+                })
+            })
+        }
+        .await
+    };
+}
 
 #[derive(Serialize, Deserialize)]
 struct ListCursor<P> {
@@ -48,10 +79,41 @@ pub(super) async fn dispatch_observability(
             Ok(params) => list_generations(core, params).await,
             Err(error) => Err(error),
         },
-        "observability.list_refine_attempts" => match parse_strict_params(params, op) {
-            Ok(params) => list_refine_attempts(core, params).await,
-            Err(error) => Err(error),
-        },
+        "observability.list_refine_attempts" => list_rows!(
+            core,
+            params,
+            op,
+            list_refine_attempts,
+            ListRefineAttemptsResult { attempts },
+            RefineAttemptPosition {
+                started_at_ms,
+                attempt_id
+            }
+        ),
+        "observability.list_closure_reviews" => list_rows!(
+            core,
+            params,
+            op,
+            list_closure_reviews,
+            ListClosureReviewsResult { reviews },
+            ClosureReviewPosition {
+                created_at_ms,
+                review_id
+            }
+        ),
+        "observability.list_closure_followups" => list_rows!(
+            core,
+            params,
+            op,
+            list_closure_followups,
+            ListClosureFollowupsResult { followups },
+            ClosureFollowupPosition {
+                created_at_ms,
+                repo,
+                source_issue,
+                followup_issue
+            }
+        ),
         "observability.lane_detail" => match parse_strict_params(params, op) {
             Ok(params) => lane_detail(core, params).await,
             Err(error) => Err(error),
@@ -104,38 +166,6 @@ async fn list_generations(core: &DaemonCore, p: ListGenerationsParams) -> Result
         to_value(ListGenerationsResult {
             cutoff_ms,
             generations: page.to_vec(),
-            next_cursor,
-        })
-    })
-}
-
-async fn list_refine_attempts(
-    core: &DaemonCore,
-    p: ListRefineAttemptsParams,
-) -> Result<Value, RpcError> {
-    let limit = page_limit(p.limit)?;
-    let budget = response_budget(p.max_response_bytes)?;
-    let repo = repo_key(p.repo)?;
-    let (cutoff_ms, after) = list_start(core, p.cursor.as_deref())?;
-    let rows = core
-        .store
-        .list_refine_attempts((repo, p.since_ms), cutoff_ms, after, limit + 1)
-        .await
-        .map_err(|error| map_err(error.into()))?;
-    fit_page(&rows, limit, budget, |page, continues| {
-        let next_cursor = match page.last().filter(|_| continues) {
-            Some(last) => Some(encode_cursor(&ListCursor {
-                cutoff_ms,
-                after: RefineAttemptPosition {
-                    started_at_ms: last.started_at_ms,
-                    attempt_id: last.attempt_id.clone(),
-                },
-            })?),
-            None => None,
-        };
-        to_value(ListRefineAttemptsResult {
-            cutoff_ms,
-            attempts: page.to_vec(),
             next_cursor,
         })
     })

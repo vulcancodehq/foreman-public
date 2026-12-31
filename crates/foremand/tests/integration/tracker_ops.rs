@@ -5,6 +5,9 @@ use foreman_contract::schema::validate_command_result;
 use foreman_contract::sha256::sha256_hex;
 use foreman_github::GitHubError;
 use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
+use foreman_protocol::observability::{
+    ClosureFollowupResolution, ClosureReviewSummary, ClosureSourceKind,
+};
 use foreman_protocol::{
     AppendQuestionTarget, AuthorityAction, AuthorityBasis, AuthorityGrantParams, BlockerRef,
     DecideBodyStep, DecideGateStep, DecideParams, DecideStatus, DesignAction, DesignEligibility,
@@ -1242,6 +1245,8 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
             },
             parent,
             remediation_for: None,
+            gap_kind: None,
+            leaked_stage: None,
             body: sample_body(),
         },
     };
@@ -1299,6 +1304,8 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 linkage: IssueLinkage::None,
                 parent: None,
                 remediation_for: None,
+                gap_kind: None,
+                leaked_stage: None,
                 body: sample_body(),
             },
         },
@@ -1327,6 +1334,8 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )
@@ -1358,6 +1367,8 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 }),
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )
@@ -1615,6 +1626,8 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )
@@ -1650,6 +1663,8 @@ async fn issue_writes_keep_what_changed_on_github_during_the_command() {
         remove_blocked_by: None,
         add_sub_issue: None,
         parent: None,
+        gap_kind: None,
+        leaked_stage: None,
     };
     let close = |issue, close_mode| IssueWriteOp::Close { issue, close_mode };
     let decision = || "2026-12-12".to_owned();
@@ -1935,6 +1950,8 @@ async fn a_gate_stays_once_the_body_that_cleared_it_was_overwritten() {
         remove_blocked_by: None,
         add_sub_issue: None,
         parent: None,
+        gap_kind: None,
+        leaked_stage: None,
     };
     let reclassify = IssueWriteOp::ReclassifyAgent {
         issue: 1,
@@ -2053,6 +2070,8 @@ async fn issue_writes_undone_on_github_are_not_reported_as_done() {
         remove_blocked_by: None,
         add_sub_issue: None,
         parent: None,
+        gap_kind: None,
+        leaked_stage: None,
     };
     let merged = IssueCloseMode::MergedPr { merged_pr: 10 };
     let duplicate = IssueCloseMode::Duplicate {
@@ -2170,6 +2189,8 @@ async fn a_new_issue_keeps_the_version_a_webhook_brought_first() {
                 linkage: IssueLinkage::None,
                 parent: None,
                 remediation_for: None,
+                gap_kind: None,
+                leaked_stage: None,
                 body: sample_body(),
             },
         },
@@ -2363,7 +2384,205 @@ async fn completed_epic_requires_completed_direct_product_sub_issues() {
         let case = format!("{resolution} {reason} {epic_closed} {dry_run}");
         assert_eq!(out.action, expected, "{case}");
         assert_eq!(out.reasons.len() == 1, expected == Refused, "{case}");
+        let recorded = usize::from(expected == Closed && !dry_run);
+        assert_eq!(closure_reviews(&core).await.len(), recorded, "{case}");
     }
+}
+
+async fn closure_reviews(core: &DaemonCore) -> Vec<ClosureReviewSummary> {
+    let listed = core
+        .store
+        .list_closure_reviews((None, None), i64::MAX, None, 100);
+    listed.await.unwrap()
+}
+
+async fn closure_followups(core: &DaemonCore) -> Vec<(u64, u64, ClosureFollowupResolution)> {
+    let listed = core
+        .store
+        .list_closure_followups((None, None), i64::MAX, None, 100);
+    let rows = listed.await.unwrap().into_iter();
+    rows.map(|row| (row.source_issue, row.followup_issue, row.resolution))
+        .collect()
+}
+
+fn json_op(op: serde_json::Value) -> IssueWriteOp {
+    serde_json::from_value(op).unwrap()
+}
+
+#[tokio::test]
+async fn closing_an_epic_records_its_closure_review() {
+    for (rfc, items, gaps, production) in [
+        ("", "No gaps found.", 0, 0),
+        (
+            "docs/rfcs/plan.md",
+            "- product: a. Resolved: #6\n- product: b. Resolved: #7\n- production: c. Resolved: observed 2026-12-12 logs\n- foreman: d",
+            2,
+            1,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let body = sample_body();
+        let epic = format!("{body}\n{rfc}\n\n## Closure review\nReviewed 2026-12-12.\n{items}\n");
+        let issues = [
+            (2, "Epic", epic.as_str()),
+            (6, "Task", &body),
+            (7, "Task", &body),
+        ];
+        let (writer, core) = seed_tracker(&dir, &issues).await;
+        for child in [6, 7] {
+            edit_reviewed(&core, "add_sub_issue", json!(child)).await;
+            close_seeded_issue(&core, &writer, child, "COMPLETED").await;
+        }
+        assert!(closure_followups(&core).await.is_empty());
+        let close = IssueWriteOp::Close {
+            issue: 2,
+            close_mode: IssueCloseMode::CompletedEpic,
+        };
+        let out = write_op(&core, false, close).await;
+        assert_eq!(out.action, IssueWriteAction::Closed, "{:?}", out.reasons);
+        let reviews = closure_reviews(&core).await;
+        let [review] = reviews.as_slice() else {
+            panic!("{reviews:?}");
+        };
+        assert_eq!(
+            (review.source_issue, review.source_kind),
+            (2, ClosureSourceKind::Epic)
+        );
+        assert_eq!(
+            (review.reviewed_leaves, review.has_rfc),
+            (2, !rfc.is_empty())
+        );
+        assert_eq!(
+            (review.product_gaps, review.production_items),
+            (gaps, production)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_goal_closure_review_is_recorded_once_on_its_carrier() {
+    use IssueWriteAction::{AlreadyRecorded, Appended};
+    let review = "goal closure review";
+    for (epic, text, gaps, production) in [
+        ("Goal", "Covers: #2, #3.\nNo gaps found.", 0, 0),
+        (
+            "See docs/rfcs/plan.md",
+            "Covers: #2, #3.\n- product: a. Resolved: #9\n- production: b. Resolved: #8",
+            1,
+            1,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let body = format!("{}\n## Notes\n- product: not a gap\n", sample_body());
+        let issues = [
+            (2, "Task", body.as_str()),
+            (3, "Task", &body),
+            (4, "Epic", epic),
+        ];
+        let (_, core) = seed_tracker(&dir, &issues).await;
+        let child = json!({ "mode": "edit", "issue": 4, "add_sub_issue": 2 });
+        write_op(&core, false, json_op(child)).await;
+        for (issue, summary, text, dry_run, action, recorded) in [
+            (2, review, text, true, Appended, 0),
+            (2, "another choice", text, false, Appended, 0),
+            (2, review, "Covers: #2, #3.", false, Appended, 0),
+            (2, review, "Covers: #3.\nNo gaps found.", false, Appended, 0),
+            (2, review, "Covers: #2.\n- product: a", false, Appended, 0),
+            (2, review, "Covers: #2.\n- other: a", false, Appended, 0),
+            (2, review, text, false, Appended, 1),
+            (2, review, text, false, AlreadyRecorded, 1),
+            (3, review, "See #2.", false, Appended, 1),
+        ] {
+            let op = json!({
+                "mode": "append-decision", "issue": issue, "by": "coordinator",
+                "summary": summary, "body": text,
+            });
+            let out = write_op(&core, dry_run, json_op(op)).await;
+            assert_eq!(out.action, action, "{:?}", out.reasons);
+            assert_eq!(
+                closure_reviews(&core).await.len(),
+                recorded,
+                "{summary}: {text}"
+            );
+        }
+        let review = &closure_reviews(&core).await[0];
+        assert_eq!(
+            (review.source_issue, review.source_kind),
+            (2, ClosureSourceKind::Goal)
+        );
+        assert_eq!(
+            (review.reviewed_leaves, review.has_rfc),
+            (2, epic != "Goal")
+        );
+        assert_eq!(
+            (review.product_gaps, review.production_items),
+            (gaps, production)
+        );
+    }
+}
+
+#[tokio::test]
+async fn attributed_followups_are_recorded_once_per_source() {
+    use ClosureFollowupResolution::{Created, Reused};
+    let dir = TempDir::new().unwrap();
+    let body = sample_body();
+    let issues = [(2, "Epic", body.as_str()), (6, "Task", &body)];
+    let (writer, core) = seed_tracker(&dir, &issues).await;
+    let op = |fields: serde_json::Value, attribution: serde_json::Value| {
+        let mut op = fields;
+        let attribution = attribution.as_object().unwrap().clone();
+        op.as_object_mut().unwrap().extend(attribution);
+        json_op(op)
+    };
+    let both = || json!({ "gap_kind": "impl_escape", "leaked_stage": "pair_reviewer" });
+    let create = |title: &str, carrier: Option<u64>| {
+        json!({
+            "mode": "create", "basis": "blocking", "title": title, "issue_type": "Task",
+            "labels": ["area: core", "priority: p1"], "remediation_for": carrier, "body": body,
+        })
+    };
+    let edit =
+        |field: &str, value: serde_json::Value| json!({ "mode": "edit", "issue": 2, field: value });
+    for (fields, attribution) in [
+        (create("Gap", Some(2)), json!({ "gap_kind": "hygiene" })),
+        (create("Gap", Some(2)), json!({ "leaked_stage": "refiner" })),
+        (create("Gap", None), both()),
+        (
+            edit("add_sub_issue", json!(6)),
+            json!({ "gap_kind": "hygiene" }),
+        ),
+        (edit("add_label", json!("needs: decision")), both()),
+    ] {
+        let refused = write_op(&core, false, op(fields, attribution)).await;
+        assert_eq!(refused.action, IssueWriteAction::Refused);
+        assert_eq!(refused.reasons.len(), 1, "{:?}", refused.reasons);
+    }
+    assert_eq!(writer.write_count(), 0);
+
+    let attach = || op(edit("add_sub_issue", json!(6)), both());
+    write_op(&core, true, op(create("Gap", Some(2)), both())).await;
+    write_op(&core, true, attach()).await;
+    write_op(&core, false, op(create("Other", Some(2)), json!({}))).await;
+    assert!(closure_followups(&core).await.is_empty());
+
+    let mut expected = vec![(2, 51, Created)];
+    for _ in 0..2 {
+        write_op(&core, false, op(create("Gap", Some(2)), both())).await;
+        assert_eq!(closure_followups(&core).await, expected);
+    }
+    write_op(&core, true, op(create("Other", Some(2)), both())).await;
+    assert_eq!(closure_followups(&core).await, expected);
+    write_op(&core, false, op(create("Other", Some(2)), both())).await;
+    expected.push((2, 50, Reused));
+    assert_eq!(closure_followups(&core).await, expected);
+    for _ in 0..2 {
+        assert_eq!(
+            write_op(&core, false, attach()).await.action,
+            IssueWriteAction::Edited
+        );
+    }
+    expected.push((2, 6, Reused));
+    assert_eq!(closure_followups(&core).await, expected);
 }
 
 #[tokio::test]
@@ -2378,6 +2597,8 @@ async fn closure_remediation_stamps_the_carrier_and_refuses_a_second_round() {
         linkage: IssueLinkage::None,
         parent: None,
         remediation_for: carrier,
+        gap_kind: None,
+        leaked_stage: None,
         body: body.into(),
     };
     let plain = sample_body();
@@ -3532,6 +3753,8 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )
@@ -3635,6 +3858,8 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )
@@ -3680,6 +3905,8 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 remove_blocked_by: None,
                 add_sub_issue: None,
                 parent: None,
+                gap_kind: None,
+                leaked_stage: None,
             },
         },
     )
@@ -3717,6 +3944,8 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 },
                 parent: None,
                 remediation_for: None,
+                gap_kind: None,
+                leaked_stage: None,
                 body: sample_body(),
             },
         },

@@ -9,6 +9,7 @@ use std::str::FromStr;
 use clap::{ArgGroup, Args};
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
 use foreman_ipc::{IpcError, TrustedFileError, read_regular_file_bounded};
+use foreman_protocol::observability::{ClosureGapKind, LeakedStage};
 use foreman_protocol::{
     AppendQuestionTarget, AuthorityAction, AuthorityBasis, BlockerRef, DecideParams, DecideResult,
     DecideStatus, DecisionAuthor, DesignAction, DesignEligibility, DesignMode, DesignParams,
@@ -155,6 +156,7 @@ pub(crate) fn resolve_optional_basis(
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("issue_write_mode").args(["create", "append_decision", "append_question", "migrate_question", "close", "reclassify_agent"])))]
 #[command(group(ArgGroup::new("issue_close_kind").args(["merged_pr", "completed_epic", "not_planned", "duplicate_of"])))]
+#[command(group(ArgGroup::new("closure_link").args(["remediation_for", "add_sub_issue"]).multiple(true)))]
 pub(crate) struct IssueWriteArgs {
     #[arg(value_name = "REPO")]
     repo: String,
@@ -198,6 +200,15 @@ pub(crate) struct IssueWriteArgs {
     #[arg(long, value_name = "CARRIER", requires = "create", conflicts_with = "unmanaged",
         value_parser = clap::value_parser!(u64).range(1..))]
     remediation_for: Option<u64>,
+    /// Why the closure review found the gap: intent_gap, sibling_parity, deferred_scope,
+    /// impl_escape, policy_gate, prod_verify or hygiene.
+    #[arg(long, value_name = "KIND", requires = "leaked_stage", requires = "closure_link",
+        conflicts_with_all = ["append_decision", "append_question", "migrate_question", "close", "reclassify_agent", "unmanaged"], value_parser = ClosureGapKind::from_str)]
+    gap_kind: Option<ClosureGapKind>,
+    /// The stage that let the gap through: investigation, refiner, verifier, implementer,
+    /// pair_reviewer, tooling or post_deploy.
+    #[arg(long, value_name = "STAGE", requires = "gap_kind", value_parser = LeakedStage::from_str)]
+    leaked_stage: Option<LeakedStage>,
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
     #[arg(long, value_name = "AUTHOR")]
@@ -356,12 +367,12 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         .as_deref()
         .ok_or_else(|| CliError::usage("--create requires --body-file <path|->"))?;
     let body = read_body_file(body_spec, "--body-file")?;
+    let blocked_by = args
+        .blocked_by
+        .as_deref()
+        .map(|b| parse_blocker(b, "--blocked-by"))
+        .transpose()?;
     let op = if args.filing.unmanaged {
-        let blocked_by = args
-            .blocked_by
-            .as_deref()
-            .map(|b| parse_blocker(b, "--blocked-by"))
-            .transpose()?;
         IssueWriteOp::CreateUnmanaged {
             basis,
             title,
@@ -373,14 +384,15 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
             body,
         }
     } else if args.issue_type.as_deref() == Some("Epic") {
-        if args.blocked_by.is_some()
+        if blocked_by.is_some()
             || args.prerequisite_of.is_some()
             || args.reason.is_some()
             || args.parent.is_some()
             || args.remediation_for.is_some()
+            || args.gap_kind.is_some()
         {
             return Err(CliError::usage(
-                "Epic creation refuses --blocked-by, --prerequisite-of, --reason, --parent, and --remediation-for",
+                "Epic creation refuses --blocked-by, --prerequisite-of, --reason, --parent, --remediation-for, and --gap-kind",
             ));
         }
         IssueWriteOp::CreateEpic {
@@ -394,11 +406,6 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         let issue_type = args
             .issue_type
             .ok_or_else(|| CliError::usage("--create requires --type <Task|Bug|Feature|Epic>"))?;
-        let blocked_by = args
-            .blocked_by
-            .as_deref()
-            .map(|b| parse_blocker(b, "--blocked-by"))
-            .transpose()?;
         let linkage = issue_linkage(blocked_by, args.prerequisite_of, args.reason)?;
         IssueWriteOp::Create {
             basis,
@@ -409,6 +416,8 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
             linkage,
             parent: args.parent,
             remediation_for: args.remediation_for,
+            gap_kind: args.gap_kind,
+            leaked_stage: args.leaked_stage,
             body,
         }
     };
@@ -606,6 +615,8 @@ fn issue_edit(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         remove_blocked_by,
         add_sub_issue: args.add_sub_issue,
         parent: args.parent,
+        gap_kind: args.gap_kind,
+        leaked_stage: args.leaked_stage,
     })
 }
 

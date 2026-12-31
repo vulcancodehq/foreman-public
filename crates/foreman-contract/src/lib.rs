@@ -33,9 +33,10 @@ pub mod vocab;
 
 pub use closing_issues::extract_closing_issues;
 pub use closure::{
-    ClosureReviewInput, ClosureSubIssue, GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureIssue,
-    GoalClosureNotNeededReason, GoalClosureReview, GoalClosureUnavailableReason, ProductLinks,
-    closure_remediations, closure_review_reasons, goal_closure_review,
+    ClosureItemCounts, ClosureReviewInput, ClosureSubIssue, GOAL_CLOSURE_CANDIDATE_LIMIT,
+    GoalClosureIssue, GoalClosureNotNeededReason, GoalClosureReview, GoalClosureUnavailableReason,
+    ProductLinks, closure_remediations, closure_review_reasons, epic_review_counts,
+    goal_closure_review, goal_review_counts,
 };
 pub use config::{ForemanConfig, parse_config};
 pub use foreman_protocol;

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use foreman_contract::body::closure_remediation_carrier;
 use foreman_contract::closure_remediations;
 use foreman_contract::vocab::vocabulary;
+use foreman_protocol::observability::{ClosureFollowupResolution, ClosureFollowupSummary};
 use foreman_protocol::{
     FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps,
     HoldSummary, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult, TrackerKind,
@@ -21,6 +22,9 @@ use super::{
     parse_repo_cfg, record_relation, today_utc, validate_blocker,
 };
 use draft::IssueDraft;
+pub(super) use draft::{ClosureAttribution, closure_attribution};
+
+const CLOSURE_WAVE: u64 = 1;
 
 pub(super) async fn handle_issue_create(
     core: &DaemonCore,
@@ -51,6 +55,7 @@ pub(super) async fn handle_issue_create(
     let vocab = vocabulary(cfg.as_ref().map_or(&[], |c| c.areas.as_slice()))
         .into_iter()
         .collect();
+    let attribution = create_attribution(&op, &mut res.reasons);
     let draft = IssueDraft::from_op(op, &vocab, &mut res.reasons)?;
     let blocked_by = draft
         .blocker
@@ -61,6 +66,8 @@ pub(super) async fn handle_issue_create(
         return Ok(res);
     }
     if repo_rec.is_some() && reconcile_existing(core, &draft, &mut res).await? {
+        let reused = (res.issue, ClosureFollowupResolution::Reused);
+        record_closure_followup(core, &res, attribution, reused).await;
         return Ok(res);
     }
     if let Some((issue, reason)) = &draft.prerequisite {
@@ -92,8 +99,52 @@ pub(super) async fn handle_issue_create(
         }
     } else {
         write_issue(core, draft, blocked_by, repo_rec.is_some(), &mut res).await?;
+        if res.action == IssueWriteAction::Created {
+            let created = (res.issue, ClosureFollowupResolution::Created);
+            record_closure_followup(core, &res, attribution, created).await;
+        }
     }
     Ok(res)
+}
+
+fn create_attribution(op: &IssueWriteOp, reasons: &mut Vec<String>) -> Option<ClosureAttribution> {
+    let IssueWriteOp::Create {
+        remediation_for,
+        gap_kind,
+        leaked_stage,
+        ..
+    } = op
+    else {
+        return None;
+    };
+    let flags = (*gap_kind, *leaked_stage);
+    closure_attribution(flags, *remediation_for, "--remediation-for", reasons)
+}
+
+/// Records the issue of a live write as a follow-up of the attributed closure review. GitHub already
+/// holds the issue, so a store failure is only logged.
+pub(super) async fn record_closure_followup(
+    core: &DaemonCore,
+    res: &IssueWriteResult,
+    attribution: Option<ClosureAttribution>,
+    (issue, resolution): (Option<u64>, ClosureFollowupResolution),
+) {
+    let (Some(attribution), Some(issue), false) = (attribution, issue, res.dry_run) else {
+        return;
+    };
+    let followup = ClosureFollowupSummary {
+        repo: res.repo.clone(),
+        source_issue: attribution.source_issue,
+        followup_issue: issue,
+        wave: CLOSURE_WAVE,
+        resolution,
+        gap_kind: attribution.gap_kind,
+        leaked_stage: attribution.leaked_stage,
+        created_at_ms: core.clock.now_utc().timestamp_millis(),
+    };
+    if let Err(error) = core.store.record_closure_followup(followup).await {
+        tracing::warn!(issue, %error, "could not record a closure follow-up");
+    }
 }
 
 async fn reconcile_existing(

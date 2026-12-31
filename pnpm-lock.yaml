@@ -14,6 +14,12 @@ importers:
       '@types/node':
         specifier: ^26.6.3
         version: 26.6.3
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
+      ajv-formats:
+        specifier: 3.0.1
+        version: 3.0.1(ajv@8.20.0)
       oxlint:
         specifier: ^1.86.0
         version: 1.86.0(oxlint-tsgolint@7.0.2009)

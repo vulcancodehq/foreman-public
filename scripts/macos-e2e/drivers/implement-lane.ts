@@ -27,6 +27,8 @@ export interface LanePlan {
   requestChanges?: boolean;
   /** A resumed lane replaces this pull request on `main`, the commit that it conflicts with. */
   supersedes?: { pull: number; main: string };
+  /** A resumed lane pushes a fix for this failed check to its open pull request. */
+  repairs?: { pull: number; head: string; base: string; check: string };
 }
 
 /** Every stage in which a lane can fail. Public output names no other. */
@@ -79,6 +81,32 @@ export const SYNTHETIC_TOKENS = [
   `ghp_${"a1B2".repeat(9)}`,
   `sk-or-v1-${"0c9d".repeat(16)}`,
 ] as const;
+
+const PEM_BODY = [1, 2, 3].map((line) => `k3yB0dy${String(line)}`.repeat(8));
+/** Every six characters in a row of the key body. Any longer fragment of it holds one of them. */
+export const PEM_PARTS = PEM_BODY.flatMap((line) =>
+  Array.from(line.slice(5), (_, start) => line.slice(start, start + 6)),
+);
+const PEM_LABEL = "PRIVATE KEY-----";
+const PEM_BEGIN = `-----BEGIN ${PEM_LABEL}`;
+const PEM_END = `-----END ${PEM_LABEL}`;
+/** `foremand` shortens a tool result only when its record exceeds 64 KiB. */
+const OVERSIZED = "x".repeat(64 * 1024);
+
+const toolResult = (result: string) =>
+  JSON.stringify({ type: "user", tool_use_result: result });
+
+/**
+ * A private key that spans several records of each stream. On stdout, the record that opens it is
+ * so long that compaction would cut the opening. The last record holds no key and is shortened.
+ */
+export const SPLIT_PEM = {
+  stderr: [PEM_BEGIN, ...PEM_BODY, PEM_END],
+  stdout: [
+    ...[`${OVERSIZED}${PEM_BEGIN}`, ...PEM_BODY, PEM_END].map(toolResult),
+    toolResult(OVERSIZED),
+  ],
+} as const;
 
 const PLAN_ENV = "FOREMAN_E2E_PLAN";
 const {
@@ -152,6 +180,8 @@ function command(
 }
 
 function printSecrets(): void {
+  console.error(SPLIT_PEM.stderr.join("\n"));
+  console.log(SPLIT_PEM.stdout.join("\n"));
   const secrets = [process.env.FOREMAN_LANE_CAP, ...SYNTHETIC_TOKENS];
   console.log(`${LEAK_SENTINEL} ${secrets.join(" ")}`);
 }
@@ -263,7 +293,7 @@ function openPull(plan: LanePlan, head: string): number {
 function review(
   pull: number,
   { head, base }: { head: string; base: string },
-  loop?: unknown,
+  followUp: readonly string[] = [],
 ): Record<string, unknown> {
   const started = pair(
     "pair_review",
@@ -278,9 +308,7 @@ function review(
     base,
     "--base-ref",
     "main",
-    ...(typeof loop === "string"
-      ? ["--scope", "follow-up", "--loop-id", loop]
-      : []),
+    ...followUp,
   );
   const result = pair(
     "pair_wait",
@@ -371,6 +399,32 @@ async function handBackPull(
   return false;
 }
 
+const recordEvidence = (plan: LanePlan, pull: number, head: string) =>
+  gh("relay_gh", "pr", "edit", String(pull), `--body=${describe(plan, head)}`);
+
+function requireApproval({ verdict }: Record<string, unknown>): void {
+  if (verdict !== "approve")
+    throw new LaneError(
+      "review_rejected",
+      "The scripted reviewer did not approve",
+    );
+}
+
+const CHECK_LOG = ".foreman-e2e-check.log";
+
+/** Pushes a fix to the branch that the workspace still has checked out, and has it reviewed. */
+function repair(
+  plan: LanePlan,
+  { pull, head, base, check }: NonNullable<LanePlan["repairs"]>,
+): void {
+  const fixed = publish(plan, `${plan.note} after a failed check`, head);
+  recordEvidence(plan, pull, fixed);
+  writeFileSync(CHECK_LOG, `${check} failed on ${head}\n`, { mode: 0o600 });
+  const scope = ["--scope", "ci-fix", "--failed-check", check];
+  const context = [...scope, "--context-file", CHECK_LOG];
+  requireApproval(review(pull, { head: fixed, base }, context));
+}
+
 /** Runs the whole plan. Returns true when the lane must now wait to be stopped. */
 export async function implement(): Promise<boolean> {
   const plan = readPlan();
@@ -382,6 +436,11 @@ export async function implement(): Promise<boolean> {
     return true;
   }
   configureIdentity();
+  if (plan.repairs !== undefined) {
+    repair(plan, plan.repairs);
+
+    return true;
+  }
   const base =
     supersedes === undefined
       ? git("rev-parse", "HEAD")
@@ -401,20 +460,15 @@ export async function implement(): Promise<boolean> {
   let reviewed = review(pull, { head, base });
   if (reviewed.verdict === "request_changes") {
     head = publish(plan, `${plan.note} after review`, head);
-    gh(
-      "relay_gh",
-      "pr",
-      "edit",
-      String(pull),
-      `--body=${describe(plan, head)}`,
-    );
-    reviewed = review(pull, { head, base }, reviewed.loop_id);
+    recordEvidence(plan, pull, head);
+    reviewed = review(pull, { head, base }, [
+      "--scope",
+      "follow-up",
+      "--loop-id",
+      String(reviewed.loop_id),
+    ]);
   }
-  if (reviewed.verdict !== "approve")
-    throw new LaneError(
-      "review_rejected",
-      "The scripted reviewer did not approve",
-    );
+  requireApproval(reviewed);
   if (supersedes === undefined) return true;
   writeResult(pull, `Superseded #${String(supersedes.pull)}.`);
   gh("relay_gh", "pr", "close", String(supersedes.pull));

@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { isRecord, jsonRecord } from "../scripts/distribution/json.ts";
 import {
   LEAK_SENTINEL,
+  SPLIT_PEM,
   SYNTHETIC_TOKENS,
 } from "../scripts/macos-e2e/drivers/implement-lane.ts";
 import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
@@ -305,16 +306,53 @@ test("a debug bundle breaks the rule that its defect concerns", (t) => {
   }
 });
 
+const withheld = (source: string, reason = "pem_block") =>
+  fields(`event=text_withheld reason=${reason} source=${source}`);
+
+/** What a lane's log holds in place of the split key. */
+const PEM_RECORDS: readonly Fields[] = [
+  { stream: "stderr", text: "[REDACTED_PEM_BLOCK]" },
+  withheld("stderr"),
+  withheld("stdout"),
+  { stream: "stdout", text: '{"tool_use_result":"x… [64512 bytes omitted]"}' },
+];
+
+test("a lane's split key counts as redacted only when both streams withheld it", () => {
+  const leak = { stream: "stdout", text: `${LEAK_SENTINEL} [REDACTED]` };
+  assert.ok(holdsRedactedLeak([...PEM_RECORDS, leak]));
+  for (const records of [
+    ...PEM_RECORDS.map((_, index) => PEM_RECORDS.toSpliced(index, 1)),
+    PEM_RECORDS.with(2, withheld("stdout", "unknown_after_loss")),
+  ])
+    assert.ok(!holdsRedactedLeak([...records, leak]), JSON.stringify(records));
+});
+
+test("no part of the split key may appear in a log or a debug bundle", (t) => {
+  const leaks = SPLIT_PEM.stderr
+    .slice(1, 4)
+    .flatMap((line) => [line.slice(0, 6), line.slice(1, 14)]);
+  assert.ok(isScrubbed(`body key k3y ${JSON.stringify(PEM_RECORDS)}`, []));
+  for (const leak of leaks) {
+    const root = join(temporaryDirectory(t), "bundle");
+    const files = writeBundle(root);
+    write(`{"text":"${leak}"}\n`)(join(root, "qa/a.jsonl"));
+    const rules = bundleRules(root, { pull: 7, files, secrets: [] });
+    assert.deepEqual(broken(rules), [SCRUBBED], leak);
+  }
+});
+
 test("a lane's printed secrets count as redacted only in its own output line", () => {
   const line = `${LEAK_SENTINEL} [REDACTED] [REDACTED] [REDACTED]`;
-  assert.ok(holdsRedactedLeak([{ stream: "stdout", text: line }]));
   for (const record of [
     {},
     { stream: "stderr", text: line },
     { stream: "stdout", text: LEAK_SENTINEL },
     { stream: "stdout", text: "[REDACTED]" },
   ])
-    assert.ok(!holdsRedactedLeak([record]), JSON.stringify(record));
+    assert.ok(
+      !holdsRedactedLeak([...PEM_RECORDS, record]),
+      JSON.stringify(record),
+    );
   for (const secret of [CAPABILITY, ...SYNTHETIC_TOKENS])
     assert.ok(!isScrubbed(`{"text":"${secret}"}`, []), secret.slice(0, 6));
   assert.ok(isScrubbed(line, ["known"]));
@@ -331,7 +369,7 @@ test("a designer's log counts only with its own redacted output", () => {
         {
           attempt_id: "designer",
           summary: { role: "designer" },
-          records: [{ kind: "meta", event: "generation_start" }, record],
+          records: [...PEM_RECORDS, record],
           ...change,
         },
         { attemptId: "designer", secrets: ["known-secret"] },

@@ -2,6 +2,7 @@ import { lstatSync } from "node:fs";
 import type { Fields } from "../../packaging/json-fields.ts";
 import { sha256 } from "../../packaging/reviewed-notices.ts";
 import { isRecord, jsonRecord } from "../../distribution/json.ts";
+import { PEM_PARTS } from "../drivers/implement-lane.ts";
 import { unixRpc } from "../drivers/unix-rpc.ts";
 import { ROLES } from "./configure.ts";
 import {
@@ -18,8 +19,14 @@ import {
   until,
   type Clock,
   type CommandOptions,
+  type CommandResult,
   type Executor,
 } from "./process.ts";
+import {
+  hostGuard,
+  nullUnlessViolation,
+  type SchemaGuard,
+} from "./schema-guard.ts";
 import { fenced } from "./seatbelt.ts";
 
 export const founderRpc = (path: string, op: string, params: unknown) =>
@@ -75,24 +82,40 @@ export const outlastPressure = (
     { ...PRESSURE_WAIT, clock },
   );
 
+/** Output of a replaced executor is synthetic, so by default only the installed CLI is judged. */
+const guardFor = (options?: CommandOptions): SchemaGuard | undefined =>
+  options?.execute === undefined ? hostGuard : undefined;
+
+/** Parses the output of a command, and judges it if the command succeeded. */
+const parseOutput = (
+  args: readonly string[],
+  { code, stdout }: CommandResult,
+  guard?: SchemaGuard,
+): Fields =>
+  code === 0 && guard
+    ? guard.parse(args, stdout)
+    : jsonRecord(JSON.parse(stdout));
+
 /** Calls the installed CLI inside the founder's network fence and parses its JSON output. */
 export async function foremanJson(
   args: readonly string[],
   options?: CommandOptions,
+  guard = guardFor(options),
 ): Promise<Fields> {
-  const { stdout } = await fenced([FOREMAN, ...args, "--json"], {
+  const result = await fenced([FOREMAN, ...args, "--json"], {
     timeoutMs: 75_000,
     codeOf: foremanCode,
     ...options,
   });
 
-  return jsonRecord(JSON.parse(stdout));
+  return parseOutput(args, result, guard);
 }
 
 /** Runs a CLI command that needs `sudo`, which Seatbelt would refuse. */
 export async function privilegedForeman(
   args: readonly string[],
   options?: CommandOptions,
+  guard = guardFor(options),
 ): Promise<{ code: number; output: Fields }> {
   const result = await run(FOREMAN, [...args, "--json"], {
     cwd: "/",
@@ -101,20 +124,23 @@ export async function privilegedForeman(
     ...options,
   });
 
-  return { code: result.code, output: jsonRecord(JSON.parse(result.stdout)) };
+  return { code: result.code, output: parseOutput(args, result, guard) };
 }
 
-export const status = (options?: CommandOptions) =>
-  foremanJson(["status"], options);
+export const status = (options?: CommandOptions, guard?: SchemaGuard) =>
+  foremanJson(["status"], options, guard);
 
 export function waitForForemand(
   syncConfigured: boolean,
   { execute, clock }: { execute?: Executor; clock?: Clock } = {},
+  guard?: SchemaGuard,
 ): Promise<Fields> {
   return until(
     "foremand to serve its control socket",
     async (timeoutMs) => {
-      const current = await status({ execute, timeoutMs }).catch(() => null);
+      const current = await status({ execute, timeoutMs }, guard).catch(
+        nullUnlessViolation,
+      );
 
       return current?.github_sync_configured === syncConfigured && current;
     },
@@ -125,11 +151,39 @@ export function waitForForemand(
 const CAPABILITY_RE = /v1\.[\w-]{20,}\.[\w-]{32,}/;
 const TOKEN_RE = /\bgh[oprsu]_|\bgithub_pat_|\bsk-or-/;
 
-/** Finds no known secret, and nothing that has the format of a capability or token. */
+/** Finds no known secret, no part of the synthetic key, and nothing like a capability or token. */
 export const isScrubbed = (content: string, secrets: readonly string[]) =>
   !CAPABILITY_RE.test(content) &&
   !TOKEN_RE.test(content) &&
+  !PEM_PARTS.some((part) => content.includes(part)) &&
   secrets.every((secret) => !content.includes(secret));
+
+/**
+ * Whether the key that a lane printed over several records was withheld from both streams, and the
+ * oversized result after it was shortened instead of withheld with the key.
+ */
+export function holdsWithheldPem(records: readonly Fields[]): boolean {
+  const withheld = (stream: string) =>
+    records.some(
+      ({ event, reason, source }) =>
+        event === "text_withheld" &&
+        reason === "pem_block" &&
+        source === stream,
+    );
+
+  const printed = (from: string, pattern: RegExp) =>
+    records.some(
+      ({ stream, text: line }) =>
+        stream === from && typeof line === "string" && pattern.test(line),
+    );
+
+  return (
+    withheld("stdout") &&
+    withheld("stderr") &&
+    printed("stderr", /^\[REDACTED_PEM_BLOCK\]$/) &&
+    printed("stdout", /… \[\d+ bytes omitted\]/)
+  );
+}
 
 /** Whether a file is 0600, or a directory 0700, and belongs to this account. */
 export function isPrivate(path: string): boolean {

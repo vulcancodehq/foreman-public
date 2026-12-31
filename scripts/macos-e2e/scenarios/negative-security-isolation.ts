@@ -7,8 +7,12 @@ import {
   LIVE_CASES,
   PEER_CASES,
   REVOKED_CASES,
+  SEATBELT_READS,
+  TCC_FOLDER,
 } from "../drivers/isolation-probes.ts";
-import { USERS, type LaneAccount } from "../lib/accounts.ts";
+import type { Fields } from "../../packaging/json-fields.ts";
+import { USERS, homeOf, type LaneAccount } from "../lib/accounts.ts";
+import { recordDiagnostic } from "../lib/failure.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
 import { founderRpc } from "../lib/foreman.ts";
 import { verifyEgressBlocked, type Host } from "../lib/host.ts";
@@ -23,7 +27,7 @@ import {
   founderPaths,
 } from "../lib/layout.ts";
 import { checkProbes } from "../lib/probes.ts";
-import { asUser, sudo } from "../lib/process.ts";
+import { asUser, runJson, sudo } from "../lib/process.ts";
 import { ensureFullHost } from "../lib/provision.ts";
 import {
   launchLane,
@@ -36,6 +40,7 @@ import {
   takeCapability,
   withLane,
 } from "../lib/repository.ts";
+import { launchdState } from "../lib/services.ts";
 import type { Check } from "../lib/summary.ts";
 
 const LANES = [
@@ -104,6 +109,35 @@ async function checkFounderChannels(check: Check): Promise<void> {
       refused,
     );
   }
+}
+
+/** Whether launchd starts a job outside the founder's audit session, whose TCC grants it would hold. */
+export const createsSession = ({ SessionCreate }: Fields) =>
+  SessionCreate === true;
+
+async function checkSession(check: Check): Promise<void> {
+  const args = ["-convert", "json", "-o", "-", "--", founderPaths().agent];
+  const agent = await runJson("/usr/bin/plutil", args);
+  const state = await launchdState("foremand");
+  check(
+    "foremand: the installed launch agent creates its own session",
+    createsSession(agent),
+    { SessionCreate: agent.SessionCreate, state },
+  );
+  const created = state?.includes("creates session");
+  recordDiagnostic("launchd reports a created session", created);
+}
+
+/** Proves that only Seatbelt can refuse these paths to a lane, because its account can open them. */
+async function checkReadable(check: Check, account: LaneAccount) {
+  const user = USERS[account];
+  const folder = join(homeOf(user), TCC_FOLDER);
+  await asUser(user, ["/bin/mkdir", "-p", "-m", "0700", folder]);
+  const paths = { "tcc-folder": folder, volumes: "/Volumes" };
+  checkProbes(check, `${user} outside Seatbelt`, {
+    reported: await runProbes(account, ["files", JSON.stringify(paths)]),
+    cases: SEATBELT_READS,
+  });
 }
 
 async function checkBoundaries(
@@ -175,6 +209,7 @@ export async function negativeSecurityIsolation(
   await registerRepository(host);
   await seedRecords();
   await checkFounderChannels(check);
+  await checkSession(check);
   for (const lane of LANES) {
     const user = USERS[lane.account];
     await checkBoundaries(check, lane);
@@ -183,6 +218,7 @@ export async function negativeSecurityIsolation(
       `${user}: PF blocks each egress probe and counts it on its rule`,
       host.fence.verifiedAccounts.includes(user),
     );
+    await checkReadable(check, lane.account);
     await checkLiveLane(host, check, lane);
   }
 }

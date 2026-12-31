@@ -305,6 +305,7 @@ test("a lane's report must hold exactly the expected cases and codes", () => {
     { ...probes.FILE_CASES, ...probes.PEER_CASES, ...probes.CAPABILITY_CASES },
     { ...probes.FENCE_CASES, ...probes.LIVE_CASES },
     probes.REVOKED_CASES,
+    probes.SEATBELT_READS,
     probes.FOREIGN_CASES,
     probes.NOT_OWNED_CASES,
     probes.OWNED_CASES,

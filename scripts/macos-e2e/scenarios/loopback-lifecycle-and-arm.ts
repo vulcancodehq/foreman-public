@@ -22,6 +22,7 @@ import {
   launch,
   noticeOpen,
   planOf,
+  resumeForCheck,
   setHold,
   waitForEvent,
   waitForLane,
@@ -33,7 +34,9 @@ import {
 } from "../loopback/lane-steps.ts";
 import {
   armed,
+  failParkedCheck,
   finishCi,
+  isArmed,
   merged,
   rearmReviewed,
   reviewPull,
@@ -41,7 +44,7 @@ import {
   reviewedWebhooks,
 } from "../loopback/pull-steps.ts";
 import type { Pull } from "../loopback/model.ts";
-import { checkNamed, passedCheck } from "../loopback/check-evidence.ts";
+import { passedCheck } from "../loopback/check-evidence.ts";
 import { checkArmedRecords, laneCapability } from "./observability.ts";
 
 const MILESTONE = "v1";
@@ -104,15 +107,26 @@ async function checkParked(
   );
   check(
     "armed: foremand armed squash auto-merge while the CI check was missing",
-    pull.state === "open" &&
-      pull.autoMerge?.enabledBy === appActorOf("control") &&
-      checkNamed(stage, pull.headSha, CI_CHECK) === undefined,
+    isArmed(stage, pull),
     { parked, armed: pull.autoMerge },
   );
   checkProbes(check, "armed: the parked lane", {
     reported: await stage.settledRevocation(lane.account, capability),
     cases: REVOKED_CASES,
   });
+}
+
+async function checkReclaimed(
+  stage: Stage,
+  check: Check,
+  [phase, { workspace }]: readonly [string, LaunchedLane],
+): Promise<void> {
+  await stage.foreman(["verify", FIXTURE_REPO]);
+  const reclaimed = await until(
+    "the merged workspace to disappear",
+    async () => !(await stage.exists(workspace)),
+  ).catch(() => false);
+  check(`${phase}: foreman verify reclaims the workspace`, reclaimed);
 }
 
 async function checkMerged(
@@ -147,12 +161,7 @@ async function checkMerged(
   ).catch(() => false);
   check("merged: the merge acknowledged the notice", acknowledged);
   await waitForMain(stage, mergeSha);
-  await stage.foreman(["verify", FIXTURE_REPO]);
-  const reclaimed = await until(
-    "the merged workspace to disappear",
-    async () => !(await stage.exists(lane.workspace)),
-  ).catch(() => false);
-  check("merged: foreman verify reclaims the workspace", reclaimed);
+  await checkReclaimed(stage, check, ["merged", lane]);
 }
 
 async function armAndMerge(stage: Stage, check: Check): Promise<void> {
@@ -180,6 +189,49 @@ async function armAndMerge(stage: Stage, check: Check): Promise<void> {
     await checkArmedRecords(stage, check, { lane, pull, secrets });
     await finishCi(stage, pull.headSha);
     await checkMerged(stage, check, armed);
+  });
+}
+
+async function repairFailedCheck(stage: Stage, check: Check): Promise<void> {
+  const issue = await fileIssue(stage, {
+    title: "Repair an armed pull request whose CI fails",
+    milestone: MILESTONE,
+    file: TARGETS.armed,
+  });
+  const lane = await launch(stage, issue, { after: "review" });
+  await withLane(stage, lane, async () => {
+    const pull = await lanePull(stage, lane);
+    await waitForLane(stage, lane, "parked_armed");
+    const { number, headSha: head, baseSha: base } = pull;
+    check("repair: the lane parks before its CI ends", isArmed(stage, pull));
+    const noticeId = await failParkedCheck(stage, check, { lane, pull });
+    const repairs = { pull: number, head, base, check: CI_CHECK };
+    const report = await resumeForCheck(stage, lane, repairs);
+    check(
+      "repair: foreman resume wakes the same parked attempt",
+      report.attempt_id === lane.attemptId &&
+        report.reason === "check_failed" &&
+        report.previous_state === "parked_armed" &&
+        report.new_state === "running",
+      report,
+    );
+    await waitForLane(stage, lane, "parked_armed");
+    const review = await passedCheck(stage, pull.headSha, REVIEW);
+    check(
+      "repair: the reviewed fix is a new head that foremand parks as armed",
+      pull.headSha !== head &&
+        review.actor === appActorOf("reviewer") &&
+        isArmed(stage, pull),
+      pull,
+    );
+    await finishCi(stage, pull.headSha);
+    await waitForMain(stage, await merged(pull));
+    await waitForLane(stage, lane, "merged");
+    check(
+      "repair: the merge acknowledges the wake notice",
+      !(await noticeOpen(stage, noticeId)),
+    );
+    await checkReclaimed(stage, check, ["repair", lane]);
   });
 }
 
@@ -358,6 +410,7 @@ export async function lifecycleAndArm(
   check: Check,
 ): Promise<void> {
   await armAndMerge(stage, check);
+  await repairFailedCheck(stage, check);
   await mergeAlreadyClean(stage, check);
   await mergeRouted(stage, check);
   await checkGoalClosed(stage, check);

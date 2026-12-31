@@ -39,6 +39,8 @@
   "devDependencies": {
     "@stylistic/eslint-plugin": "^5.10.0",
     "@types/node": "^26.6.3",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
     "oxlint": "^1.86.0",
     "oxlint-tsgolint": "^7.0.2009",
     "prettier": "^3.9.9",

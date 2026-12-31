@@ -6,7 +6,16 @@ import { FIXTURE_REPO } from "../lib/fixture.ts";
 import type { Check } from "../lib/summary.ts";
 import { CI_CHECK, DASHBOARD_PAGE } from "./fixture-repository.ts";
 import { CI_ACTOR, MAINTAINER, appActorOf } from "./identities.ts";
-import { type FiledIssue, settled } from "./lane-steps.ts";
+import { checkNamed } from "./check-evidence.ts";
+import {
+  eventCursor,
+  laneRecord,
+  settled,
+  waitForEvent,
+  wakeNotice,
+  type FiledIssue,
+  type LaunchedLane,
+} from "./lane-steps.ts";
 import {
   DEFAULT_BRANCH,
   closingReferences,
@@ -29,14 +38,59 @@ export const merged = (pull: Pull): Promise<string> =>
   );
 
 /** Publishes the required check that stands for the fixture's outside CI. */
-export async function finishCi({ github }: Stage, sha: string): Promise<void> {
+export async function finishCi(
+  { github }: Pick<Stage, "github">,
+  sha: string,
+  conclusion: "success" | "failure" = "success",
+): Promise<void> {
   await github.exclusively(() =>
     github.product.createCheck(
       sha,
-      { name: CI_CHECK, status: "completed", conclusion: "success" },
+      { name: CI_CHECK, status: "completed", conclusion },
       CI_ACTOR,
     ),
   );
+}
+
+/** Whether `foremand` armed a pull request whose CI check is still missing. */
+export const isArmed = (stage: Stage, pull: Pull) =>
+  pull.state === "open" &&
+  pull.autoMerge?.enabledBy === appActorOf("control") &&
+  checkNamed(stage, pull.headSha, CI_CHECK) === undefined;
+
+/** Fails the CI check of a parked lane, which by default only asks the founder to resume it. */
+export async function failParkedCheck(
+  stage: Stage,
+  check: Check,
+  { lane, pull }: { lane: LaunchedLane; pull: Pull },
+): Promise<unknown> {
+  const cursor = await eventCursor(stage);
+  const { headSha } = pull;
+  await finishCi(stage, headSha, "failure");
+  const failed = await waitForEvent(
+    stage,
+    [cursor, "check_failed"],
+    (event) => event.pr_number === pull.number && event.head_sha === headSha,
+  );
+  check(
+    "repair: foremand reports the failed CI check of the armed head",
+    failed.check_name === CI_CHECK,
+    failed,
+  );
+  const wake = { attemptId: lane.attemptId, pull: pull.number };
+  const { notice_id: noticeId } = await wakeNotice(stage, wake);
+  const { state } = await laneRecord(stage, lane);
+  const resumed = (await stage.events(cursor)).filter(
+    ({ type, attempt_id }) =>
+      type === "lane_resumed" && attempt_id === lane.attemptId,
+  );
+  check(
+    "repair: the wake is queued as a notice and the lane stays parked",
+    state === "parked_armed" && resumed.length === 0,
+    { state, resumed },
+  );
+
+  return noticeId;
 }
 
 /** Opens a pull request that no lane owns, from a branch at the issue's base commit. */

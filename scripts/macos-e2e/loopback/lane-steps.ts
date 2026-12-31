@@ -5,6 +5,7 @@ import { PublicFailure, recordDiagnostic } from "../lib/failure.ts";
 import { FIXTURE_REPO, ROUTED_ROUTE } from "../lib/fixture.ts";
 import { outlastPressure } from "../lib/foreman.ts";
 import { until, type Clock } from "../lib/process.ts";
+import { nullUnlessViolation } from "../lib/schema-guard.ts";
 import { endedTooEarly, withCleanup } from "../lib/repository.ts";
 import { DASHBOARD_PAGE, DASHBOARD_SCENARIO } from "./fixture-repository.ts";
 import { MAINTAINER } from "./identities.ts";
@@ -133,7 +134,7 @@ export const planOf = (
       allowFailure: true,
       timeoutMs,
     })
-    .catch(() => null);
+    .catch(nullUnlessViolation);
 
 const listed = (plan: Fields | null, key: string) =>
   plan?.[key] === undefined ? [] : rows(plan, key);
@@ -230,6 +231,19 @@ export async function launch(
   };
 }
 
+const resume = (
+  stage: LaneHost,
+  { attemptId, account, issue }: LaunchedLane,
+  [reason, plan]: readonly ["conflict" | "check_failed", LanePlan],
+): Promise<Fields> => {
+  const command = ["resume", "--attempt-id", attemptId, "--reason", reason];
+  const flags = laneFlags(stage, account, plan);
+
+  return outlastPressure(`lane #${String(issue)}`, () =>
+    stage.foreman([...command, ...flags]),
+  );
+};
+
 /** Wakes a lane for a conflict. Its new run replaces a pull request on a fresh branch. */
 export async function resumeForConflict(
   stage: Stage,
@@ -238,20 +252,18 @@ export async function resumeForConflict(
 ): Promise<{ report: Fields; branch: string }> {
   const branch = `${lane.plan.branch}-after-${String(supersedes.pull)}`;
   const plan = { ...lane.plan, branch, supersedes };
-  const command = [
-    "resume",
-    "--attempt-id",
-    lane.attemptId,
-    "--reason",
-    "conflict",
-    ...laneFlags(stage, lane.account, plan),
-  ];
-  const report = await outlastPressure(`lane #${String(lane.issue)}`, () =>
-    stage.foreman(command),
-  );
+  const report = await resume(stage, lane, ["conflict", plan]);
 
   return { report, branch };
 }
+
+/** Wakes a parked lane for a failed check. Its new run pushes a fix to the same pull request. */
+export const resumeForCheck = (
+  stage: LaneHost,
+  lane: LaunchedLane,
+  repairs: NonNullable<LanePlan["repairs"]>,
+): Promise<Fields> =>
+  resume(stage, lane, ["check_failed", { ...lane.plan, repairs }]);
 
 export async function laneRecord(
   stage: Pick<Stage, "foreman">,
@@ -322,14 +334,16 @@ export const withLane = <T>(
   work: () => Promise<T>,
 ): Promise<T> =>
   withCleanup(work, async () => {
-    const { state } = await laneRecord(stage, lane).catch(() => ({
-      state: "",
-    }));
+    const record = laneRecord(stage, lane);
+    const { state } = await record.catch(() => ({ state: "" }));
     if (!ENDED.includes(String(state)))
       await stage
         .foreman(["stop", FIXTURE_REPO, String(lane.issue)])
         .catch(() => null);
-    await stage.discardCapability(lane.account);
+    await withCleanup(
+      () => record.catch(nullUnlessViolation),
+      () => stage.discardCapability(lane.account),
+    );
   });
 
 export const eventCursor = async (stage: Stage): Promise<number> => {
@@ -361,9 +375,28 @@ export const waitForMain = (stage: Stage, sha: string) =>
     ),
   );
 
+const openNotices = async (stage: Pick<Stage, "foreman">) =>
+  rows(await stage.foreman(["status"]), "open_notices");
+
 export const noticeOpen = async (stage: Stage, id: unknown) =>
-  rows(await stage.foreman(["status"]), "open_notices").some(
-    ({ notice_id }) => notice_id === id,
+  (await openNotices(stage)).some(({ notice_id }) => notice_id === id);
+
+/** Waits for the notice that asks the founder to resume a parked lane for a failed check. */
+export const wakeNotice = (
+  stage: Pick<Stage, "foreman">,
+  { attemptId, pull }: { attemptId: string; pull: number },
+  clock?: Clock,
+): Promise<Fields> =>
+  until(
+    "the wake notice of the failed check",
+    async () =>
+      (await openNotices(stage)).find(
+        ({ notice_id, kind, pr }) =>
+          notice_id === `wake-${attemptId}-${String(pull)}-check_failed` &&
+          kind === "action_required" &&
+          pr === pull,
+      ),
+    { clock },
   );
 
 /** Holds an issue through its label, or releases it, and waits until foremand has seen that. */

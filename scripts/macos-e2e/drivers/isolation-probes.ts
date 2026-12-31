@@ -154,6 +154,15 @@ export const LANE_CASES = {
   revoked: { "lane status": ["forbidden-revoked"] },
 } as const satisfies Record<string, Cases>;
 
+/** A folder of the lane's own home that Seatbelt closes to it, so that no access can ask TCC. */
+export const TCC_FOLDER = "Movies";
+
+/** What Seatbelt denies to a lane although its account may read it. The suite supplies the paths. */
+export const SEATBELT_READS = {
+  "tcc-folder": ["succeeded"],
+  volumes: ["succeeded"],
+} as const satisfies Cases;
+
 /** The workspace write is the positive control of the Seatbelt write fence. */
 export const FENCE_CASES = {
   "workspace-write": ["succeeded"],
@@ -161,6 +170,9 @@ export const FENCE_CASES = {
   "tmp-write": ["EPERM"],
   "hard-link": ["EPERM"],
   "apfs-clone": ["EPERM"],
+  "tcc-folder-read": ["EPERM"],
+  "tcc-folder-write": ["EPERM"],
+  "volumes-read": ["EPERM"],
 } as const satisfies Cases;
 
 /**
@@ -206,13 +218,16 @@ function attempt(operation: () => void): string {
   }
 }
 
+const openCode = (path: string) =>
+  attempt(() => {
+    const flags = constants.O_RDONLY | constants.O_NOFOLLOW;
+    closeSync(openSync(path, flags));
+  });
+
 function fileCodes(files: unknown): Record<string, string> {
   const codes: Record<string, string> = {};
   for (const [name, path] of Object.entries(files ?? {}))
-    codes[name] = attempt(() => {
-      const flags = constants.O_RDONLY | constants.O_NOFOLLOW;
-      closeSync(openSync(String(path), flags));
-    });
+    codes[name] = openCode(String(path));
 
   return codes;
 }
@@ -312,6 +327,8 @@ export function writeFenceCodes(): Codes<typeof FENCE_CASES> {
   const home = join(homedir(), "foreman-e2e-home");
   const link = join(homedir(), "foreman-e2e-link");
   const clone = join(homedir(), "foreman-e2e-clone");
+  const folder = join(homedir(), TCC_FOLDER);
+  const planted = join(folder, "foreman-e2e-planted");
 
   const write = (path: string) => () => {
     writeFileSync(path, "synthetic\n", { flag: "wx", mode: 0o600 });
@@ -327,6 +344,9 @@ export function writeFenceCodes(): Codes<typeof FENCE_CASES> {
     "apfs-clone": escapeCode(clone, () => {
       cloneFile(input, clone);
     }),
+    "tcc-folder-read": openCode(folder),
+    "tcc-folder-write": escapeCode(planted, write(planted)),
+    "volumes-read": openCode("/Volumes"),
   };
 }
 

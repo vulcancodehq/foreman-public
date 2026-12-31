@@ -5,6 +5,7 @@ import { rows, type Fields } from "../../scripts/packaging/json-fields.ts";
 import { PATH_STEP } from "./native-build-workflows.ts";
 
 const JOB_LIMIT = 40;
+const PNPM_SETUP = "pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413";
 const PREPARE =
   'node scripts/macos-e2e/run.ts prepare --suite all --artifacts "$RUNNER_TEMP/foreman-e2e-artifacts"';
 const RUN =
@@ -45,11 +46,12 @@ function pinnedActions({ build, release }: ReleaseWorkflows): Pinned {
   };
 }
 
-const checkoutSteps = (pinned: Pinned): Fields[] => [
+const checkoutSteps = (pinned: Pinned, ...setup: Fields[]): Fields[] => [
   {
     uses: pinned("actions/checkout"),
     with: { "persist-credentials": false },
   },
+  ...setup,
   {
     uses: pinned("actions/setup-node"),
     with: { "node-version-file": ".node-version" },
@@ -58,12 +60,13 @@ const checkoutSteps = (pinned: Pinned): Fields[] => [
 
 function suiteSteps(pinned: Pinned, limits: number[]): Fields[] {
   return [
-    ...checkoutSteps(pinned),
+    ...checkoutSteps(pinned, { uses: PNPM_SETUP }),
     PATH_STEP,
     {
       uses: pinned("dtolnay/rust-toolchain"),
       with: { toolchain: "1.100.1" },
     },
+    { run: "pnpm install --frozen-lockfile" },
     {
       name: "Prepare offline macOS E2E artifacts",
       "timeout-minutes": limits[0],
@@ -187,6 +190,9 @@ const SHARED_CHANGES: readonly Change[] = [
 const CHANGES: Readonly<Record<string, readonly Change[]>> = {
   "macos-e2e": [
     ...SHARED_CHANGES,
+    [/(?<=action-setup@)\w+/, "0".repeat(40)],
+    ["      - run: pnpm install --frozen-lockfile\n", ""],
+    ["install --frozen-lockfile", "install"],
     ["$RUNNER_TEMP/foreman-e2e-home", SUMMARY_PATH],
     ["$RUNNER_TEMP/foreman-e2e-artifacts", SUMMARY_PATH],
     [/(?<=run \\\n.*\n.*)\$RUNNER_TEMP\/foreman-e2e-artifacts/, SUMMARY_PATH],

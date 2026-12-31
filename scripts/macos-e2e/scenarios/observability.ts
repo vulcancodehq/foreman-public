@@ -18,6 +18,7 @@ import { USERS } from "../lib/accounts.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
 import {
   countRecords,
+  holdsWithheldPem,
   isPrivate,
   isScrubbed,
   parseLine,
@@ -39,7 +40,7 @@ function checkRules(check: Check, phase: string, rules: Rules): void {
 
 const REDACTED = "[REDACTED]";
 
-/** Whether the line in which a lane printed its secrets is present and was redacted. */
+/** Whether the tokens and the split key that a lane printed are present and were redacted. */
 export const holdsRedactedLeak = (records: readonly Fields[]) =>
   records.some(
     ({ stream, text: line }) =>
@@ -47,11 +48,10 @@ export const holdsRedactedLeak = (records: readonly Fields[]) =>
       typeof line === "string" &&
       line.startsWith(LEAK_SENTINEL) &&
       line.includes(REDACTED),
-  );
+  ) && holdsWithheldPem(records);
 
 const holdsLeakLine = ({ records }: Fields) =>
-  Array.isArray(records) &&
-  holdsRedactedLeak(records.filter((record) => isRecord(record)));
+  Array.isArray(records) && holdsRedactedLeak(records.filter(isRecord));
 
 export interface BundleExpectation {
   pull: number;

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::body::{
-    DecisionRecord, Heading, headings, normalize_lines, outside_fences, parse_decisions, section,
-    verification_marker,
+    DecisionRecord, Heading, closure_remediation_carrier, headings, normalize_lines,
+    outside_fences, parse_decisions, section, verification_marker,
 };
 use crate::schema::is_valid_calendar_date;
 use crate::snapshot::{Issue, IssueState};
@@ -181,12 +181,22 @@ fn evaluate_records(
     let (mut owed, mut records, mut reasons) = (Vec::new(), BTreeSet::new(), Vec::new());
     for target in targets {
         let issue = &target.issue;
+        if let Some(number) = closure_remediation_carrier(&issue.body) {
+            let Some(carrier) = evidence.read(number) else {
+                continue;
+            };
+            if carrier_links_remediation(carrier, issue.number, evidence, today) {
+                records.insert(number);
+                continue;
+            }
+        }
         let headings = headings(&issue.body);
         if !headings.iter().any(is_goal_review_heading) {
             owed.push(issue.number);
             continue;
         }
-        let pointer = goal_record(&issue.body, &headings, &parse_decisions(&issue.body))
+        let pointer = goal_records(&issue.body, &headings, &parse_decisions(&issue.body))
+            .next()
             .and_then(|record| record.pointer);
         let number = pointer.unwrap_or(issue.number);
         let Some(carrier) = evidence.read(number) else {
@@ -240,30 +250,29 @@ fn is_goal_review_heading(heading: &Heading) -> bool {
     static_regex!(r"(?i)\):\s*goal\s+closure\s+review$").is_match(&heading.text)
 }
 
-fn goal_record(body: &str, headings: &[Heading], decisions: &DecisionRecord) -> Option<GoalRecord> {
-    let heading = headings
+/// Coordinator goal closure reviews with a unique Decision id, latest first.
+fn goal_records<'a>(
+    body: &'a str,
+    headings: &'a [Heading],
+    decisions: &'a DecisionRecord,
+) -> impl Iterator<Item = GoalRecord> + 'a {
+    let answers = &decisions.answers;
+    headings
         .iter()
         .rev()
         .filter(|heading| is_goal_review_heading(heading))
-        .find(|heading| {
-            decisions.answers.iter().any(|answer| {
+        .filter(|heading| {
+            answers.iter().any(|answer| {
                 answer.heading == heading.text
                     && answer.who == "coordinator"
-                    && decisions
-                        .answers
-                        .iter()
-                        .filter(|other| other.id == answer.id)
-                        .count()
-                        == 1
+                    && answers.iter().filter(|other| other.id == answer.id).count() == 1
             })
-        })?;
-    let lines = normalize_lines(body);
-    let end = headings
-        .iter()
-        .find(|next| next.line > heading.line && next.level <= heading.level)
-        .map_or(lines.len(), |next| next.line);
-    let prose = outside_fences(&lines[heading.line + 1..end].join("\n"));
-    let (mut rows, items) = review_rows(&prose);
+        })
+        .map(|heading| goal_record(&decision_prose(body, headings, heading)))
+}
+
+fn goal_record(prose: &str) -> GoalRecord {
+    let (mut rows, items) = review_rows(prose);
     rows.retain(|row| !static_regex!(r"^<!-- foreman-append: [a-f0-9]{64} -->$").is_match(row));
     let pointer = match rows.as_slice() {
         [row] => row
@@ -282,12 +291,51 @@ fn goal_record(body: &str, headings: &[Heading], decisions: &DecisionRecord) -> 
         .map_or_else(Vec::new, |matched| {
             matched[1].split(", ").filter_map(issue_reference).collect()
         });
-    Some(GoalRecord {
+    GoalRecord {
         covers,
         pointer,
         no_gaps: rows.contains(&"No gaps found."),
         items,
-    })
+    }
+}
+
+fn decision_prose(body: &str, headings: &[Heading], heading: &Heading) -> String {
+    let lines = normalize_lines(body);
+    let end = headings
+        .iter()
+        .find(|next| next.line > heading.line && next.level <= heading.level)
+        .map_or(lines.len(), |next| next.line);
+    outside_fences(&lines[heading.line + 1..end].join("\n"))
+}
+
+/// Remediation evidence recorded in an issue's closure reviews.
+pub struct ClosureRemediations {
+    /// Issues that resolve `product:` items in any recorded Epic or goal closure review.
+    pub issues: BTreeSet<u64>,
+    /// The issue that carries the goal closure review when this one only points to it.
+    pub carrier: Option<u64>,
+}
+
+pub fn closure_remediations(body: &str) -> ClosureRemediations {
+    let headings = headings(body);
+    let issues = section(body, "Closure review")
+        .map(|review| outside_fences(&review.content))
+        .into_iter()
+        .chain(
+            headings
+                .iter()
+                .filter(|heading| is_goal_review_heading(heading))
+                .map(|heading| decision_prose(body, &headings, heading)),
+        )
+        .flat_map(|prose| review_rows(&prose).1)
+        .filter_map(|item| product_link(&item))
+        .collect();
+    ClosureRemediations {
+        issues,
+        carrier: goal_records(body, &headings, &parse_decisions(body))
+            .next()
+            .and_then(|record| record.pointer),
+    }
 }
 
 fn issue_reference(value: &str) -> Option<u64> {
@@ -309,9 +357,37 @@ fn carrier_reasons(
     let issue = &carrier.issue;
     let headings = headings(&issue.body);
     let decisions = parse_decisions(&issue.body);
-    let Some(record) = goal_record(&issue.body, &headings, &decisions) else {
+    let Some(record) = goal_records(&issue.body, &headings, &decisions).next() else {
         return (Vec::new(), vec!["no goal closure review recorded".into()]);
     };
+    let reasons = record_reasons(carrier, &record, evidence, today);
+    (record.covers, reasons)
+}
+
+/// Whether a goal closure review on `carrier` that is valid by itself links `remediation`.
+fn carrier_links_remediation(
+    carrier: &GoalClosureIssue,
+    remediation: u64,
+    evidence: &mut ReviewEvidence<'_>,
+    today: &str,
+) -> bool {
+    let body = &carrier.issue.body;
+    goal_records(body, &headings(body), &parse_decisions(body)).any(|record| {
+        let mut links = record.items.iter().filter_map(|item| product_link(item));
+        links.any(|link| link == remediation)
+            && record_reasons(carrier, &record, evidence, today).is_empty()
+    })
+}
+
+fn record_reasons(
+    carrier: &GoalClosureIssue,
+    record: &GoalRecord,
+    evidence: &mut ReviewEvidence<'_>,
+    today: &str,
+) -> Vec<String> {
+    let issue = &carrier.issue;
+    let headings = headings(&issue.body);
+    let decisions = parse_decisions(&issue.body);
     let mut reasons = Vec::new();
     if !record.covers.contains(&issue.number) {
         reasons.push("carrier requires a Covers: line including itself".into());
@@ -331,7 +407,10 @@ fn carrier_reasons(
         reasons.push("closure review has no items or No gaps found.".into());
     }
     reasons.extend(record.items.iter().enumerate().flat_map(|(idx, item)| {
-        item_reasons(idx + 1, item, today, &decisions, |index, number| {
+        item_reasons(idx + 1, item, today, &decisions, |kind, index, number| {
+            if kind == "product" {
+                return Vec::new();
+            }
             evidence.read(number).map_or_else(Vec::new, |target| {
                 let linked = ClosureSubIssue {
                     number,
@@ -345,13 +424,24 @@ fn carrier_reasons(
             })
         })
     }));
-    (record.covers, reasons)
+    reasons
 }
 
 pub struct ClosureReviewInput<'a> {
     pub body: &'a str,
     pub sub_issues: &'a [ClosureSubIssue<'a>],
     pub today: &'a str,
+    pub product_links: ProductLinks,
+}
+
+/// Evidence available for an Epic's `product:` links, which must name completed direct sub-issues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductLinks {
+    /// The Epic is already closed, so its recorded links stand unchecked.
+    Historical,
+    /// Cached sub-issues may lack a state reason; the live close checks it.
+    Cached,
+    Live,
 }
 
 pub struct ClosureSubIssue<'a> {
@@ -387,10 +477,19 @@ pub fn closure_review_reasons(input: ClosureReviewInput<'_>) -> Vec<String> {
     }
     let decisions = parse_decisions(input.body);
     reasons.extend(items.iter().enumerate().flat_map(|(idx, item)| {
-        item_reasons(idx + 1, item, input.today, &decisions, |index, number| {
-            let required = "an epic verification sub-issue";
-            check_verification(index, number, input.sub_issues, required)
-        })
+        item_reasons(
+            idx + 1,
+            item,
+            input.today,
+            &decisions,
+            |kind, index, number| {
+                if kind == "product" {
+                    return check_product(index, number, input.sub_issues, input.product_links);
+                }
+                let required = "an epic verification sub-issue";
+                check_verification(index, number, input.sub_issues, required)
+            },
+        )
     }));
     reasons
 }
@@ -420,18 +519,8 @@ fn review_rows(content: &str) -> (Vec<&str>, Vec<String>) {
     (rows, items)
 }
 
-fn item_reasons(
-    index: usize,
-    item: &str,
-    today: &str,
-    decisions: &DecisionRecord,
-    check_production: impl FnOnce(usize, u64) -> Vec<String>,
-) -> Vec<String> {
-    let (kind, rest) = match item.split_once(':') {
-        Some(("foreman", _)) => return Vec::new(),
-        Some(pair @ ("product" | "production", _)) => pair,
-        _ => return vec![format!("closure review item {index} has unknown kind")],
-    };
+fn item_resolution(item: &str) -> Option<(&str, &str)> {
+    let (kind, rest) = item.split_once(':')?;
     let resolution = rest
         .match_indices("Resolved:")
         .find_map(|(pos, _)| {
@@ -440,16 +529,35 @@ fn item_reasons(
                 .then(|| rest[pos + "Resolved:".len()..].trim())
         })
         .unwrap_or("");
-    if let Some(num) = resolution
+    Some((kind, resolution))
+}
+
+fn linked_issue(resolution: &str) -> Option<u64> {
+    resolution
         .strip_prefix('#')
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
-    {
-        return if kind == "production" {
-            check_production(index, num)
-        } else {
-            Vec::new()
-        };
+}
+
+fn product_link(item: &str) -> Option<u64> {
+    let (kind, resolution) = item_resolution(item)?;
+    linked_issue(resolution).filter(|_| kind == "product")
+}
+
+fn item_reasons(
+    index: usize,
+    item: &str,
+    today: &str,
+    decisions: &DecisionRecord,
+    check_link: impl FnOnce(&str, usize, u64) -> Vec<String>,
+) -> Vec<String> {
+    let (kind, resolution) = match item_resolution(item) {
+        Some(("foreman", _)) => return Vec::new(),
+        Some(pair @ ("product" | "production", _)) => pair,
+        _ => return vec![format!("closure review item {index} has unknown kind")],
+    };
+    if let Some(num) = linked_issue(resolution) {
+        return check_link(kind, index, num);
     }
     if match kind {
         "product" => founder_accepted(resolution, decisions),
@@ -477,6 +585,34 @@ fn founder_accepted(resolution: &str, decisions: &DecisionRecord) -> bool {
             .answers
             .iter()
             .any(|a| a.supersedes.iter().any(|s| s == id))
+}
+
+fn check_product(
+    index: usize,
+    num: u64,
+    subs: &[ClosureSubIssue<'_>],
+    links: ProductLinks,
+) -> Vec<String> {
+    if links == ProductLinks::Historical {
+        return Vec::new();
+    }
+    let Some(sub) = subs.iter().find(|sub| sub.number == num) else {
+        return vec![format!(
+            "closure review product item {index} requires #{num} to be a direct sub-issue"
+        )];
+    };
+    let completed = sub
+        .state_reason
+        .map_or(links == ProductLinks::Cached, |reason| {
+            reason.eq_ignore_ascii_case("COMPLETED")
+        });
+    if completed {
+        Vec::new()
+    } else {
+        vec![format!(
+            "closure review product item {index} requires #{num} closed as completed"
+        )]
+    }
 }
 
 fn check_verification(
@@ -541,6 +677,7 @@ mod tests {
                     state_reason: Some(state_reason),
                 }],
                 today: "2026-04-12",
+                product_links: ProductLinks::Live,
             });
             assert_eq!(reasons.is_empty(), valid, "{body}\n{reasons:?}");
         }
@@ -638,6 +775,50 @@ mod tests {
     }
 
     #[test]
+    fn completed_remediation_is_recorded_only_by_its_reviewed_carrier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let review = |who: &str, id: &str, rows: &str| {
+            format!("### Decision, 2026-04-12 ({who}; {id}): goal closure review\n{rows}\n")
+        };
+        let gap = "- product: gap. Resolved: #5";
+        let choices = "## Choices made\n".to_owned();
+        let linked = review("coordinator", "D1", &format!("Covers: #2, #3.\n{gap}"));
+        let uncovered = review("coordinator", "D1", gap);
+        let founder = linked.replace("coordinator", "founder");
+        let later = review("coordinator", "D2", "Covers: #2, #3.\nNo gaps found.");
+        let epic = format!("## Closure review\nReviewed 2026-04-12.\n{gap}\n");
+        let sibling = choices.clone() + &review("coordinator", "D1", "See #2.");
+        let marker = crate::body::closure_remediation_marker(2);
+        for (carrier, owed) in [
+            ([choices.as_str(), &linked, ""], &[][..]),
+            ([&choices, &linked, &later], &[]),
+            ([&choices, &later, ""], &[5]),
+            ([&choices, &uncovered, &later], &[5]),
+            ([&choices, &founder, &later], &[5]),
+            ([&choices, &later, &epic], &[5]),
+            ([&linked, "", ""], &[2, 3, 5]),
+        ] {
+            let carrier = carrier.concat();
+            let evidence = BTreeMap::from([
+                (2, closed_issue(2, &carrier, "COMPLETED")?),
+                (3, closed_issue(3, &sibling, "COMPLETED")?),
+                (5, closed_issue(5, &marker, "COMPLETED")?),
+            ]);
+            let review = goal_closure_review(&[2, 3, 5], &evidence, "2026-04-12")
+                .map_err(|missing| format!("missing evidence: {missing:?}"))?;
+            let matches = match &review {
+                GoalClosureReview::Recorded { issues, records } => {
+                    owed.is_empty() && *issues == [2, 3, 5] && *records == [2]
+                }
+                GoalClosureReview::Owed { issues, .. } => !owed.is_empty() && issues == owed,
+                _ => false,
+            };
+            assert!(matches, "{carrier}: {review:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn goal_and_epic_reviews_resolve_production_items_alike()
     -> Result<(), Box<dyn std::error::Error>> {
         let marker = "<!-- foreman-verification: issue=2 pr=7 -->";
@@ -652,6 +833,7 @@ mod tests {
                 body: &epic,
                 sub_issues,
                 today: "2026-04-12",
+                product_links: ProductLinks::Live,
             })
         };
         let names_item = |reasons: &[String]| reasons.iter().any(|r| r.contains("item 2"));

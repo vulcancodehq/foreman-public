@@ -491,7 +491,7 @@ Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` nam
 }
 ```
 
-The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), and supporting design issues and coordinator hold blockers (`scope.targets`, `scope.prerequisites`). An invalid goal, or one that cannot be resolved (an unknown type, label — including `--exclude-label` — priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors. By contrast, daemon-level `default_exclude_labels` in `foremand.yml` filters matching issues without erroring when a configured label does not exist on the repository.
+The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), and supporting design issues, coordinator hold blockers and open closure remediation issues allowed by `lanes.closure_loopback` (`scope.targets`, `scope.prerequisites`). An invalid goal, or one that cannot be resolved (an unknown type, label — including `--exclude-label` — priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors. By contrast, daemon-level `default_exclude_labels` in `foremand.yml` filters matching issues without erroring when a configured label does not exist on the repository.
 
 `launch` and `resume` resolve the goal fresh on each call and refuse an issue outside it with exit `1`, `#N is outside the goal` on stderr and nothing on stdout; `refine` refuses an issue outside the goal with action `refused`. Without selectors their behavior is unchanged. `reconcile` with only `--under` roots keeps the roots and all their stored descendants in scope; any other goal limits owed actions to the resolved goal and closed issues the expression matches. Label and milestone selectors also resolve when only closed issues carry the value.
 
@@ -520,7 +520,7 @@ Covers: #2, #3.
 - foreman: <observation>
 ```
 
-Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Production links require a local issue carrying `needs: human` or the `foreman-verification` marker, not closed as not planned. An observed resolution requires evidence and a valid date no later than the plan date. Foreman observations never gate completion.
+Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Production links require a local issue carrying `needs: human` or the `foreman-verification` marker, not closed as not planned. An observed resolution requires evidence and a valid date no later than the plan date. Foreman observations never gate completion. A completed remediation issue counts as recorded when its carrier has a valid review with a `product:` item resolved by it, so remediation does not trigger a second review.
 
 #### foreman launch
 
@@ -1101,7 +1101,7 @@ Records or lists non-blocking coordinator observations (`--message` is accepted 
 #### foreman issue-write
 
 ```sh
-foreman issue-write <REPO> --create --basis <blocking|founder-request> --title <TEXT> --body-file <PATH|-> [--type <Task|Bug|Feature|Epic>] [--label <LABEL>...] [--milestone <TITLE>] [--blocked-by <TARGET>] [--parent <ISSUE>] [--prerequisite-of <ISSUE> --reason <TEXT>] [--unmanaged] [--dry-run] [--json]
+foreman issue-write <REPO> --create --basis <blocking|founder-request> --title <TEXT> --body-file <PATH|-> [--type <Task|Bug|Feature|Epic>] [--label <LABEL>...] [--milestone <TITLE>] [--blocked-by <TARGET>] [--parent <ISSUE>] [--prerequisite-of <ISSUE> --reason <TEXT>] [--remediation-for <CARRIER> [--founder]] [--unmanaged] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --append-decision --by <founder|coordinator> --body-file <PATH|-> [--summary <TEXT>] [--expect-revision <SHA256>] [--add-label <LABEL>] [--remove-label <LABEL>] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --append-question --owner <founder|coordinator|investigation> --body-file <PATH|-> [--founder | --action <CLASS>] [--expect-revision <SHA256>] [--add-label <LABEL>] [--remove-label <LABEL>] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --migrate-question <HEADING> --question <Q<N>> --owner <founder|coordinator|investigation> [--expect-revision <SHA256>] [--dry-run] [--json]
@@ -1111,6 +1111,10 @@ foreman issue-write <REPO> <ISSUE> [--type <TYPE>] [--set-label <LABEL>...] [--a
 ```
 
 Performs audited GitHub issue mutations through `foremand`. `--body-file <PATH|->` is read locally in `foreman-cli` (`<= 1 MiB` regular file or stdin `-`); host paths are never sent to `foremand`. Closing with `--not-planned` or `--duplicate-of`, as well as `--reclassify-agent`, requires both `--decision <YYYY-MM-DD>` and `--founder` or `--action <CLASS>`. Exits `0` on success/preview, `1` on refusal or revision conflict, `2` on usage, uncertain, or runtime failure.
+
+`--remediation-for <CARRIER>` files a closure remediation gap for the reviewed Epic or goal carrier and adds the `foreman-closure-remediation` marker to the body. It is refused for Epic and unmanaged creation. Several gaps can be filed in one round. Once a `product:` item in the carrier's closure review resolves to a closed issue, the round is complete and Foreman refuses another one. It also refuses a carrier that is itself a remediation issue or only points to another carrier. `--founder` or `--basis founder-request` overrides these round limits.
+
+A live `--close --completed-epic` requires each `product:` item in `## Closure review` that resolves to `#N` to name a direct sub-issue closed as completed. A dry run on cached data checks the sub-issue link and leaves a missing state reason to the live close. Retries on an already closed Epic skip this check. `Resolved: accepted D<n>` remains valid for a founder Decision.
 
 #### foreman issue-intake
 

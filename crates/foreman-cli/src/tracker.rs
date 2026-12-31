@@ -194,6 +194,10 @@ pub(crate) struct IssueWriteArgs {
     parent: Option<u64>,
     #[arg(long, value_name = "ISSUE")]
     prerequisite_of: Option<u64>,
+    /// File one closure remediation gap for the reviewed carrier issue.
+    #[arg(long, value_name = "CARRIER", requires = "create", conflicts_with = "unmanaged",
+        value_parser = clap::value_parser!(u64).range(1..))]
+    remediation_for: Option<u64>,
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
     #[arg(long, value_name = "AUTHOR")]
@@ -338,7 +342,12 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
     let basis_raw = args.basis.as_deref().ok_or_else(|| {
         CliError::usage("issue creation requires --basis <blocking|founder-request>")
     })?;
-    let basis: FilingBasis = parse_enum(basis_raw, "--basis")?;
+    let basis = match parse_enum(basis_raw, "--basis")? {
+        FilingBasis::Blocking if args.founder && args.remediation_for.is_some() => {
+            FilingBasis::FounderRequest
+        }
+        basis => basis,
+    };
     let title = args
         .title
         .ok_or_else(|| CliError::usage("--create requires --title <text>"))?;
@@ -368,9 +377,10 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
             || args.prerequisite_of.is_some()
             || args.reason.is_some()
             || args.parent.is_some()
+            || args.remediation_for.is_some()
         {
             return Err(CliError::usage(
-                "Epic creation refuses --blocked-by, --prerequisite-of, --reason, and --parent",
+                "Epic creation refuses --blocked-by, --prerequisite-of, --reason, --parent, and --remediation-for",
             ));
         }
         IssueWriteOp::CreateEpic {
@@ -398,6 +408,7 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
             milestone: args.milestone,
             linkage,
             parent: args.parent,
+            remediation_for: args.remediation_for,
             body,
         }
     };

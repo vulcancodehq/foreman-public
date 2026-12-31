@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::body::parse_holds;
+use crate::body::{closure_remediation_carrier, parse_holds};
 use crate::closure::{GoalClosureNotNeededReason, GoalClosureReview};
-use crate::config::{ForemanConfig, parse_config};
+use crate::config::{ClosureLoopback, ForemanConfig, parse_config};
 use crate::planner::state::design_for;
 use crate::snapshot::{GoalIssue, Issue, IssueState, Snapshot, is_local_blocker};
 
@@ -843,9 +843,20 @@ fn resolve(
         included.insert(item.issue);
     }
 
+    let loopback = config.map_or_else(ClosureLoopback::default, |c| c.lanes.closure_loopback);
+    let carriers = remediation_carriers(&selection, &input.goal.select, &targets, loopback);
+    let remediations = include_closure_remediations(
+        snapshot,
+        &carriers,
+        &mut included,
+        &mut closure,
+        exclusion_reason,
+    );
+    let seeds: Vec<u64> = targets.iter().copied().chain(remediations).collect();
+
     let scoped = PrerequisiteTargets {
         snapshot,
-        targets: &targets,
+        targets: &seeds,
         selected: &selected,
         open: open_map,
     };
@@ -882,6 +893,7 @@ fn matching_targets(
     targets
 }
 
+/// The goal's targets and its admitted closure remediation issues.
 struct PrerequisiteTargets<'a> {
     snapshot: &'a Snapshot,
     targets: &'a [u64],
@@ -923,6 +935,62 @@ fn include_design_blockers(
             }
         }
     }
+}
+
+fn remediation_carriers(
+    selection: &Selection,
+    expression: &Expression,
+    targets: &[u64],
+    loopback: ClosureLoopback,
+) -> HashSet<u64> {
+    let selects_epics = || {
+        positive_leaves(expression, false).iter().all(|leaf| {
+            matches!(leaf, Expression::Under(root) if selection.nodes.get(root).is_some_and(
+                |node| node.issue.issue_type.as_deref() == Some("Epic")
+            ))
+        })
+    };
+    match loopback {
+        ClosureLoopback::Off => HashSet::new(),
+        ClosureLoopback::EpicOnly if !selects_epics() => HashSet::new(),
+        ClosureLoopback::Auto | ClosureLoopback::EpicOnly => targets
+            .iter()
+            .copied()
+            .chain(matching_closed(selection, expression))
+            .chain(positive_under_roots(expression))
+            .collect(),
+    }
+}
+
+fn include_closure_remediations(
+    snapshot: &Snapshot,
+    carriers: &HashSet<u64>,
+    included: &mut HashSet<u64>,
+    closure: &mut ClosureResult,
+    exclusion_reason: impl Fn(&Issue) -> Option<String>,
+) -> Vec<u64> {
+    let mut remediations = Vec::new();
+    for issue in &snapshot.issues {
+        let Some(carrier) = closure_remediation_carrier(&issue.body) else {
+            continue;
+        };
+        if !carriers.contains(&carrier) || !included.insert(issue.number) {
+            continue;
+        }
+        let excluded = exclusion_reason(issue);
+        let scope = if excluded.is_some() {
+            &mut closure.excluded
+        } else {
+            remediations.push(issue.number);
+            &mut closure.prerequisites
+        };
+        scope.push(ScopeInclusion {
+            issue: issue.number,
+            reason: excluded.unwrap_or_else(|| format!("closure remediation for #{carrier}")),
+            path: vec![carrier, issue.number],
+        });
+    }
+    remediations
 }
 
 fn include_hold_blockers(

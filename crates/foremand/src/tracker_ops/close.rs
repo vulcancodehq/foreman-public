@@ -1,5 +1,5 @@
 use foreman_contract::schema::is_valid_calendar_date;
-use foreman_contract::{ClosureReviewInput, ClosureSubIssue, closure_review_reasons};
+use foreman_contract::{ClosureReviewInput, ClosureSubIssue, ProductLinks, closure_review_reasons};
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, IssueCloseMode, IssueRelationKind, IssueWriteAction,
     IssueWriteOp, IssueWriteResult, LaneState,
@@ -147,7 +147,12 @@ async fn validate_close(
         }
         IssueCloseMode::CompletedEpic => {
             let children = sub_issues(core, rec, live).await?;
-            reasons = epic_close_reasons(rec, &children, &today_utc(core));
+            let links = match live {
+                _ if closed => ProductLinks::Historical,
+                Some(_) => ProductLinks::Live,
+                None => ProductLinks::Cached,
+            };
+            reasons = epic_close_reasons(rec, &children, &today_utc(core), links);
         }
         IssueCloseMode::NotPlanned { .. } | IssueCloseMode::Duplicate { .. } if !closed => {
             let children = sub_issues(core, rec, live).await?;
@@ -202,7 +207,12 @@ async fn merged_close_reasons(
     Ok(reasons)
 }
 
-fn epic_close_reasons(rec: &IssueRecord, children: &[LiveSubIssue], today: &str) -> Vec<String> {
+fn epic_close_reasons(
+    rec: &IssueRecord,
+    children: &[LiveSubIssue],
+    today: &str,
+    product_links: ProductLinks,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     if !is_epic(rec) {
         reasons.push("issue is not an Epic".to_owned());
@@ -233,6 +243,7 @@ fn epic_close_reasons(rec: &IssueRecord, children: &[LiveSubIssue], today: &str)
         body: &rec.body,
         sub_issues: &summaries,
         today,
+        product_links,
     }));
     reasons
 }

@@ -1493,11 +1493,30 @@ pub fn verification_marker(body: &str) -> Option<VerificationMarker> {
     Some(VerificationMarker { source, pr })
 }
 
+/// Renders the marker that ties a closure remediation issue to its reviewed `carrier`.
+pub fn closure_remediation_marker(carrier: u64) -> String {
+    format!("<!-- foreman-closure-remediation: carrier=#{carrier} -->")
+}
+
+/// Returns the carrier named by the closure remediation marker outside fenced code, or `None`
+/// if the marker is absent or names different carriers.
+pub fn closure_remediation_carrier(body: &str) -> Option<u64> {
+    let re = static_regex!(
+        r"(?m)^ {0,3}<!--\s*foreman-closure-remediation:\s*carrier=#([1-9]\d*)\s*-->[ \t]*$"
+    );
+    let prose = outside_fences(body);
+    let mut carriers = re
+        .captures_iter(&prose)
+        .map(|marker| marker[1].parse::<u64>().ok());
+    let first = carriers.next()??;
+    carriers.all(|next| next == Some(first)).then_some(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        FenceIndent, FenceLine, FenceScanner, amendments, compute_spec_hash, extract_rfc_paths,
-        is_live_decision,
+        FenceIndent, FenceLine, FenceScanner, amendments, closure_remediation_carrier,
+        closure_remediation_marker, compute_spec_hash, extract_rfc_paths, is_live_decision,
     };
 
     const SPEC_BODY: &str = "\
@@ -1700,6 +1719,23 @@ Use the existing API.
             "https://example.com/?path=docs/rfcs/foo.md",
         ] {
             assert!(extract_rfc_paths(body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn closure_remediation_marker_names_one_carrier_outside_fences() {
+        let marker = closure_remediation_marker(7);
+        for (body, expected) in [
+            (format!("{marker}\n\n## Goal\nFix it."), Some(7)),
+            (format!("## Goal\r\n{marker}\r\n"), Some(7)),
+            (format!("{marker}\n{marker}"), Some(7)),
+            (marker.replace(' ', "\t"), Some(7)),
+            (format!("{marker}\n{}", closure_remediation_marker(8)), None),
+            (format!("```\n{marker}\n```"), None),
+            (closure_remediation_marker(0), None),
+            (format!("Quote `{marker}` inline."), None),
+        ] {
+            assert_eq!(closure_remediation_carrier(&body), expected, "{body}");
         }
     }
 

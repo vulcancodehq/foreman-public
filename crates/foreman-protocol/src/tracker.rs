@@ -179,6 +179,8 @@ pub enum IssueWriteOp {
         linkage: IssueLinkage,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remediation_for: Option<u64>,
         body: String,
     },
     CreateEpic {

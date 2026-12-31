@@ -7,11 +7,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use foreman_contract::body::compute_spec_hash;
+use foreman_contract::body::{closure_remediation_marker, compute_spec_hash};
 use foreman_contract::config::CheckEntry;
 use foreman_contract::goal::{
-    GoalSelectors, ScopeInclusion, closed_goal_matches, goal_from_selectors, goal_under,
-    prerequisite_closure, resolve_goal, resolve_goal_including_closed,
+    GoalInput, GoalSelectors, ScopeInclusion, closed_goal_matches, goal_from_selectors, goal_under,
+    prerequisite_closure, resolve_goal, resolve_goal_including_closed, validate_goal,
 };
 use foreman_contract::health::{
     CheckPolicy, CommitHealthStatus, CompletedHealthStatus, HealthPolicy, ReleaseHealthPolicy,
@@ -22,8 +22,9 @@ use foreman_contract::planner::state::{
     DerivedState, derive_states, next_date_gate, stale_reasons,
 };
 use foreman_contract::planner::{
-    AttemptBudget, LaneFootprint, PlanInputs, PlanLoad, ReadyItem, allocate_sequential_resources,
-    needs_sequential_allocation, plan_snapshot, plan_with_states, resource_maximum,
+    AttemptBudget, GoalOutcome, LaneFootprint, PlanInputs, PlanLoad, ReadyItem,
+    allocate_sequential_resources, needs_sequential_allocation, plan_snapshot, plan_with_states,
+    resource_maximum,
 };
 use foreman_contract::pr_attention::{
     AttentionInput, LaneView, LaneViewState, LateConflictDisarm, OwnerLaneState, PrAttentionDetail,
@@ -1191,6 +1192,119 @@ fn goal_selectors_or_within_a_dimension_and_and_across_dimensions() {
         resolve_goal(&snap, &exclude_only).unwrap().targets,
         vec![12]
     );
+}
+
+#[test]
+fn open_closure_remediation_and_its_blockers_keep_reviewed_goals_working() {
+    let work = |number, label: &str, prefix: String, extra: &str| {
+        let labels = ["area: app", "priority: p1", label];
+        let mut issue = ready_issue(number, "Work", &labels, "");
+        issue.body = format!("{prefix}\n\n{}", agent_body("src/work.rs", extra));
+        issue.milestone = None;
+        issue
+    };
+    let blocked = |number, carrier, [design, hold]: [u64; 2], label: &str| {
+        let mut issue = work(number, label, closure_remediation_marker(carrier), "");
+        let decision = format!(
+            "Keep it focused.\n\n### Decision, 2026-09-27 (coordinator; D1): hold until #{hold}\nReason: order"
+        );
+        issue.body = issue.body.replace("Keep it focused.", &decision);
+        issue.blocked_by = Vec::from([design, hold].map(|number| BlockerRef {
+            number,
+            state: IssueState::Open,
+            repo: None,
+        }));
+        issue
+    };
+    let ready = |number, extra: &str| work(number, "spec: ready", String::new(), extra);
+    let mut epic = ready(10, "");
+    epic.issue_type = Some("Epic".to_owned());
+    epic.sub_issues = vec![IssueRef {
+        number: 11,
+        state: IssueState::Closed,
+    }];
+    let open = vec![
+        epic,
+        blocked(20, 2, [24, 25], "spec: ready"),
+        work(21, "spec: ready", closure_remediation_marker(10), ""),
+        blocked(22, 3, [26, 27], "needs: human"),
+        work(23, "spec: ready", closure_remediation_marker(99), ""),
+        ready(24, "design: {for: 20}\n"),
+        ready(25, ""),
+        ready(26, "design: {for: 22}\n"),
+        ready(27, ""),
+    ];
+    let closed = |(number, parent)| {
+        let mut issue = ready_issue(number, "Shipped", &["area: app"], "src/done.rs");
+        issue.parent = parent;
+        let state = IssueState::Closed;
+        GoalIssue {
+            issue,
+            state,
+            closing_pulls: None,
+        }
+    };
+    let without_human =
+        |select: &str| format!(r#"{{"all":[{select},{{"not":{{"label":"needs: human"}}}}]}}"#);
+    let milestone = without_human(r#"{"milestone":"M1"}"#);
+    let issues = without_human(r#"{"any":[{"issue":2},{"issue":3}]}"#);
+    let under = r#"{"under":10}"#.to_owned();
+    let goal_work = [
+        (20, "closure remediation for #2"),
+        (24, "design for #20"),
+        (25, "held by #20 until #25"),
+    ];
+    let epic_work = [(21, "closure remediation for #10")];
+    let excluded = [(22, "excluded by goal")];
+    for (policy, select, included, excluded) in [
+        ("auto", &milestone, &goal_work[..], &excluded[..]),
+        ("auto", &issues, &goal_work, &excluded),
+        ("auto", &under, &epic_work, &[]),
+        ("epic-only", &milestone, &[], &[]),
+        ("epic-only", &issues, &[], &[]),
+        ("epic-only", &under, &epic_work, &[]),
+        ("epic-only", &without_human(&under), &epic_work, &[]),
+        ("off", &milestone, &[], &[]),
+        ("off", &issues, &[], &[]),
+        ("off", &under, &[], &[]),
+    ] {
+        let config = format!(
+            "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\nlanes:\n  closure_loopback: {policy}\n"
+        );
+        let mut snap = base_snapshot(&config, open.clone(), vec![]);
+        snap.goal_issues = Some([(2, None), (3, None), (11, Some(10))].map(closed).into());
+        let select: serde_json::Value = serde_json::from_str(select).unwrap();
+        let goal = validate_goal(&serde_json::json!({ "version": 1, "select": select })).unwrap();
+        let goal = GoalInput { goal };
+        let resolved = |snap: &Snapshot| {
+            let mut inputs = PlanInputs::new("2026-09-27");
+            inputs.scope = Some(resolve_goal(snap, &goal).unwrap());
+            plan_snapshot(snap, &inputs).unwrap().goal.unwrap()
+        };
+        let progress = resolved(&snap);
+        for (actual, expected) in [
+            (&progress.prerequisites, included),
+            (&progress.excluded, excluded),
+        ] {
+            let actual: Vec<_> = actual
+                .iter()
+                .map(|i| (i.issue, i.reason.as_str()))
+                .collect();
+            assert_eq!(actual, expected, "{policy} {select}");
+        }
+        let outcome = if included.is_empty() {
+            GoalOutcome::Completed
+        } else {
+            GoalOutcome::Working
+        };
+        assert_eq!(progress.outcome, outcome, "{policy} {select}");
+        snap.issues.retain(|issue| issue.number < 20);
+        assert_eq!(
+            resolved(&snap).outcome,
+            GoalOutcome::Completed,
+            "{policy} {select}"
+        );
+    }
 }
 
 #[test]

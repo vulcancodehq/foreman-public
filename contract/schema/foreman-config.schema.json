@@ -347,6 +347,11 @@
           "minimum": 0,
           "default": 1
         },
+        "closure_loopback": {
+          "description": "Goals that pull open closure remediation issues back into scope.",
+          "enum": ["auto", "epic-only", "off"],
+          "default": "auto"
+        },
         "soft_doc_touches": {
           "description": "Additive Markdown paths, globs, or sections exempt from lane overlap and base staleness.",
           "type": "array",

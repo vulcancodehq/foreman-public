@@ -94,6 +94,16 @@ impl PairPostAs {
     }
 }
 
+/// Goals that pull open closure remediation issues back into scope.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClosureLoopback {
+    #[default]
+    Auto,
+    EpicOnly,
+    Off,
+}
+
 /// Setup mode for `pr_check` and `ci`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -347,6 +357,8 @@ pub struct LanesConfig {
     pub max_running: Option<usize>,
     #[serde(default = "default_refine_ahead")]
     pub refine_ahead: usize,
+    #[serde(default)]
+    pub closure_loopback: ClosureLoopback,
     #[serde(default)]
     pub soft_doc_touches: Vec<String>,
     #[serde(default)]
@@ -616,6 +628,7 @@ pub fn explain_config_rows(
         field("lanes", "max_parallel", json!(lanes.max_parallel)),
         field("lanes", "max_running", json!(lanes.max_running)),
         field("lanes", "refine_ahead", json!(lanes.refine_ahead)),
+        field("lanes", "closure_loopback", json!(lanes.closure_loopback)),
         field("lanes", "soft_doc_touches", json!(lanes.soft_doc_touches)),
         field(
             "lanes",
@@ -884,6 +897,7 @@ mod tests {
         assert!(!lanes.commit_statuses);
         assert_eq!(lanes.max_parallel, 2);
         assert_eq!(lanes.refine_ahead, 1);
+        assert_eq!(lanes.closure_loopback, ClosureLoopback::Auto);
         assert_eq!(lanes.review_round_alert, 5);
         assert_eq!(lanes.disarmed_alert_minutes, 30);
         assert_eq!(lanes.stalled_alert_minutes, 240);

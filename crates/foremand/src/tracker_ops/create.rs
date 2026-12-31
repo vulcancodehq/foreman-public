@@ -2,10 +2,12 @@ mod draft;
 
 use std::collections::HashSet;
 
+use foreman_contract::body::closure_remediation_carrier;
+use foreman_contract::closure_remediations;
 use foreman_contract::vocab::vocabulary;
 use foreman_protocol::{
-    HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps, HoldSummary,
-    IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult, TrackerKind,
+    FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps,
+    HoldSummary, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult, TrackerKind,
 };
 use foreman_store::IssueRecord;
 
@@ -15,8 +17,8 @@ use crate::github_gateway::{CreatedIssue, GitHubGateway, NewIssue, store_created
 use crate::tracker_body::plan_hold_body;
 
 use super::{
-    foreman_block_json_for, handle_hold, is_open, new_iw_result, parse_repo_cfg, record_relation,
-    today_utc, validate_blocker,
+    foreman_block_json_for, handle_hold, is_closed, is_open, load_issue_for_write, new_iw_result,
+    parse_repo_cfg, record_relation, today_utc, validate_blocker,
 };
 use draft::IssueDraft;
 
@@ -67,6 +69,12 @@ pub(super) async fn handle_issue_create(
             res.reasons.push(refusal);
             return Ok(res);
         }
+    }
+    if let Some((carrier, basis)) = draft.remediation
+        && let Some(refusal) = remediation_refusal(core, repo, carrier, basis, dry_run).await?
+    {
+        res.reasons.push(refusal);
+        return Ok(res);
     }
 
     preview_creation(&draft, blocked_by.as_ref(), &mut res);
@@ -177,6 +185,47 @@ async fn prerequisite_refusal(
         }
         Some(issue) => plan_hold_body(&issue.body, u64::MAX, reason, &today_utc(core)).err(),
     })
+}
+
+async fn remediation_refusal(
+    core: &DaemonCore,
+    repo: &str,
+    carrier: u64,
+    basis: FilingBasis,
+    dry_run: bool,
+) -> ForemandResult<Option<String>> {
+    let body = match load_issue_for_write(core, repo, carrier, dry_run).await {
+        Err(ForemandError::NotFound { .. }) => {
+            return Ok(Some(format!("remediation carrier #{carrier} is not found")));
+        }
+        loaded => loaded?.0.body,
+    };
+    if basis == FilingBasis::FounderRequest {
+        return Ok(None);
+    }
+    if let Some(origin) = closure_remediation_carrier(&body) {
+        return Ok(Some(format!(
+            "#{carrier} is itself closure remediation for #{origin}; second remediation round requires --founder"
+        )));
+    }
+    let review = closure_remediations(&body);
+    if let Some(reviewed) = review.carrier {
+        return Ok(Some(format!(
+            "#{carrier} points to the goal closure review on #{reviewed}; use --remediation-for {reviewed}"
+        )));
+    }
+    for issue in review.issues {
+        let linked = match load_issue_for_write(core, repo, issue, dry_run).await {
+            Err(ForemandError::NotFound { .. }) => continue,
+            loaded => loaded?.0,
+        };
+        if is_closed(&linked.state) {
+            return Ok(Some(format!(
+                "closure remediation round already completed for #{carrier}; second remediation round requires --founder"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn preview_creation(

@@ -157,6 +157,7 @@ async fn resolve_destination(
                         milestone,
                         linkage: IssueLinkage::None,
                         parent: None,
+                        remediation_for: None,
                         body: body_marked,
                     }
                 };

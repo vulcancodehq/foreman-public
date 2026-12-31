@@ -13,9 +13,9 @@ use foreman_protocol::{
     HoldParams, HoldStatus, IssueCloseMode, IssueIntakeAction, IssueIntakeCreation,
     IssueIntakeParams, IssueIntakeResult, IssueIntakeTarget, IssueLinkage, IssueRelationKind,
     IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep, IssueWriteOp, IssueWriteParams,
-    LaneAccount, LaneExitOutcome, LaneState, LintParams, MAX_CONTROL_FRAME_BYTES, MergeableLocal,
-    PrAttentionReason, PrCloseAction, PrCloseParams, PrReadyAction, PrReadyParams, QuestionOwner,
-    RearmAction, RearmParams, RetireAction, RetireParams, TrackerKind,
+    IssueWriteResult, LaneAccount, LaneExitOutcome, LaneState, LintParams, MAX_CONTROL_FRAME_BYTES,
+    MergeableLocal, PrAttentionReason, PrCloseAction, PrCloseParams, PrReadyAction, PrReadyParams,
+    QuestionOwner, RearmAction, RearmParams, RetireAction, RetireParams, TrackerKind,
 };
 use foreman_runtime::{
     BoxFuture, LaneRuntime, PortAllocator, PortPoolConfig, ProcessIdentity, RuntimeError,
@@ -1241,6 +1241,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 },
             },
             parent,
+            remediation_for: None,
             body: sample_body(),
         },
     };
@@ -1297,6 +1298,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 milestone: Some("closed-v0".into()),
                 linkage: IssueLinkage::None,
                 parent: None,
+                remediation_for: None,
                 body: sample_body(),
             },
         },
@@ -2167,6 +2169,7 @@ async fn a_new_issue_keeps_the_version_a_webhook_brought_first() {
                 milestone: Some("v1".into()),
                 linkage: IssueLinkage::None,
                 parent: None,
+                remediation_for: None,
                 body: sample_body(),
             },
         },
@@ -2267,6 +2270,172 @@ async fn live_issue_shape_takes_precedence_over_cached_sub_issues() {
             writer.write_count() > 0,
             expected == IssueWriteAction::Reclassified
         );
+    }
+}
+
+async fn write_op(core: &DaemonCore, dry_run: bool, op: IssueWriteOp) -> IssueWriteResult {
+    let params = IssueWriteParams {
+        repo: "acme/app".into(),
+        dry_run,
+        op,
+    };
+    handle_issue_write(core, params).await.unwrap()
+}
+
+async fn seed_tracker(
+    dir: &TempDir,
+    issues: &[(u64, &str, &str)],
+) -> (Arc<MockTrackerClient>, Arc<DaemonCore>) {
+    let writer = Arc::new(MockTrackerClient::new(50));
+    let core = make_core(dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    for &(number, kind, body) in issues {
+        let issue = ("acme/app", number);
+        seed_issue(&core, Some(&writer), issue, (kind, &[]), body).await;
+    }
+    (writer, core)
+}
+
+async fn edit_reviewed(core: &DaemonCore, field: &str, value: serde_json::Value) {
+    let op = json!({ "mode": "edit", "issue": 2, field: value });
+    let out = write_op(core, false, serde_json::from_value(op).unwrap()).await;
+    assert_eq!(out.action, IssueWriteAction::Edited);
+}
+
+async fn close_seeded_issue(
+    core: &DaemonCore,
+    writer: &MockTrackerClient,
+    number: u64,
+    reason: &str,
+) {
+    let id = format!("I_acme/app#{number}");
+    let reason = (!reason.is_empty()).then_some(reason);
+    {
+        let mut state = writer.state();
+        let issue = state.issues.get_mut(&id).unwrap();
+        issue.node["state"] = json!("CLOSED");
+        issue.node["stateReason"] = json!(reason);
+    }
+    let stored = core.store.get_issue("acme/app", number).await.unwrap();
+    let mut issue = stored.unwrap();
+    issue.state = "closed".into();
+    core.store.upsert_issue(issue).await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_epic_requires_completed_direct_product_sub_issues() {
+    use IssueWriteAction::{AlreadyClosed, Closed, Refused};
+    for (resolution, reason, epic_closed, dry_run, expected) in [
+        ("#6", "COMPLETED", false, false, Closed),
+        ("#6", "NOT_PLANNED", false, false, Refused),
+        ("#6", "DUPLICATE", false, false, Refused),
+        ("#6", "", false, false, Refused),
+        ("#7", "COMPLETED", false, false, Refused),
+        ("#7", "COMPLETED", false, true, Refused),
+        ("#6", "NOT_PLANNED", false, true, Closed),
+        ("#7", "COMPLETED", true, false, AlreadyClosed),
+        ("#7", "COMPLETED", true, true, AlreadyClosed),
+        ("accepted D1", "NOT_PLANNED", false, false, Closed),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let body = sample_body();
+        let epic = format!(
+            "{body}\n### Decision, 2026-12-12 (founder; D1): Accepted\nShip without it.\n\n\
+             ## Closure review\nReviewed 2026-12-12.\n- product: gap. Resolved: {resolution}\n"
+        );
+        let issues = [
+            (2, "Epic", epic.as_str()),
+            (6, "Task", &body),
+            (7, "Task", &body),
+        ];
+        let (writer, core) = seed_tracker(&dir, &issues).await;
+        edit_reviewed(&core, "add_sub_issue", json!(6)).await;
+        close_seeded_issue(&core, &writer, 6, reason).await;
+        close_seeded_issue(&core, &writer, 7, "COMPLETED").await;
+        if epic_closed {
+            close_seeded_issue(&core, &writer, 2, "COMPLETED").await;
+        }
+        let close = IssueWriteOp::Close {
+            issue: 2,
+            close_mode: IssueCloseMode::CompletedEpic,
+        };
+        let out = write_op(&core, dry_run, close).await;
+        let case = format!("{resolution} {reason} {epic_closed} {dry_run}");
+        assert_eq!(out.action, expected, "{case}");
+        assert_eq!(out.reasons.len() == 1, expected == Refused, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn closure_remediation_stamps_the_carrier_and_refuses_a_second_round() {
+    use IssueWriteAction::{Created, Refused};
+    let gap = |title: &str, basis, carrier: Option<u64>, body: &str| IssueWriteOp::Create {
+        basis,
+        title: title.into(),
+        issue_type: "Task".into(),
+        labels: vec!["area: core".into(), "priority: p1".into()],
+        milestone: None,
+        linkage: IssueLinkage::None,
+        parent: None,
+        remediation_for: carrier,
+        body: body.into(),
+    };
+    let plain = sample_body();
+    let stamped = format!("<!-- foreman-closure-remediation: carrier=#2 -->\n\n{plain}");
+    let blocking = FilingBasis::Blocking;
+    for (kind, review) in [
+        ("Epic", "## Closure review\nReviewed 2026-12-12."),
+        (
+            "Task",
+            "### Decision, 2026-12-12 (coordinator; D1): goal closure review\nCovers: #2, #3.",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let sibling = format!(
+            "{plain}\n### Decision, 2026-12-12 (coordinator; D1): goal closure review\nSee #2.\n"
+        );
+        let issues = [(2, kind, plain.as_str()), (3, "Task", &sibling)];
+        let (writer, core) = seed_tracker(&dir, &issues).await;
+
+        let first = gap("Gap A", blocking, Some(2), &plain);
+        let out = write_op(&core, false, first.clone()).await;
+        assert_eq!((out.action, out.issue), (Created, Some(50)));
+        let stored = core.store.get_issue("acme/app", 50).await.unwrap().unwrap();
+        assert_eq!(stored.body, stamped);
+        let out = write_op(&core, false, first).await;
+        assert_eq!((out.action, out.issue), (Refused, Some(50)));
+
+        let reviewed = format!("{plain}\n{review}\n- product: gap A. Resolved: #50\n");
+        edit_reviewed(&core, "body", json!(reviewed)).await;
+        let out = write_op(&core, false, gap("B", blocking, Some(2), &stamped)).await;
+        assert_eq!((out.action, out.issue), (Created, Some(51)));
+        let stored = core.store.get_issue("acme/app", 51).await.unwrap().unwrap();
+        assert_eq!(stored.body, stamped);
+
+        close_seeded_issue(&core, &writer, 50, "COMPLETED").await;
+        writer.clear();
+        for (carrier, body, reason) in [
+            (
+                Some(2),
+                &plain,
+                "closure remediation round already completed for #2",
+            ),
+            (Some(3), &plain, "#3 points to"),
+            (Some(51), &plain, "#51 is itself"),
+            (Some(99), &plain, "remediation carrier #99 is not found"),
+            (Some(3), &stamped, "body marker does not match"),
+            (None, &stamped, "body marker does not match"),
+        ] {
+            for dry_run in [true, false] {
+                let op = gap("Gap C", blocking, carrier, body);
+                let refused = write_op(&core, dry_run, op).await;
+                assert_eq!(refused.action, Refused, "{kind} {carrier:?}");
+                assert!(refused.reasons[0].starts_with(reason), "{reason}");
+            }
+        }
+        assert_eq!(writer.write_count(), 0);
+        let founder = gap("C", FilingBasis::FounderRequest, Some(2), &plain);
+        assert_eq!(write_op(&core, false, founder).await.action, Created);
     }
 }
 
@@ -3547,6 +3716,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                     reason: "must land first".into(),
                 },
                 parent: None,
+                remediation_for: None,
                 body: sample_body(),
             },
         },

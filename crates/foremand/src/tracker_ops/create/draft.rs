@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use foreman_contract::body::{closure_remediation_carrier, closure_remediation_marker};
 use foreman_protocol::{BlockerRef, FilingBasis, IssueLinkage, IssueWriteOp};
 
 use crate::error::ForemandResult;
@@ -22,6 +23,7 @@ pub(super) struct IssueDraft {
     pub blocker: Option<BlockerRef>,
     pub prerequisite: Option<(u64, String)>,
     pub parent: Option<u64>,
+    pub remediation: Option<(u64, FilingBasis)>,
     pub body: String,
 }
 
@@ -40,8 +42,10 @@ impl IssueDraft {
                 milestone,
                 linkage,
                 parent,
+                remediation_for,
                 body,
             } => {
+                let body = stamp_remediation(body, remediation_for, reasons)?;
                 validate_managed(&issue_type, &labels, reasons);
                 validate_labels(&labels, vocab, LabelPolicy::Managed, reasons);
                 let mut draft = Self {
@@ -50,6 +54,7 @@ impl IssueDraft {
                     labels,
                     milestone,
                     parent,
+                    remediation: remediation_for.map(|carrier| (carrier, basis)),
                     body,
                     ..Self::default()
                 };
@@ -142,6 +147,24 @@ impl IssueDraft {
         }
         Ok(())
     }
+}
+
+fn stamp_remediation(
+    mut body: String,
+    carrier: Option<u64>,
+    reasons: &mut Vec<String>,
+) -> ForemandResult<String> {
+    require_pos(carrier.unwrap_or(1), "remediation carrier")?;
+    if body.trim().is_empty() {
+        return Ok(body);
+    }
+    if let Some(carrier) = carrier.filter(|_| closure_remediation_carrier(&body) != carrier) {
+        body = format!("{}\n\n{body}", closure_remediation_marker(carrier));
+    }
+    if closure_remediation_carrier(&body) != carrier {
+        reasons.push("body marker does not match --remediation-for".to_owned());
+    }
+    Ok(body)
 }
 
 fn validate_epic(

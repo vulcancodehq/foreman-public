@@ -15,3 +15,4 @@ pub mod gh_exec;
 pub mod peer;
 pub mod proxy;
 pub mod server;
+mod workflow_commit;

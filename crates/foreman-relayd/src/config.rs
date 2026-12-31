@@ -83,6 +83,10 @@ pub struct RelayWorkflowRepoFileConfig {
     pub allowed_hosted_runners: Vec<String>,
 }
 
+pub(crate) fn is_exact_workflow_path(path: &str) -> bool {
+    is_workflow_grant_path(path) && !path.contains(['*', '?', '[', ']', '{', '}'])
+}
+
 fn unique_repos<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, RelayWorkflowRepoFileConfig>, D::Error> {
@@ -135,11 +139,10 @@ impl RelayWorkflowsConfig {
             }
             for paths in [&entry.allow_tier1, &entry.allow_tier2, &entry.deny] {
                 let mut seen = HashSet::new();
-                if let Some(path) = paths.iter().find(|path| {
-                    !is_workflow_grant_path(path)
-                        || path.contains(['*', '?', '[', ']', '{', '}'])
-                        || !seen.insert(*path)
-                }) {
+                if let Some(path) = paths
+                    .iter()
+                    .find(|path| !is_exact_workflow_path(path) || !seen.insert(*path))
+                {
                     return invalid(format!(
                         "workflows path {path:?} for {repo} is repeated or is not \
                          an exact .github/workflows/<file>.yml or .yaml"

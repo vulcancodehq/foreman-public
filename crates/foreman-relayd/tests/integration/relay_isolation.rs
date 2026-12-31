@@ -13,11 +13,14 @@ use base64::{
 };
 use foreman_github::{GovernorConfig, RateLimitGovernor};
 use foreman_ipc::{CapabilityBroker, IpcError};
-use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION};
+use foreman_protocol::relay::{
+    ERR_BRANCH_NOT_FOUND, RELAY_POLICY_OP, RELAY_POLICY_VERSION, RELAY_WORKFLOW_COMMIT_OP,
+};
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION,
     FrameReader, LaneAccount, MAX_CONTROL_FRAME_BYTES, PeerRole, RpcRequest, RpcResponse,
-    capability::CAPABILITY_SECRET_LEN, sign_capability, write_frame, write_json_frame,
+    WorkflowFileGrant, WorkflowTier, capability::CAPABILITY_SECRET_LEN, sign_capability,
+    write_frame, write_json_frame,
 };
 use foreman_relayd::broker_client::{
     BoxFuture, BrokerClientError, BrokerLaneToken, BrokerTokenClient, CapabilitySyncState,
@@ -28,8 +31,8 @@ use foreman_relayd::gh_exec::{GhOutput, GhRunError, GhRunner};
 use foreman_relayd::peer::{Clock, UidRoleMap};
 use foreman_relayd::server::{
     ERR_CAPABILITY_REVOKED, ERR_DISALLOWED_OPERATION, ERR_FORBIDDEN, ERR_INVALID_PARAMS,
-    ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED_CAPABILITY, ERR_UNKNOWN_OP, RelayServer,
-    RelayServerLimits, RelayService,
+    ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHORIZED_CAPABILITY, ERR_UNKNOWN_OP, ERR_UPSTREAM_ERROR,
+    RelayServer, RelayServerLimits, RelayService,
 };
 use foreman_test_support::{
     AtomicClock, FixedClock, SwitchPeerAuth as AtomicPeerAuth, UID_BROKER, UID_DIAGNOSTIC,
@@ -78,6 +81,7 @@ struct FakeBrokerClient {
     token: String,
     revoked: RwLock<HashSet<Uuid>>,
     token_fetches: AtomicUsize,
+    workflow_token_fetches: AtomicUsize,
 }
 
 impl FakeBrokerClient {
@@ -88,6 +92,7 @@ impl FakeBrokerClient {
             token: token.into(),
             revoked: RwLock::new(HashSet::new()),
             token_fetches: AtomicUsize::new(0),
+            workflow_token_fetches: AtomicUsize::new(0),
         }
     }
 
@@ -124,6 +129,7 @@ impl BrokerTokenClient for FakeBrokerClient {
         &'a self,
         _repo: &'a str,
     ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+        self.workflow_token_fetches.fetch_add(1, Ordering::SeqCst);
         installation_token(WORKFLOW_TOKEN, 7002)
     }
 
@@ -2387,4 +2393,343 @@ async fn relay_policy_reports_enabled_workflow_paths_beside_pr_only() {
         })
     );
     harness.stop().await;
+}
+
+const CI_BASE: &str = "on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: true
+";
+const WORKFLOW_CAP: Uuid = Uuid::from_u128(6);
+const LANE_TIP: &str = "1111111111111111111111111111111111111111";
+const DEFAULT_TIP: &str = "2222222222222222222222222222222222222222";
+const WORKFLOW_COMMIT: &str = "3333333333333333333333333333333333333333";
+
+fn workflow_path(name: &str) -> String {
+    format!(".github/workflows/{name}.yml")
+}
+
+fn workflow_upstream(request: &wiremock::Request) -> ResponseTemplate {
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    let variables = &body["variables"];
+    let mutation = body["operationName"] == "RelayWorkflowCommit";
+    let token = if mutation {
+        WORKFLOW_TOKEN
+    } else {
+        UPSTREAM_TOKEN
+    };
+    assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
+    let reply = if mutation {
+        if variables["input"]["branch"]["branchName"] == "feat/190-fails" {
+            json!({ "errors": [{ "message": format!("denied for {WORKFLOW_TOKEN}") }] })
+        } else {
+            let url = format!("https://github.com/c?t={WORKFLOW_TOKEN}");
+            let commit = json!({ "oid": WORKFLOW_COMMIT, "url": url });
+            json!({ "data": { "createCommitOnBranch": { "commit": commit } } })
+        }
+    } else {
+        let mut target = json!({ "oid": DEFAULT_TIP });
+        let mut errors = Vec::new();
+        for index in 0.. {
+            let Some(path) = variables[format!("p{index}")].as_str() else {
+                break;
+            };
+            let blob = json!({ "text": CI_BASE, "isTruncated": false, "byteSize": CI_BASE.len() });
+            let alias = format!("f{index}");
+            target[&alias] = match path {
+                ".github/workflows/absent.yml" => {
+                    let path = ["repository", "defaultBranchRef", "target", &alias];
+                    errors.push(json!({ "type": "NOT_FOUND", "path": path }));
+                    Value::Null
+                }
+                ".github/workflows/link.yml" => json!({ "mode": 0o120_000, "object": blob }),
+                _ => json!({ "mode": 0o100_644, "object": blob }),
+            };
+        }
+        let branch = match variables["branch"].as_str().unwrap() {
+            "refs/heads/feat/190-array" => {
+                return ResponseTemplate::new(200).set_body_json(json!([]));
+            }
+            "refs/heads/feat/190-forbidden" => {
+                errors.push(json!({ "type": "FORBIDDEN", "path": ["repository", "branch"] }));
+                Value::Null
+            }
+            "refs/heads/feat/190-missing" => Value::Null,
+            "refs/heads/feat/190-moved" => json!({ "target": { "oid": DEFAULT_TIP } }),
+            _ => json!({ "target": { "oid": LANE_TIP } }),
+        };
+        let default = json!({ "name": "main", "target": target });
+        let repository = json!({ "branch": branch, "defaultBranchRef": default });
+        let mut reply = json!({ "data": { "repository": repository } });
+        if !errors.is_empty() {
+            reply["errors"] = json!(errors);
+        }
+        reply
+    };
+    ResponseTemplate::new(200).set_body_json(reply)
+}
+
+async fn workflow_harness(enabled: bool, pr_only: bool) -> (TestRelayHarness, Value) {
+    let tier1 = ["absent", "ci", "denied", "link"].map(workflow_path);
+    let file = json!({ "enabled": enabled, "repos": { BOUND_REPO: {
+        "allow_tier1": tier1,
+        "allow_tier2": [workflow_path("release")],
+        "deny": [workflow_path("denied")],
+        "allowed_hosted_runners": ["ubuntu-24.04"],
+    } } });
+    let workflows =
+        RelayWorkflowsConfig::from_file_config(serde_json::from_value(file).unwrap()).unwrap();
+    let limits = (RelayServerLimits::default(), true);
+    let harness = TestRelayHarness::start_configured(limits, workflows, |service| {
+        service.with_pr_only(pr_only)
+    })
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(workflow_upstream)
+        .mount(&harness.mock_github)
+        .await;
+    let grants = ["*", "absent", "ci", "denied", "link", "release"].map(|name| WorkflowFileGrant {
+        path: workflow_path(name),
+        tier: match name {
+            "release" => WorkflowTier::Tier2PrOnly,
+            _ => WorkflowTier::Tier1SafeCi,
+        },
+    });
+    let claims = CapClaims {
+        cap_id: WORKFLOW_CAP,
+        aud: CapabilityAudience::Relay,
+        repo: BOUND_REPO.to_owned(),
+        issue: 190,
+        attempt_id: Uuid::from_u128(7),
+        account: LaneAccount::Primary,
+        exp_unix: harness.clock.now_unix() + 3600,
+        workflow_grants: grants.to_vec(),
+    };
+    let params = json!({
+        "capability": sign_capability(&harness.secret, &claims).unwrap(),
+        "repo": BOUND_REPO,
+        "issue": 190,
+        "attempt_id": claims.attempt_id,
+        "branch": "feat/190-ci",
+        "expected_head_oid": LANE_TIP,
+        "message": "ci: change\n\nBody",
+        "additions": [workflow_file(&workflow_path("ci"), "true && ls")],
+    });
+    (harness, params)
+}
+
+fn workflow_file(path: &str, command: &str) -> Value {
+    let contents = CI_BASE.replace("run: true", &format!("run: {command}"));
+    json!({ "path": path, "contents_b64": BASE64_STD.encode(contents) })
+}
+
+#[tokio::test]
+async fn workflow_commit_refuses_everything_unproven_before_the_workflow_token() {
+    let file = |name: &str| workflow_file(&workflow_path(name), "ls");
+    let encoded = |bytes: &[u8]| json!([{ "path": workflow_path("ci"), "contents_b64": BASE64_STD.encode(bytes) }]);
+    let (harness, valid) = workflow_harness(true, false).await;
+    for (field, value, code) in [
+        ("branch", json!("pr-pictures"), ERR_DISALLOWED_OPERATION),
+        ("branch", json!("main"), ERR_DISALLOWED_OPERATION),
+        ("branch", json!("feat/99-other"), ERR_DISALLOWED_OPERATION),
+        (
+            "branch",
+            json!("refs/heads/feat/190-ci"),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        ("branch", json!("feat/190-moved"), ERR_DISALLOWED_OPERATION),
+        ("branch", json!("feat/190-missing"), ERR_BRANCH_NOT_FOUND),
+        ("branch", json!("feat/190-array"), ERR_UPSTREAM_ERROR),
+        ("branch", json!("feat/190-forbidden"), ERR_UPSTREAM_ERROR),
+        ("repo", json!("other/repo"), ERR_UNAUTHORIZED_CAPABILITY),
+        ("issue", json!(191), ERR_UNAUTHORIZED_CAPABILITY),
+        (
+            "attempt_id",
+            json!(Uuid::from_u128(8)),
+            ERR_UNAUTHORIZED_CAPABILITY,
+        ),
+        ("expected_head_oid", json!("abc123"), ERR_INVALID_PARAMS),
+        ("message", json!("\n\nBody"), ERR_INVALID_PARAMS),
+        (
+            "message",
+            json!("x".repeat(64 * 1024 + 1)),
+            ERR_INVALID_PARAMS,
+        ),
+        ("deletions", json!([]), ERR_INVALID_PARAMS),
+        ("additions", json!([]), ERR_INVALID_PARAMS),
+        ("additions", json!(vec![file("ci"); 17]), ERR_INVALID_PARAMS),
+        (
+            "additions",
+            json!([file("ci"), file("ci")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([file("ci"), file("other")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([file("ci"), file("denied")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([file("ci"), file("release")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([file("absent")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        ("additions", json!([file("link")]), ERR_DISALLOWED_OPERATION),
+        ("additions", json!([file("*")]), ERR_DISALLOWED_OPERATION),
+        (
+            "additions",
+            json!([file("../workflows/ci")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([workflow_file(".GITHUB/WORKFLOWS/ci.yml", "ls")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([workflow_file("src/lib.rs", "ls")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([workflow_file(&workflow_path("ci"), "echo ${{ secrets.A }}")]),
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            "additions",
+            json!([{ "path": workflow_path("ci"), "contents_b64": "%%" }]),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "additions",
+            encoded(&vec![b'#'; 131_073]),
+            ERR_PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "additions",
+            encoded(&vec![b'#'; 131_075]),
+            ERR_PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut params = valid.clone();
+        params[field] = value;
+        let response = harness
+            .call_as(UID_LANE_PRIMARY, RELAY_WORKFLOW_COMMIT_OP, params)
+            .await;
+        let error = response.error().unwrap_or_else(|| panic!("{field} {code}"));
+        assert_eq!(error.code, code, "{field}: {}", error.message);
+    }
+    let mut unsafe_on_missing = valid.clone();
+    unsafe_on_missing["branch"] = json!("feat/190-missing");
+    unsafe_on_missing["additions"] = encoded(b"on: pull_request");
+    let graphql = json!({
+        "capability": valid["capability"],
+        "repo": BOUND_REPO,
+        "query": "mutation Commit($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": { "input": {
+            "branch": { "repositoryNameWithOwner": BOUND_REPO, "branchName": "feat/190-ci" },
+            "message": { "headline": "ci: change" },
+            "expectedHeadOid": LANE_TIP,
+            "fileChanges": { "additions": [{ "path": workflow_path("ci"), "contents": "eA==" }] },
+        } },
+    });
+    for (uid, op, params, code) in [
+        (UID_FOUNDER, RELAY_WORKFLOW_COMMIT_OP, &valid, ERR_FORBIDDEN),
+        (
+            UID_LANE_ROUTED,
+            RELAY_WORKFLOW_COMMIT_OP,
+            &valid,
+            ERR_UNAUTHORIZED_CAPABILITY,
+        ),
+        (
+            UID_LANE_PRIMARY,
+            RELAY_WORKFLOW_COMMIT_OP,
+            &unsafe_on_missing,
+            ERR_DISALLOWED_OPERATION,
+        ),
+        (
+            UID_LANE_PRIMARY,
+            "relay.graphql",
+            &graphql,
+            ERR_DISALLOWED_OPERATION,
+        ),
+    ] {
+        let response = harness.call_as(uid, op, params.clone()).await;
+        assert_eq!(response.error().unwrap().code, code);
+    }
+    harness.broker.revoke(WORKFLOW_CAP);
+    let revoked = harness
+        .call_as(UID_LANE_PRIMARY, RELAY_WORKFLOW_COMMIT_OP, valid)
+        .await;
+    assert_eq!(revoked.error().unwrap().code, ERR_CAPABILITY_REVOKED);
+    assert_eq!(
+        harness.broker.workflow_token_fetches.load(Ordering::SeqCst),
+        0
+    );
+    harness.stop().await;
+
+    let (disabled, params) = workflow_harness(false, true).await;
+    let response = disabled
+        .call_as(UID_LANE_PRIMARY, RELAY_WORKFLOW_COMMIT_OP, params)
+        .await;
+    assert_eq!(response.error().unwrap().code, ERR_DISALLOWED_OPERATION);
+    assert_eq!(disabled.broker.token_fetch_count(), 0);
+    disabled.stop().await;
+}
+
+#[tokio::test]
+async fn workflow_commit_publishes_accepted_files_with_only_the_workflow_token() {
+    for (pr_only, name, tier) in [
+        (false, "ci", "tier1_safe_ci"),
+        (true, "ci", "tier1_safe_ci"),
+        (true, "release", "tier2_pr_only"),
+    ] {
+        let (harness, mut params) = workflow_harness(true, pr_only).await;
+        let file = workflow_file(&workflow_path(name), "ls");
+        params["additions"] = json!([file]);
+        let response = harness
+            .call_as(UID_LANE_PRIMARY, RELAY_WORKFLOW_COMMIT_OP, params.clone())
+            .await;
+        let result = response.result().unwrap();
+        assert_eq!(result["oid"], WORKFLOW_COMMIT);
+        assert_eq!(result["tier"], tier);
+        assert!(!result.to_string().contains(WORKFLOW_TOKEN), "{result}");
+
+        let requests = harness.mock_github.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let mutation: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            mutation["variables"]["input"],
+            json!({
+                "branch": { "repositoryNameWithOwner": BOUND_REPO, "branchName": "feat/190-ci" },
+                "message": { "headline": "ci: change", "body": "Body" },
+                "expectedHeadOid": LANE_TIP,
+                "fileChanges": { "additions": [
+                    { "path": file["path"], "contents": file["contents_b64"] }
+                ] },
+            })
+        );
+
+        params["branch"] = json!("feat/190-fails");
+        let refused = harness
+            .call_as(UID_LANE_PRIMARY, RELAY_WORKFLOW_COMMIT_OP, params)
+            .await;
+        let error = refused.error().unwrap();
+        assert_eq!(error.code, ERR_UPSTREAM_ERROR);
+        assert!(!error.message.contains(WORKFLOW_TOKEN), "{}", error.message);
+        harness.stop().await;
+    }
 }

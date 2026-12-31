@@ -1,6 +1,7 @@
 //! Unix-domain socket server and capability-enforced RPC dispatcher for `foreman-relayd`.
 //!
-//! Lane peers may invoke allowlisted GraphQL and GitHub CLI operations with valid capabilities.
+//! Lane peers may invoke allowlisted GraphQL and GitHub CLI operations, and commit granted workflow
+//! files, with valid capabilities.
 //! The founder peer may invoke only `relay.ping`, `relay.policy` and `relay.restart`.
 
 use std::collections::HashMap;
@@ -22,13 +23,14 @@ use foreman_ipc::{
     RevocationPolicy,
 };
 use foreman_protocol::relay::{
-    GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RELAY_POLICY_OP, RelayGhResult,
-    RelayPolicy,
+    GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RELAY_POLICY_OP,
+    RELAY_WORKFLOW_COMMIT_OP, RelayGhResult, RelayPolicy, RelayWorkflowCommitParams,
+    RelayWorkflowCommitResult,
 };
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ExpectedBinding, LaneAccount,
     MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RepoSlug, RestartAck, RpcError,
-    RpcRequest, RpcResponse, is_issue_branch, parse_empty_params,
+    RpcRequest, RpcResponse, is_issue_branch, parse_empty_params, validate_commit_sha,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -44,6 +46,7 @@ use crate::gh_allowlist;
 use crate::gh_exec::{GhRunError, GhRunner, ProcessGhRunner};
 use crate::peer::{Clock, SystemClock, is_connection_allowed, lane_account_for_role};
 use crate::proxy::{GraphqlCall, ProxyError, ScrubbedResponse, UpstreamProxy, scrub_bytes};
+use crate::workflow_commit::{COMMIT_MUTATION, WorkflowCommit, is_missing_base_file};
 
 pub use foreman_protocol::{
     ERR_BROKER_ERROR, ERR_CAPABILITY_REVOKED, ERR_FORBIDDEN, ERR_INVALID_PARAMS,
@@ -341,6 +344,12 @@ impl RelayService {
                 Ok(result) => RpcResponse::ok(req.id, json!(result)),
                 Err(err) => RpcResponse::err(req.id, err),
             },
+            RELAY_WORKFLOW_COMMIT_OP => {
+                match self.execute_workflow_commit(account, req.params).await {
+                    Ok(result) => RpcResponse::ok(req.id, json!(result)),
+                    Err(err) => RpcResponse::err(req.id, err),
+                }
+            }
             other => RpcResponse::err(
                 req.id,
                 RpcError::new(ERR_UNKNOWN_OP, format!("unknown relay op: {other}")),
@@ -603,6 +612,125 @@ impl RelayService {
             .map_err(map_proxy_error)
     }
 
+    async fn execute_workflow_commit(
+        &self,
+        account: LaneAccount,
+        params: Value,
+    ) -> Result<RelayWorkflowCommitResult, RpcError> {
+        let params: RelayWorkflowCommitParams = parse_rpc_params(params, "workflow_commit")?;
+        let binding = ExpectedBinding::Lane {
+            aud: CapabilityAudience::Relay,
+            repo: &params.repo,
+            issue: params.issue,
+            attempt_id: params.attempt_id,
+            account,
+        };
+        let claims = self
+            .capabilities
+            .verify(&params.capability, binding)
+            .await?;
+        let repo = RepoSlug::parse(&claims.repo)
+            .map_err(|err| RpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
+        let policy = self.config.workflows.repo(repo.as_str()).ok_or_else(|| {
+            RpcError::new(
+                ERR_DISALLOWED_OPERATION,
+                "this host does not publish workflow files for the repository",
+            )
+        })?;
+        let commit = WorkflowCommit::validate(params, &claims, &self.config.protected_branches)?;
+
+        let lane_token = self.fetch_lane_token(repo.as_str()).await?;
+        let (query, variables) = commit.snapshot_query(&repo);
+        let snapshot = self
+            .graphql_data(
+                GraphqlCall {
+                    query: &query,
+                    variables: Some(&variables),
+                    operation_name: Some("RelayWorkflowSnapshot"),
+                    is_mutation: false,
+                },
+                &lane_token,
+                is_missing_base_file,
+            )
+            .await?;
+        let tier = commit
+            .classify(&snapshot, &claims, policy, self.policy.pr_only)
+            .inspect_err(|err| {
+                tracing::warn!(repo = %claims.repo, issue = claims.issue, code = %err.code, "relay refused a workflow commit");
+            })?;
+
+        let push_token = self
+            .broker_client
+            .fetch_workflow_push_token(repo.as_str())
+            .await
+            .map_err(|err| {
+                tracing::error!(repo = %claims.repo, error = %err, "broker workflow_push_token fetch failed");
+                RpcError::new(ERR_BROKER_ERROR, err.to_string())
+            })?;
+        let data = self
+            .graphql_data(
+                GraphqlCall {
+                    query: COMMIT_MUTATION,
+                    variables: Some(&commit.mutation_variables(repo.as_str())),
+                    operation_name: Some("RelayWorkflowCommit"),
+                    is_mutation: true,
+                },
+                &push_token,
+                |_| false,
+            )
+            .await?;
+        let created = &data["createCommitOnBranch"]["commit"];
+        let oid = created["oid"]
+            .as_str()
+            .and_then(validate_commit_sha)
+            .ok_or_else(|| {
+                RpcError::new(ERR_UPSTREAM_ERROR, "GitHub did not return the commit oid")
+            })?;
+        tracing::info!(repo = %claims.repo, issue = claims.issue, %oid, ?tier, "relay published a workflow commit");
+        Ok(RelayWorkflowCommitResult {
+            oid,
+            url: created["url"].as_str().map(str::to_owned),
+            tier,
+        })
+    }
+
+    /// Returns `data` of a relay-authored GraphQL call. Fails on any HTTP error and on any GraphQL
+    /// error that `expected` does not accept.
+    async fn graphql_data(
+        &self,
+        call: GraphqlCall<'_>,
+        token: &BrokerLaneToken,
+        expected: fn(&Value) -> bool,
+    ) -> Result<Value, RpcError> {
+        let upstream = |message: String| RpcError::new(ERR_UPSTREAM_ERROR, message);
+        let response = self
+            .proxy
+            .forward_graphql(
+                call,
+                (&token.token, token.installation_id),
+                self.limits.max_graphql_response_bytes,
+            )
+            .await
+            .map_err(map_proxy_error)?;
+        if !(200..300).contains(&response.status) {
+            return Err(upstream(format!(
+                "GitHub returned HTTP {}",
+                response.status
+            )));
+        }
+        let mut body: Value = serde_json::from_slice(&response.body)
+            .map_err(|_| upstream("GitHub returned invalid JSON".to_owned()))?;
+        let failure = match body.get("errors") {
+            Some(Value::Array(errors)) => errors.iter().find(|error| !expected(error)),
+            other => other,
+        };
+        if let Some(error) = failure {
+            let message = error["message"].as_str().unwrap_or("GraphQL error");
+            return Err(upstream(format!("GitHub refused the request: {message}")));
+        }
+        Ok(body.get_mut("data").map(Value::take).unwrap_or_default())
+    }
+
     async fn bound_repo_id(
         &self,
         repo: &str,
@@ -623,26 +751,14 @@ impl RelayService {
             );
             let (owner, name) = validate_repo_slug(repo).map_err(|_| refusal())?;
             let variables = json!({ "owner": owner, "name": name });
-            let response = self.proxy.forward_graphql(
-                GraphqlCall {
-                    query: QUERY,
-                    variables: Some(&variables),
-                    operation_name: Some("RelayRepositoryId"),
-                    is_mutation: false,
-                },
-                (&lane_token.token, lane_token.installation_id),
-                self.limits.max_graphql_response_bytes,
-            ).await.map_err(|_| refusal())?;
-            if !(200..300).contains(&response.status) {
-                return Err(refusal());
-            }
-            let body: Value = serde_json::from_slice(&response.body).map_err(|_| refusal())?;
-            if body.get("errors").is_some_and(|errors| {
-                !errors.as_array().is_some_and(Vec::is_empty)
-            }) {
-                return Err(refusal());
-            }
-            body.pointer("/data/repository/id")
+            let call = GraphqlCall {
+                query: QUERY,
+                variables: Some(&variables),
+                operation_name: Some("RelayRepositoryId"),
+                is_mutation: false,
+            };
+            let data = self.graphql_data(call, lane_token, |_| false).await.map_err(|_| refusal())?;
+            data.pointer("/repository/id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)

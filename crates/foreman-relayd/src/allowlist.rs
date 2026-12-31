@@ -447,7 +447,7 @@ fn mutation_input<'a>(
     Ok(input)
 }
 
-fn is_protected_branch(branch: &str, protected_branches: &[String]) -> bool {
+pub(crate) fn is_protected_branch(branch: &str, protected_branches: &[String]) -> bool {
     branch.eq_ignore_ascii_case("head")
         || protected_branches
             .iter()

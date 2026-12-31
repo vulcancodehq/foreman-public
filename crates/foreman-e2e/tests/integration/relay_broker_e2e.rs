@@ -3,18 +3,25 @@
 //! `foreman-brokerd` (`BrokerServer`), and an in-process mock GitHub GraphQL HTTP server.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
+use foreman_brokerd::config::AppConfig;
 use foreman_brokerd::test_support::{
     FakeTokenIssuer, TestBrokerHarness, test_config, test_secrets,
 };
-use foreman_ipc::{Clock, current_euid};
+use foreman_brokerd::traits::{IssuedToken, TokenKind};
+use foreman_ipc::{Clock, OsPeerAuthenticator, PeerAuthenticator, current_euid};
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV, PeerRole, RpcRequest};
 use foreman_relayd::broker_client::{DEFAULT_BROKER_RPC_TIMEOUT, UnixBrokerClient};
-use foreman_relayd::config::{RelayConfig, default_protected_branches};
+use foreman_relayd::config::{RelayConfig, RelayWorkflowsConfig, default_protected_branches};
 use foreman_relayd::server::{RelayServer, RelayService};
-use foreman_test_support::{FixedClock, SwitchPeerAuth, UID_RELAY, test_uid_role_map};
+use foreman_test_support::{
+    FixedClock, SwitchPeerAuth, UID_FOUNDER, UID_LANE_PRIMARY, UID_RELAY, rpc_call_as,
+    test_uid_role_map,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use uuid::Uuid;
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::support::run_pair;
 
@@ -30,6 +38,11 @@ const FAKE_GH_TOKEN: &str = "ghs_PairPushE2ESecretToken0123456789ABCDEF";
 const BASE_TS: i64 = 1_800_000_000;
 const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
 const COMMIT_OID: &str = "2222222222222222222222222222222222222222";
+const WORKFLOW_APP_ID: u64 = 105;
+const LANE_TOKEN: &str = "ghs_E2eLaneToken0123456789ABCDEFGHIJKL";
+const WORKFLOW_TOKEN: &str = "ghs_E2eWorkflowToken0123456789ABCDEFG";
+const CI: &str = ".github/workflows/ci.yml";
+const CI_BASE: &str = "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n";
 
 #[derive(Default)]
 struct MockGithubCapture {
@@ -118,7 +131,13 @@ struct E2eStack {
     relay_task: tokio::task::JoinHandle<()>,
 }
 
-fn start_e2e_stack(rt: &Runtime, dir: &Path) -> E2eStack {
+fn start_e2e_stack(
+    rt: &Runtime,
+    dir: &Path,
+    issuer: FakeTokenIssuer,
+    relay_auth: Arc<dyn PeerAuthenticator>,
+    configure: impl FnOnce(&mut RelayConfig),
+) -> E2eStack {
     let relay_sock = dir.join("relay.sock");
     let (stop_tx, stop_rx) = watch::channel(false);
     let capture = Arc::new(Mutex::new(MockGithubCapture::default()));
@@ -131,9 +150,13 @@ fn start_e2e_stack(rt: &Runtime, dir: &Path) -> E2eStack {
         let broker = TestBrokerHarness::start(
             SwitchPeerAuth::arc(UID_RELAY),
             clock.clone(),
-            FakeTokenIssuer::static_token(FAKE_GH_TOKEN, FixedClock::new(BASE_TS + 3600).now_utc()),
+            issuer,
             |socket| {
-                let config = test_config(socket, TEST_REPO, None, test_uid_role_map()).unwrap();
+                let mut config = test_config(socket, TEST_REPO, None, test_uid_role_map()).unwrap();
+                config.workflow_app = Some(AppConfig {
+                    app_id: WORKFLOW_APP_ID,
+                    ..config.reviewer_app.clone()
+                });
                 let secrets = test_secrets(&config, "TEST_PEM").unwrap();
                 (config, secrets)
             },
@@ -143,7 +166,7 @@ fn start_e2e_stack(rt: &Runtime, dir: &Path) -> E2eStack {
 
         let mut relay_uids = foreman_relayd::peer::UidRoleMap::new();
         relay_uids.insert(my_uid, PeerRole::LanePrimary).unwrap();
-        let relay_cfg = RelayConfig {
+        let mut relay_cfg = RelayConfig {
             socket_path: relay_sock.clone(),
             broker_socket_path: broker_sock.to_owned(),
             expected_broker_uid: Some(my_uid),
@@ -153,9 +176,9 @@ fn start_e2e_stack(rt: &Runtime, dir: &Path) -> E2eStack {
             protected_branches: default_protected_branches(),
             verify_revocation_with_broker: true,
             workflows: Default::default(),
-        }
-        .validate()
-        .unwrap();
+        };
+        configure(&mut relay_cfg);
+        let relay_cfg = relay_cfg.validate().unwrap();
         let broker_client = Arc::new(UnixBrokerClient::with_options(
             broker_sock,
             DEFAULT_BROKER_RPC_TIMEOUT,
@@ -164,7 +187,7 @@ fn start_e2e_stack(rt: &Runtime, dir: &Path) -> E2eStack {
         let relay_svc = Arc::new(RelayService::new(relay_cfg, None, broker_client, clock).unwrap());
         relay_svc.sync_from_broker().await.unwrap();
 
-        let relay_srv = RelayServer::bind_os(&relay_sock, relay_svc, 0o600).unwrap();
+        let relay_srv = RelayServer::bind(&relay_sock, relay_svc, relay_auth, 0o600).unwrap();
         let r_rx = stop_rx.clone();
         let r_handle = tokio::spawn(async move {
             let _ = relay_srv.serve(r_rx).await;
@@ -191,13 +214,21 @@ fn pair_push_executes_e2e_through_real_relayd_and_brokerd_and_blocks_workflows_g
         .build()
         .unwrap();
     let dir = TempDir::new().unwrap();
+    let issuer =
+        FakeTokenIssuer::static_token(FAKE_GH_TOKEN, FixedClock::new(BASE_TS + 3600).now_utc());
     let E2eStack {
         relay_sock,
         broker,
         capture,
         stop_tx,
         relay_task,
-    } = start_e2e_stack(&rt, dir.path());
+    } = start_e2e_stack(
+        &rt,
+        dir.path(),
+        issuer,
+        Arc::new(OsPeerAuthenticator),
+        |_| {},
+    );
     let broker_svc = broker.service();
 
     let attempt_id = Uuid::new_v4();
@@ -368,5 +399,156 @@ fn pair_push_executes_e2e_through_real_relayd_and_brokerd_and_blocks_workflows_g
     rt.block_on(async {
         let _ = relay_task.await;
         broker.shutdown().await.unwrap();
+    });
+}
+
+fn workflow_github(request: &Request) -> ResponseTemplate {
+    let reply = |body: Value| ResponseTemplate::new(200).set_body_json(body);
+    if request.method.as_str() == "GET" {
+        return reply(json!([{ "filename": CI }]));
+    }
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    let mutation = body["query"].as_str().unwrap().starts_with("mutation");
+    let token = if mutation { WORKFLOW_TOKEN } else { LANE_TOKEN };
+    assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
+    let held = body["variables"]["number"] == 2;
+    let command = ["ls", "echo ${{ secrets.A }}"][usize::from(held)];
+    let commit = |oid: &str, text: &str| {
+        let blob = json!({ "text": text, "isTruncated": false, "byteSize": text.len() });
+        json!({ "oid": oid, "f0": { "mode": 0o100_644, "object": blob } })
+    };
+    reply(json!({ "data": {
+        "createCommitOnBranch": { "commit": { "oid": COMMIT_OID, "url": WORKFLOW_TOKEN } },
+        "mergePullRequest": { "pullRequest": { "merged": true, "autoMergeRequest": null } },
+        "repository": {
+            "branch": { "target": { "oid": HEAD_SHA } },
+            "pullRequest": {
+                "id": "PR_1", "headRefOid": HEAD_SHA, "baseRefName": "main",
+                "baseRefOid": COMMIT_OID, "changedFiles": 1,
+            },
+            "defaultBranchRef": { "name": "main", "target": commit(COMMIT_OID, CI_BASE) },
+            "headCommit": commit(HEAD_SHA, &CI_BASE.replace("true", command)),
+        },
+    } }))
+}
+
+#[test]
+fn workflow_publication_and_landing_use_the_workflow_app_only_for_proven_changes() {
+    let rt = Runtime::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let github = rt.block_on(MockServer::start());
+    let upstream = Mock::given(wiremock::matchers::any()).respond_with(workflow_github);
+    rt.block_on(upstream.mount(&github));
+    let (gh_bin, gh_log) = (dir.path().join("gh"), dir.path().join("gh.log"));
+    let script = format!(
+        "#!/bin/sh\necho \"$GH_TOKEN $*\" >> '{}'\n",
+        gh_log.display()
+    );
+    fs::write(&gh_bin, script).unwrap();
+    fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let release = ".github/workflows/release.yml";
+    let policy = json!({ "enabled": true, "repos": { TEST_REPO: {
+        "allow_tier1": [CI], "allow_tier2": [release], "allowed_hosted_runners": ["ubuntu-24.04"],
+    } } });
+    let workflows =
+        RelayWorkflowsConfig::from_file_config(serde_json::from_value(policy).unwrap()).unwrap();
+    let expires_at = FixedClock::new(BASE_TS + 3600).now_utc();
+    let issuer = FakeTokenIssuer::with_response(move |mint, request| {
+        let token = match request.kind {
+            TokenKind::Lane => LANE_TOKEN,
+            _ => WORKFLOW_TOKEN,
+        };
+        let unpaced_quota_scope = Some(mint as u64);
+        Ok(IssuedToken {
+            installation_id: unpaced_quota_scope,
+            ..FakeTokenIssuer::issued_token(request, token, expires_at)
+        })
+    });
+    let auth = SwitchPeerAuth::arc(UID_LANE_PRIMARY);
+    let stack = start_e2e_stack(&rt, dir.path(), issuer, auth.clone(), |config| {
+        config.api_base_url = github.uri().parse().unwrap();
+        config.gh_bin = Some(gh_bin);
+        config.uid_map = test_uid_role_map();
+        config.workflows = workflows;
+    });
+    let (broker, relay_sock) = (&stack.broker, &stack.relay_sock);
+    let workflow_tokens = || -> Vec<TokenKind> {
+        let requests = broker.issuer().unwrap().requests().into_iter();
+        let workflow = requests.filter(|request| request.app_id == WORKFLOW_APP_ID);
+        workflow.map(|request| request.kind).collect()
+    };
+
+    rt.block_on(async {
+        let mut binding =
+            json!({ "repo": TEST_REPO, "issue": 55, "attempt_id": Uuid::from_u128(7) });
+        let mut mint = binding.clone();
+        mint["account"] = json!("primary");
+        mint["workflow_grants"] = json!([
+            { "path": CI, "tier": "tier1_safe_ci" }, { "path": release, "tier": "tier2_pr_only" },
+        ]);
+        let request = RpcRequest::new("broker.capability.mint", mint);
+        let minted = broker
+            .service()
+            .handle_request(Some(PeerRole::Founder), request)
+            .await;
+        binding["capability"] = minted.result().unwrap()["token"].clone();
+
+        let commit = async |branch: &str, path: &str| {
+            let contents = BASE64_STD.encode(CI_BASE.replace("true", "ls"));
+            let mut params = binding.clone();
+            params["branch"] = json!(branch);
+            params["expected_head_oid"] = json!(HEAD_SHA);
+            params["message"] = json!("ci: change");
+            params["additions"] = json!([{ "path": path, "contents_b64": contents }]);
+            let op = "relay.workflow_commit";
+            rpc_call_as(&auth, UID_LANE_PRIMARY, relay_sock, op, params).await
+        };
+        let merge = async |number: &str| {
+            let mut params = binding.clone();
+            params["argv"] = json!(["pr", "merge", "--squash", number]);
+            rpc_call_as(&auth, UID_LANE_PRIMARY, relay_sock, "relay.gh", params).await
+        };
+        let founder = async |op: &str, params: Value| {
+            let response = rpc_call_as(&auth, UID_FOUNDER, relay_sock, op, params).await;
+            response.result().unwrap().clone()
+        };
+
+        for refused in [
+            commit("feat/55-ci", ".github/workflows/other.yml").await,
+            commit("feat/55-ci", release).await,
+            commit("pr-pictures", CI).await,
+            merge("2").await,
+        ] {
+            assert_eq!(refused.error().unwrap().code, "disallowed_operation");
+        }
+        assert!(workflow_tokens().is_empty());
+        assert!(!gh_log.exists());
+
+        let merged = merge("1").await;
+        assert_eq!(merged.result().unwrap()["exit_code"], 0);
+        let argv = format!("pr merge 1 --squash --repo {TEST_REPO} --match-head-commit={HEAD_SHA}");
+        assert_eq!(
+            fs::read_to_string(&gh_log).unwrap(),
+            format!("{WORKFLOW_TOKEN} {argv}\n")
+        );
+
+        let mut target =
+            json!({ "repo": TEST_REPO, "pr_number": 1, "expected_head_oid": HEAD_SHA });
+        let classified = founder("relay.classify_workflow_pr", target.clone()).await;
+        assert_eq!(classified["verdict"]["verdict"], "tier1_eligible");
+        assert_eq!(workflow_tokens(), [TokenKind::WorkflowMerge]);
+        target["mode"] = json!("merge_now");
+        assert_eq!(founder("relay.workflow_land", target).await["merged"], true);
+
+        let committed = commit("feat/55-ci", CI).await;
+        let result = committed.result().unwrap();
+        assert_eq!(result["oid"], COMMIT_OID);
+        assert!(!result.to_string().contains(WORKFLOW_TOKEN));
+        assert_eq!(workflow_tokens().last(), Some(&TokenKind::WorkflowPush));
+    });
+    stack.stop_tx.send(true).unwrap();
+    rt.block_on(async {
+        stack.relay_task.await.unwrap();
+        stack.broker.shutdown().await.unwrap();
     });
 }

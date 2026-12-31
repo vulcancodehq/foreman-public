@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use apollo_parser::{Parser, cst};
-use foreman_protocol::{is_issue_branch, is_safe_git_ref, is_sha40};
+use foreman_protocol::{is_issue_branch, is_safe_git_ref, is_sha40, validate_commit_sha};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -65,12 +65,23 @@ enum GqlArgValue {
     Other,
 }
 
+/// The `enablePullRequestAutoMerge` field of a validated mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoMergeArming {
+    /// Name of the GraphQL variable that holds the mutation input.
+    pub input_variable: String,
+    pub pull_request_id: String,
+    pub expected_head_oid: Option<String>,
+    /// `true` when the same request runs another mutation.
+    pub batched: bool,
+}
+
 /// Validated GraphQL operation metadata returned by [`validate_graphql_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedGraphqlRequest {
     /// `true` when the validated GraphQL operation is a `mutation` (even after leading fragments).
     pub is_mutation: bool,
-    pub arms_auto_merge: bool,
+    pub auto_merge: Option<AutoMergeArming>,
     pub create_ref_repo_id: Option<String>,
 }
 
@@ -94,7 +105,8 @@ pub fn validate_graphql_request(
     };
 
     let mut selection_count = 0usize;
-    let mut arms_auto_merge = false;
+    let batched = root_set.selections().count() > 1;
+    let mut auto_merge = None;
     let mut create_ref_repo_id = None;
     for sel in root_set.selections() {
         let (field, name_node) = root_field(sel)?;
@@ -127,7 +139,14 @@ pub fn validate_graphql_request(
                         ));
                     }
                 }
-                ENABLE_AUTO_MERGE => arms_auto_merge = true,
+                ENABLE_AUTO_MERGE => {
+                    let arming = validate_enable_auto_merge(&args, variables, batched)?;
+                    if auto_merge.replace(arming).is_some() {
+                        return Err(AllowlistError::DisallowedGraphql(format!(
+                            "only one {ENABLE_AUTO_MERGE} field is permitted"
+                        )));
+                    }
+                }
                 _ => {}
             }
         } else {
@@ -154,7 +173,7 @@ pub fn validate_graphql_request(
 
     Ok(ValidatedGraphqlRequest {
         is_mutation,
-        arms_auto_merge,
+        auto_merge,
         create_ref_repo_id,
     })
 }
@@ -427,9 +446,9 @@ fn extract_field_args(
 
 fn mutation_input<'a>(
     mutation: &str,
-    args: &BTreeMap<String, GqlArgValue>,
+    args: &'a BTreeMap<String, GqlArgValue>,
     variables: Option<&'a Value>,
-) -> Result<&'a serde_json::Map<String, Value>, AllowlistError> {
+) -> Result<(&'a str, &'a serde_json::Map<String, Value>), AllowlistError> {
     let Some(GqlArgValue::Variable(var_name)) = args.get("input") else {
         return Err(AllowlistError::DisallowedGraphql(format!(
             "{mutation} must supply `input` via a GraphQL variable"
@@ -444,7 +463,7 @@ fn mutation_input<'a>(
             "{mutation} variable ${var_name} must be a JSON object"
         )));
     };
-    Ok(input)
+    Ok((var_name, input))
 }
 
 pub(crate) fn is_protected_branch(branch: &str, protected_branches: &[String]) -> bool {
@@ -463,13 +482,43 @@ fn require_lane_branch(branch: &str, issue: u64) -> Result<(), AllowlistError> {
     )))
 }
 
+fn validate_enable_auto_merge(
+    args: &BTreeMap<String, GqlArgValue>,
+    variables: Option<&Value>,
+    batched: bool,
+) -> Result<AutoMergeArming, AllowlistError> {
+    let refusal = |field: &str| {
+        AllowlistError::DisallowedGraphql(format!("{ENABLE_AUTO_MERGE} requires a valid {field}"))
+    };
+    let (input_variable, input) = mutation_input(ENABLE_AUTO_MERGE, args, variables)?;
+    let pull_request_id = input
+        .get("pullRequestId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| refusal("pullRequestId"))?;
+    let expected_head_oid = match input.get("expectedHeadOid") {
+        None | Some(Value::Null) => None,
+        Some(oid) => Some(
+            oid.as_str()
+                .and_then(validate_commit_sha)
+                .ok_or_else(|| refusal("expectedHeadOid"))?,
+        ),
+    };
+    Ok(AutoMergeArming {
+        input_variable: input_variable.to_owned(),
+        pull_request_id: pull_request_id.to_owned(),
+        expected_head_oid,
+        batched,
+    })
+}
+
 fn validate_create_ref(
     args: &BTreeMap<String, GqlArgValue>,
     issue: u64,
     variables: Option<&Value>,
     protected_branches: &[String],
 ) -> Result<String, AllowlistError> {
-    let input = mutation_input("createRef", args, variables)?;
+    let (_, input) = mutation_input("createRef", args, variables)?;
     let branch = input
         .get("name")
         .and_then(Value::as_str)
@@ -520,7 +569,7 @@ fn validate_create_commit_on_branch(
     variables: Option<&Value>,
     protected_branches: &[String],
 ) -> Result<(), AllowlistError> {
-    let input = mutation_input("createCommitOnBranch", args, variables)?;
+    let (_, input) = mutation_input("createCommitOnBranch", args, variables)?;
     let Some(branch) = input.get("branch").and_then(Value::as_object) else {
         return Err(AllowlistError::DisallowedGraphql(
             "createCommitOnBranch input.branch object is required".to_owned(),

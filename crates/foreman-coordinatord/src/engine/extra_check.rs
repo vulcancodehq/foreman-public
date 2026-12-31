@@ -1,24 +1,30 @@
-//! The bounded cycles of the one extra required check that publishes performance receipts. The
-//! review of pull requests only classifies a proof. The admission of work acts on it.
+//! The bounded cycles of the one extra required check that publishes receipts. The review of pull
+//! requests only classifies a proof. The admission of work acts on it.
+
+mod legacy_perf;
 
 use foreman_protocol::{LaneResumeReason, LaneState, OpenPrRefinement, RepoLaneRow};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 
+use self::legacy_perf::Telemetry;
 use super::handoff::{DueCycle, Finding};
 use super::lanes::{LaneStart, occupies_slot};
 use super::refine::{CycleScope, Job, Refined};
 use super::{Admitted, Engine, Pass, Start};
-use crate::config::{ExtraRequiredCheck, PerfCycleConfig};
+use crate::config::{ExtraRequiredCheck, VerificationCycleConfig, VerificationCycleFormat};
 use crate::error::CoordResult;
 use crate::github::{Check, CheckOutcome, Pull, PullFile, bounded};
 use crate::notify::{AlertReason, AlertStatus};
 use crate::state::{Work, WorkState};
 
 const VERSION: u32 = 1;
-const RECEIPT_OPENING: &str = "<!-- prospector-m4-perf-proof:v";
+const RECEIPT_OPENING: &str = "<!-- foreman-verify-receipt:v";
 const RECEIPT_CLOSING: &str = "\n-->";
-const RUN_ID_LENGTH: usize = 26;
+const MAX_TOKEN_BYTES: usize = 64;
+const MAX_EVIDENCE_BYTES: usize = 4_096;
+/// Keeps a stored record below the nesting that `serde_json` refuses to read back.
+const MAX_EVIDENCE_DEPTH: usize = 16;
 
 /// Newest measured heads that a record keeps.
 const MAX_HISTORY: usize = 8;
@@ -51,56 +57,27 @@ impl Proof {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StatementMetric {
-    callsite: String,
-    verb: String,
-    calls_p50: f64,
-    wall_p50_ms: f64,
-    rows_p50: f64,
+#[serde(rename_all = "snake_case")]
+enum MeasurementData {
+    Telemetry(Box<Telemetry>),
+    Evidence(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ArmMetrics {
-    p50_ms: f64,
-    p95_ms: f64,
-    #[serde(default)]
-    server_total_p50_ms: Option<f64>,
-    #[serde(default)]
-    db_wall_p50_ms: Option<f64>,
-    #[serde(default)]
-    db_queries_p50: Option<f64>,
-    #[serde(default)]
-    non_db_p50_ms: Option<f64>,
-    #[serde(default)]
-    zod_p50_ms: Option<f64>,
-    response_bytes: u64,
-    #[serde(default)]
-    statements: Vec<StatementMetric>,
-}
-
-/// The numbers of a receipt. Both arms are absent if nothing was measured.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Telemetry {
-    #[serde(default)]
-    pairs: u32,
-    #[serde(default)]
-    improved_pairs: u32,
-    #[serde(default)]
-    paired_delta_p50_ms: Option<f64>,
-    #[serde(default)]
-    baseline_p50_ms: Option<f64>,
-    #[serde(default)]
-    base: Option<ArmMetrics>,
-    #[serde(default)]
-    head: Option<ArmMetrics>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
+enum CycleOutcome {
+    Pass,
+    /// The specification has to change, so it is drafted again first.
+    Rescope,
+    /// The head has a defect that the lane can fix within its specification.
+    Resume,
+    StaleBase,
+    Superseded,
+    Hold,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Receipt {
+struct CanonicalReceipt {
     schema_version: u32,
     repo: String,
     pr: u64,
@@ -110,30 +87,89 @@ struct Receipt {
     head_sha: String,
     run_id: String,
     conclusion: String,
+    #[serde(deserialize_with = "read_outcome")]
+    outcome: CycleOutcome,
     reason_code: String,
-    #[serde(flatten)]
-    telemetry: Telemetry,
+    #[serde(default)]
+    evidence: Value,
+    #[serde(skip)]
+    telemetry: Option<Box<Telemetry>>,
 }
 
-impl Receipt {
-    /// Reads the only receipt of a summary, which has to end it.
-    fn parse(summary: &str) -> Option<Self> {
+/// Reads a string only. A derived enum also takes an object such as `{"pass": null}`.
+fn read_outcome<'de, D: Deserializer<'de>>(value: D) -> Result<CycleOutcome, D::Error> {
+    String::deserialize(value)?
+        .parse()
+        .map_err(D::Error::custom)
+}
+
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn parse_foreman(summary: &str) -> Option<CanonicalReceipt> {
+    let (version, encoded) = sole_receipt(summary, RECEIPT_OPENING)?;
+    let receipt: CanonicalReceipt = serde_json::from_str(encoded).ok()?;
+    let is_consistent = matches!(
+        (receipt.conclusion.as_str(), receipt.outcome),
+        ("success", CycleOutcome::Pass)
+            | ("failure" | "neutral", CycleOutcome::Rescope)
+            | ("failure", CycleOutcome::Resume)
+            | (
+                "neutral",
+                CycleOutcome::StaleBase | CycleOutcome::Superseded
+            )
+            | (
+                "failure" | "neutral" | "cancelled" | "timed_out",
+                CycleOutcome::Hold
+            )
+    );
+    let is_run = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let is_reason = |b: u8| is_run(b) && !b.is_ascii_uppercase();
+    let is_valid = version == "1"
+        && encoded.trim_start().starts_with('{')
+        && receipt.schema_version == 1
+        && is_consistent
+        && is_token(&receipt.run_id, is_run)
+        && is_token(&receipt.reason_code, is_reason)
+        && depth(&receipt.evidence) <= MAX_EVIDENCE_DEPTH
+        && receipt.evidence.to_string().len() <= MAX_EVIDENCE_BYTES;
+    is_valid.then_some(receipt)
+}
+
+fn is_token(text: &str, is_allowed: impl Fn(u8) -> bool) -> bool {
+    (1..=MAX_TOKEN_BYTES).contains(&text.len()) && text.bytes().all(is_allowed)
+}
+
+/// The version and the JSON of the only receipt of a summary, which has to end it.
+fn sole_receipt<'a>(summary: &'a str, opening: &str) -> Option<(&'a str, &'a str)> {
+    let (_, rest) = summary.split_once(opening)?;
+    if rest.contains(opening) {
+        return None;
+    }
+    let (version, rest) = rest.split_once('\n')?;
+    let (encoded, trailing) = rest.split_once(RECEIPT_CLOSING)?;
+    trailing.trim().is_empty().then_some((version, encoded))
+}
+
+impl VerificationCycleFormat {
+    fn parse(self, summary: &str) -> Option<CanonicalReceipt> {
         let summary = summary.replace("\r\n", "\n");
-        let (_, rest) = summary.split_once(RECEIPT_OPENING)?;
-        if rest.contains(RECEIPT_OPENING) {
-            return None;
+        match self {
+            Self::ForemanV1 => parse_foreman(&summary),
+            Self::LegacyProspectorPerfV1 => legacy_perf::parse(&summary),
         }
-        let (version, rest) = rest.split_once('\n')?;
-        let (encoded, trailing) = rest.split_once(RECEIPT_CLOSING)?;
-        let receipt: Self = serde_json::from_str(encoded).ok()?;
-        let is_run = receipt.run_id.len() == RUN_ID_LENGTH
-            && receipt
-                .run_id
-                .bytes()
-                .all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'));
-        let is_versioned =
-            matches!(version, "1" | "2") && receipt.schema_version.to_string() == version;
-        (is_versioned && is_run && trailing.trim().is_empty()).then_some(receipt)
+    }
+
+    pub(super) const fn context_key(self) -> &'static str {
+        match self {
+            Self::ForemanV1 => "verification_cycle",
+            Self::LegacyProspectorPerfV1 => legacy_perf::CONTEXT_KEY,
+        }
     }
 }
 
@@ -141,14 +177,12 @@ impl Receipt {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Evidence {
     proof: Proof,
-    telemetry: Box<Telemetry>,
+    data: MeasurementData,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
-    /// The change is too small, so the specification is drafted again first.
     Rescope,
-    /// The head has a defect that the lane can fix within its specification.
     Resume,
 }
 
@@ -170,6 +204,7 @@ enum Standing {
 
 /// What a receipt has to name.
 struct Subject<'a> {
+    format: VerificationCycleFormat,
     repo: &'a str,
     issue: u64,
     case_id: &'a str,
@@ -184,7 +219,7 @@ enum Reading {
     Corrupt,
     /// It measured another head, base, pull request, issue or case.
     Obsolete,
-    Current(Evidence),
+    Current(CycleOutcome, Evidence),
 }
 
 fn read(run: &Check, subject: &Subject<'_>) -> Reading {
@@ -193,7 +228,7 @@ fn read(run: &Check, subject: &Subject<'_>) -> Reading {
     }
     let output = run.output.as_ref().filter(|output| !output.is_summary_cut);
     let summary = output.and_then(|output| output.summary.as_deref());
-    let Some(receipt) = summary.and_then(Receipt::parse) else {
+    let Some(receipt) = summary.and_then(|summary| subject.format.parse(summary)) else {
         return Reading::Corrupt;
     };
     if !receipt.repo.eq_ignore_ascii_case(subject.repo)
@@ -209,10 +244,14 @@ fn read(run: &Check, subject: &Subject<'_>) -> Reading {
     if !is_current {
         return Reading::Obsolete;
     }
-    if (receipt.conclusion.as_str(), receipt.reason_code.as_str()) == ("neutral", "superseded") {
+    if receipt.outcome == CycleOutcome::Superseded {
         return Reading::Waiting;
     }
-    Reading::Current(Evidence {
+    let data = match receipt.telemetry {
+        Some(telemetry) => MeasurementData::Telemetry(telemetry),
+        None => MeasurementData::Evidence(receipt.evidence),
+    };
+    let evidence = Evidence {
         proof: Proof {
             head_sha: receipt.head_sha,
             base_sha: receipt.base_sha,
@@ -221,24 +260,19 @@ fn read(run: &Check, subject: &Subject<'_>) -> Reading {
             conclusion: receipt.conclusion,
             reason_code: receipt.reason_code,
         },
-        telemetry: Box::new(receipt.telemetry),
-    })
+        data,
+    };
+    Reading::Current(receipt.outcome, evidence)
 }
 
-fn dispatch(evidence: Evidence) -> Standing {
-    let Proof {
-        conclusion,
-        reason_code,
-        ..
-    } = &evidence.proof;
-    let action = match (conclusion.as_str(), reason_code.as_str()) {
-        ("success", "verified_improvement") => return Standing::Passed(evidence),
-        ("failure", "no_improvement") | ("neutral", "partial_improvement") => Action::Rescope,
-        ("failure", "regression" | "response_mismatch" | "arm_http_error" | "envelope_invalid") => {
-            Action::Resume
-        }
-        ("neutral", "stale_base") => return Standing::Held(AlertReason::ExtraCheckStaleBase),
-        _ => return Standing::Held(AlertReason::ExtraCheckFailed),
+fn dispatch(outcome: CycleOutcome, evidence: Evidence) -> Standing {
+    let action = match outcome {
+        CycleOutcome::Pass => return Standing::Passed(evidence),
+        CycleOutcome::Rescope => Action::Rescope,
+        CycleOutcome::Resume => Action::Resume,
+        CycleOutcome::Superseded => return Standing::Pending,
+        CycleOutcome::StaleBase => return Standing::Held(AlertReason::ExtraCheckStaleBase),
+        CycleOutcome::Hold => return Standing::Held(AlertReason::ExtraCheckFailed),
     };
     Standing::Due(Due { action, evidence })
 }
@@ -251,7 +285,7 @@ fn standing_of(runs: &[Check], subject: &Subject<'_>) -> Standing {
             Reading::Obsolete => {}
             Reading::Corrupt => return Standing::Held(AlertReason::ExtraCheckFailed),
             Reading::Waiting => return Standing::Pending,
-            Reading::Current(evidence) => return dispatch(evidence),
+            Reading::Current(outcome, evidence) => return dispatch(outcome, evidence),
         }
     }
     Standing::Pending
@@ -287,7 +321,8 @@ struct Measurement {
     recorded_at: i64,
     #[serde(flatten)]
     proof: Proof,
-    telemetry: Telemetry,
+    #[serde(flatten)]
+    data: MeasurementData,
 }
 
 /// The resume of a lane, which tells later whether the lane ran and whether it pushed.
@@ -347,7 +382,7 @@ impl CycleRecord {
 
     /// Takes in a proof. The first proof of a head that a resumed lane pushed starts a cycle.
     fn observe(&mut self, evidence: &Evidence, now: i64) {
-        let Evidence { proof, telemetry } = evidence;
+        let Evidence { proof, data } = evidence;
         let known = self.pending_proof.as_ref();
         if known.is_some_and(|known| known.is_same_run(proof)) {
             return;
@@ -377,7 +412,7 @@ impl CycleRecord {
             cycle: self.cycle,
             recorded_at: now,
             proof: proof.clone(),
-            telemetry: (**telemetry).clone(),
+            data: data.clone(),
         });
         let excess = self.history.len().saturating_sub(MAX_HISTORY);
         self.history.drain(..excess);
@@ -483,9 +518,9 @@ fn shown_files(files: &[PullFile]) -> Value {
 }
 
 impl Engine {
-    fn cycling_check(&self) -> Option<(&ExtraRequiredCheck, PerfCycleConfig)> {
+    pub(super) fn cycling_check(&self) -> Option<(&ExtraRequiredCheck, VerificationCycleConfig)> {
         let mut checks = self.config.extra_required_checks.iter();
-        checks.find_map(|check| Some((check, check.perf_cycles?)))
+        checks.find_map(|check| Some((check, check.resolved_cycles()?)))
     }
 
     async fn stored_cycle(&self, pr: u64) -> CoordResult<Stored> {
@@ -502,10 +537,11 @@ impl Engine {
         &self,
         issue: &Admitted,
         pull: &Pull,
-        required: &ExtraRequiredCheck,
+        (required, format): (&ExtraRequiredCheck, VerificationCycleFormat),
     ) -> CoordResult<(Finding, Option<Due>)> {
         let runs = self.github.runs_of(&pull.head.sha, required).await?;
         let subject = Subject {
+            format,
             repo: &self.config.repo,
             issue: issue.number(),
             case_id: issue.case.as_str(),
@@ -602,7 +638,7 @@ impl Engine {
             return Ok(false);
         }
         for due in due_cycles {
-            let advanced = self.advance_cycle(pass, (check, cycles), *due);
+            let advanced = self.advance_cycle(pass, (check, &cycles), *due);
             if Box::pin(advanced).await? {
                 return Ok(true);
             }
@@ -613,7 +649,7 @@ impl Engine {
     async fn advance_cycle(
         &self,
         pass: &Pass,
-        (check, cycles): (&ExtraRequiredCheck, PerfCycleConfig),
+        (check, cycles): (&ExtraRequiredCheck, &VerificationCycleConfig),
         DueCycle { issue, pr }: DueCycle,
     ) -> CoordResult<bool> {
         let Some(issue) = self.admitted(issue).await? else {
@@ -913,27 +949,40 @@ mod tests {
         assert!(!note.contains(|c: char| c.is_control() || c == '\u{2028}'));
     }
 
-    #[test]
-    fn only_a_readable_run_of_other_facts_gives_way_to_an_older_run() {
-        let run = |id, base: &str, conclusion: &str, reason: &str| Check {
+    const POSITIONAL: &str =
+        r#"[1,"a/b",2,3,"c","now","h","r","failure","resume","assertion_failed",null]"#;
+
+    fn nested(depth: usize) -> Value {
+        (0..depth).fold(Value::Null, |inner, _| json!([inner]))
+    }
+
+    fn run(id: u64, fields: &Value) -> Check {
+        let mut receipt = json!({"schema_version": 1, "repo": "a/b", "pr": 2, "issue": 3,
+            "case_id": "c", "base_sha": "now", "head_sha": "h", "conclusion": "failure",
+            "run_id": "e2e-run-1798726074677-840851cc2ab4", "outcome": "resume",
+            "reason_code": "assertion_failed"});
+        for (key, value) in fields.as_object().unwrap() {
+            receipt[key] = value.clone();
+        }
+        let summary = format!("{RECEIPT_OPENING}1\n{receipt}{RECEIPT_CLOSING}");
+        Check {
             source: crate::github::CheckSource::Run,
             id,
             name: "proof".to_owned(),
             app_id: Some(1),
             outcome: CheckOutcome::Passed,
-            conclusion: Some(conclusion.to_owned()),
+            conclusion: receipt["conclusion"].as_str().map(str::to_owned),
             output: Some(crate::github::CheckOutput {
                 title: None,
                 is_summary_cut: false,
-                summary: Some(format!(
-                    "{RECEIPT_OPENING}1\n{}{RECEIPT_CLOSING}",
-                    json!({"schemaVersion": 1, "repo": "a/b", "pr": 2, "issue": 3, "caseId": "c",
-                        "baseSha": base, "headSha": "h", "runId": "A".repeat(RUN_ID_LENGTH),
-                        "conclusion": conclusion, "reasonCode": reason})
-                )),
+                summary: Some(summary),
             }),
-        };
+        }
+    }
+
+    fn standing(runs: &[Check]) -> &'static str {
         let subject = Subject {
+            format: VerificationCycleFormat::ForemanV1,
             repo: "a/b",
             issue: 3,
             case_id: "c",
@@ -941,7 +990,113 @@ mod tests {
             head_sha: "h",
             base_sha: Some("now"),
         };
-        let passed = |id, base| run(id, base, "success", "verified_improvement");
+        match standing_of(runs, &subject) {
+            Standing::Pending => "pending",
+            Standing::Held(AlertReason::ExtraCheckStaleBase) => "stale",
+            Standing::Held(_) => "held",
+            Standing::Passed(_) => "passed",
+            Standing::Due(due) if due.action == Action::Rescope => "rescope",
+            Standing::Due(_) => "resume",
+        }
+    }
+
+    #[test]
+    fn a_conclusion_and_an_outcome_have_to_agree() {
+        let outcomes = "pass rescope resume stale_base superseded hold other";
+        for (conclusion, standings) in [
+            ("success", "passed held held held held held held"),
+            ("failure", "held rescope resume held held held held"),
+            ("neutral", "held rescope held stale pending held held"),
+            ("cancelled", "held held held held held held held"),
+            ("timed_out", "held held held held held held held"),
+        ] {
+            for (outcome, expected) in outcomes.split(' ').zip(standings.split(' ')) {
+                let fields = json!({"conclusion": conclusion, "outcome": outcome});
+                assert_eq!(standing(&[run(1, &fields)]), expected, "{fields}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_foreman_receipt_is_bounded_and_names_its_subject() {
+        let evidence = |length: usize| json!({"evidence": "e".repeat(length - 2)});
+        for (fields, expected) in [
+            (evidence(MAX_EVIDENCE_BYTES), "resume"),
+            (evidence(MAX_EVIDENCE_BYTES + 1), "held"),
+            (json!({"evidence": nested(MAX_EVIDENCE_DEPTH)}), "resume"),
+            (json!({"evidence": nested(MAX_EVIDENCE_DEPTH + 1)}), "held"),
+            (json!({"evidence": nested(125)}), "held"),
+            (
+                json!({"evidence": [{"a": nested(MAX_EVIDENCE_DEPTH - 1)}]}),
+                "held",
+            ),
+            (json!({"run_id": "r".repeat(64)}), "resume"),
+            (
+                json!({"conclusion": "success", "outcome": {"pass": null}}),
+                "held",
+            ),
+            (json!({"outcome": ["resume"]}), "held"),
+            (json!({"outcome": 1}), "held"),
+            (json!({"outcome": null}), "held"),
+            (json!({"schema_version": 2}), "held"),
+            (json!({"reason_code": "Upper"}), "held"),
+            (json!({"repo": "a/other"}), "held"),
+            (json!({"pr": 9}), "pending"),
+            (json!({"issue": 9}), "pending"),
+            (json!({"case_id": "other"}), "pending"),
+            (json!({"head_sha": "other"}), "pending"),
+            (json!({"base_sha": "other", "outcome": "hold"}), "pending"),
+            (json!({"base_sha": "other", "outcome": "pass"}), "held"),
+        ] {
+            assert_eq!(standing(&[run(1, &fields)]), expected, "{fields}");
+        }
+        for token in ["", "a b", "a/b", &"r".repeat(65)] {
+            for key in ["run_id", "reason_code"] {
+                let run = run(1, &json!({ key: token }));
+                assert_eq!(standing(&[run]), "held", "{key} {token}");
+            }
+        }
+        let good = run(1, &json!({})).output.unwrap().summary.unwrap();
+        for (summary, expected) in [
+            (format!("{RECEIPT_OPENING}1\n{POSITIONAL}\n-->"), "held"),
+            (format!("text\n{good} \n"), "resume"),
+            (good.replace('\n', "\r\n"), "resume"),
+            (format!("{good}\n{good}"), "held"),
+            (format!("{good}more"), "held"),
+            (good.replace("\n-->", ""), "held"),
+            (good.replace(":v1", ":v2"), "held"),
+        ] {
+            let mut runs = [run(1, &json!({}))];
+            runs[0].output.as_mut().unwrap().summary = Some(summary);
+            assert_eq!(standing(&runs), expected, "{runs:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_release_is_read_and_written_unchanged() {
+        let arm = r#"{"p50Ms":989.2,"p95Ms":1200.5,"serverTotalP50Ms":null,"dbWallP50Ms":null,"dbQueriesP50":null,"nonDbP50Ms":230.5,"zodP50Ms":3.5,"responseBytes":28295,"statements":[{"callsite":"a.ts:12","verb":"SELECT","callsP50":8.0,"wallP50Ms":600.25,"rowsP50":50.0}]}"#;
+        let proof = r#""head_sha":"h","base_sha":"b","run_id":"r","check_run_id":2,"conclusion":"failure","reason_code":"no_improvement""#;
+        let stored = format!(
+            r#"{{"v":1,"issue":3,"pr":2,"check_name":"c","cycle":1,"max_cycles":3,"phase":"idle","pending_proof":{{{proof}}},"resumed":null,"draft_revision":null,"post_apply_revision":null,"terminal_hold":null,"history":[{{"cycle":1,"recorded_at":5,{proof},"telemetry":{{"pairs":10,"improvedPairs":6,"pairedDeltaP50Ms":-7.2,"baselineP50Ms":null,"base":{arm},"head":null}}}}]}}"#
+        );
+        let mut record: CycleRecord = serde_json::from_str(&stored).unwrap();
+        assert_eq!(serde_json::to_string(&record).unwrap(), stored);
+
+        record.history[0].data = MeasurementData::Evidence(nested(MAX_EVIDENCE_DEPTH));
+        let deepest = serde_json::to_string(&record).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CycleRecord>(&deepest).unwrap(),
+            record
+        );
+    }
+
+    #[test]
+    fn only_a_readable_run_of_other_facts_gives_way_to_an_older_run() {
+        let run = |id, base: &str, conclusion: &str, outcome: &str| {
+            let fields = json!({"base_sha": base, "conclusion": conclusion, "outcome": outcome});
+            run(id, &fields)
+        };
+        let passed = |id, base| run(id, base, "success", "pass");
         let superseded = |id, base| run(id, base, "neutral", "superseded");
         let contradicted = |id, base| {
             let mut run = passed(id, base);
@@ -975,13 +1130,7 @@ mod tests {
             (vec![contradicted(9, "old"), passed(8, "now")], held),
             (vec![cut(9), passed(8, "now")], held),
         ] {
-            let standing = match standing_of(&runs, &subject) {
-                Standing::Pending => "pending",
-                Standing::Held(AlertReason::ExtraCheckFailed) => held,
-                Standing::Passed(_) => "passed",
-                other => panic!("{other:?}"),
-            };
-            assert_eq!(standing, expected, "{runs:?}");
+            assert_eq!(standing(&runs), expected, "{runs:?}");
         }
     }
 }

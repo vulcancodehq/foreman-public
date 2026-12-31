@@ -18,7 +18,9 @@ use foreman_protocol::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::allowlist::AutoMergeArming;
 use crate::broker_client::BrokerLaneToken;
+use crate::gh_allowlist::{GhLanding, PrSelector};
 use crate::proxy::GraphqlCall;
 use crate::server::{
     ERR_DISALLOWED_OPERATION, ERR_UPSTREAM_ERROR, RelayService, map_proxy_error, parse_rpc_params,
@@ -31,6 +33,12 @@ const MAX_FILE_PAGES: usize = 30;
 
 const ARM_MUTATION: &str = "mutation RelayWorkflowLand($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { pullRequest { merged autoMergeRequest { enabledAt } } } }";
 const MERGE_MUTATION: &str = "mutation RelayWorkflowLand($input: MergePullRequestInput!) { mergePullRequest(input: $input) { pullRequest { merged autoMergeRequest { enabledAt } } } }";
+
+const PR_BY_ID: &str = "query RelayPullRequestById($id: ID!) { node(id: $id) { __typename ... on PullRequest { number repository { nameWithOwner } } } }";
+const PR_BY_BRANCH: &str = "query RelayPullRequestByBranch($owner: String!, $name: String!, $branch: String!) { repository(owner: $owner, name: $name) { pullRequests(headRefName: $branch, states: OPEN, first: 2) { nodes { number isCrossRepository } } } }";
+
+/// The head commit that a lane may land, and the token that must replace the lane token, if any.
+type LandingPermit = (String, Option<BrokerLaneToken>);
 
 #[derive(Deserialize)]
 struct ChangedFile {
@@ -125,7 +133,7 @@ impl RelayService {
             founder_target(&params.repo, params.pr_number, &params.expected_head_oid)?;
         let token = self.fetch_lane_token(repo.as_str()).await?;
         let (_, classified) = self
-            .classify_pr(&repo, params.pr_number, &head, &token)
+            .classify_pr(&repo, params.pr_number, Some(&head), &token)
             .await?;
         Ok(json!(classified))
     }
@@ -141,7 +149,7 @@ impl RelayService {
         }
         let lane_token = self.fetch_lane_token(repo.as_str()).await?;
         let (pr_node_id, classified) = self
-            .classify_pr(&repo, params.pr_number, &head, &lane_token)
+            .classify_pr(&repo, params.pr_number, Some(&head), &lane_token)
             .await?;
         let refusal = match classified.verdict {
             Verdict::Tier1Eligible {} => None,
@@ -152,14 +160,7 @@ impl RelayService {
             let message = format!("the relay cannot land this pull request: {reason}");
             return Err(disallowed(message));
         }
-        let merge_token = self
-            .broker_client
-            .fetch_workflow_merge_token(repo.as_str())
-            .await
-            .map_err(|error| {
-                tracing::error!(repo = %repo.as_str(), %error, "broker workflow_merge_token fetch failed");
-                RpcError::new(ERR_BROKER_ERROR, error.to_string())
-            })?;
+        let merge_token = self.fetch_workflow_merge_token(&repo).await?;
         let (query, field) = match params.mode {
             RelayWorkflowLandMode::EnableAutoMerge => (ARM_MUTATION, "enablePullRequestAutoMerge"),
             RelayWorkflowLandMode::MergeNow => (MERGE_MUTATION, "mergePullRequest"),
@@ -192,18 +193,143 @@ impl RelayService {
         })
     }
 
+    async fn fetch_workflow_merge_token(
+        &self,
+        repo: &RepoSlug,
+    ) -> Result<BrokerLaneToken, RpcError> {
+        self.broker_client
+            .fetch_workflow_merge_token(repo.as_str())
+            .await
+            .map_err(|error| {
+                tracing::error!(repo = %repo.as_str(), %error, "broker workflow_merge_token fetch failed");
+                RpcError::new(ERR_BROKER_ERROR, error.to_string())
+            })
+    }
+
+    /// Refuses a lane landing unless its workflow changes are proven safe. The workflow token is
+    /// issued only for a request that does nothing except land (`only_lands`).
+    async fn guard_lane_landing(
+        &self,
+        (repo, number): (&RepoSlug, u64),
+        expected_head: Option<&str>,
+        only_lands: bool,
+        lane_token: &BrokerLaneToken,
+    ) -> Result<LandingPermit, RpcError> {
+        if number == 0 {
+            return Err(disallowed("the pull request number must be positive"));
+        }
+        let (_, classified) = self
+            .classify_pr(repo, number, expected_head, lane_token)
+            .await?;
+        let workflow_token = match classified.verdict {
+            Verdict::NoWorkflowChanges {} => None,
+            Verdict::Tier1Eligible {} if only_lands => {
+                Some(self.fetch_workflow_merge_token(repo).await?)
+            }
+            verdict => {
+                let reason = match verdict {
+                    Verdict::FounderHold { reason } | Verdict::Unknown { reason } => reason,
+                    _ => "a request that lands workflow changes must do nothing else".to_owned(),
+                };
+                tracing::warn!(repo = %repo.as_str(), number, reason, "relay refused a lane landing");
+                let message = format!("the relay cannot land this pull request: {reason}");
+                return Err(disallowed(message));
+            }
+        };
+        Ok((classified.head_oid, workflow_token))
+    }
+
+    /// Pins the mutation input in `variables` to the classified head. Returns the token that must
+    /// replace the lane token, if any.
+    pub(crate) async fn guard_auto_merge(
+        &self,
+        repo: &str,
+        arming: &AutoMergeArming,
+        variables: Option<&mut Value>,
+        token: &BrokerLaneToken,
+    ) -> Result<Option<BrokerLaneToken>, RpcError> {
+        let repo = RepoSlug::parse(repo)
+            .map_err(|error| RpcError::new(ERR_INVALID_PARAMS, error.to_string()))?;
+        let call = GraphqlCall {
+            query: PR_BY_ID,
+            variables: Some(&json!({ "id": arming.pull_request_id })),
+            operation_name: Some("RelayPullRequestById"),
+            is_mutation: false,
+        };
+        let data = self.graphql_data(call, token, |_| false).await?;
+        let node = &data["node"];
+        let owned = node["__typename"] == "PullRequest"
+            && node["repository"]["nameWithOwner"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo.as_str()));
+        let number = node["number"].as_u64().filter(|_| owned).ok_or_else(|| {
+            disallowed("pullRequestId is not a pull request of the lane repository")
+        })?;
+        let expected_head = arming.expected_head_oid.as_deref();
+        let (head, workflow_token) = self
+            .guard_lane_landing((&repo, number), expected_head, !arming.batched, token)
+            .await?;
+        if let Some(variables) = variables {
+            variables[&arming.input_variable]["expectedHeadOid"] = json!(head);
+        }
+        Ok(workflow_token)
+    }
+
+    /// Returns the arguments that land the verified pull request at its classified head.
+    pub(crate) async fn guard_gh_merge(
+        &self,
+        repo: &RepoSlug,
+        landing: GhLanding,
+        mut argv: Vec<String>,
+        token: &BrokerLaneToken,
+    ) -> Result<(Vec<String>, Option<BrokerLaneToken>), RpcError> {
+        let number = match &landing.pull {
+            PrSelector::Number(number) => *number,
+            PrSelector::Branch(branch) => self.pr_by_branch(repo, branch, token).await?,
+        };
+        let (expected_head, only_lands) = (landing.expected_head, !landing.deletes_branch);
+        let (head, workflow_token) = self
+            .guard_lane_landing((repo, number), expected_head.as_deref(), only_lands, token)
+            .await?;
+        argv.insert(2, number.to_string());
+        argv.push(format!("--match-head-commit={head}"));
+        Ok((argv, workflow_token))
+    }
+
+    async fn pr_by_branch(
+        &self,
+        repo: &RepoSlug,
+        branch: &str,
+        token: &BrokerLaneToken,
+    ) -> Result<u64, RpcError> {
+        let variables = json!({ "owner": repo.owner(), "name": repo.name(), "branch": branch });
+        let call = GraphqlCall {
+            query: PR_BY_BRANCH,
+            variables: Some(&variables),
+            operation_name: Some("RelayPullRequestByBranch"),
+            is_mutation: false,
+        };
+        let data = self.graphql_data(call, token, |_| false).await?;
+        let nodes = data["repository"]["pullRequests"]["nodes"].as_array();
+        match nodes.map(Vec::as_slice) {
+            Some([pull]) if pull["isCrossRepository"] == false => pull["number"].as_u64(),
+            _ => None,
+        }
+        .ok_or_else(|| disallowed("the branch must have exactly one open pull request"))
+    }
+
     async fn classify_pr(
         &self,
         repo: &RepoSlug,
         number: u64,
-        expected_head: &str,
+        expected_head: Option<&str>,
         token: &BrokerLaneToken,
     ) -> Result<(String, RelayClassifyWorkflowPrResult), RpcError> {
         let snapshot = self.pr_snapshot(repo, number, None, token).await?;
         let pull = PullState::parse(&snapshot)
             .ok_or_else(|| upstream("GitHub did not return the pull request"))?;
         let mut workflow_paths = Vec::new();
-        let verdict = if expected_head != pull.head_oid {
+        let verdict = if expected_head.is_some_and(|head| head != pull.head_oid) {
             unknown("the pull request head is not the expected commit")
         } else {
             self.pr_verdict((repo, number), &pull, &mut workflow_paths, token)

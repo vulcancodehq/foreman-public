@@ -1,5 +1,5 @@
 use foreman_protocol::relay::{gh_value_flag, split_gh_flag};
-use foreman_protocol::{RepoSlug, is_issue_branch};
+use foreman_protocol::{RepoSlug, is_issue_branch, validate_commit_sha};
 
 const MAX_ARGS: usize = 64;
 const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -50,6 +50,40 @@ const SWITCHES: &[&str] = &[
 pub(crate) struct GhCommand {
     pub argv: Vec<String>,
     pub ready_selector: Option<String>,
+    /// Set for every `gh pr merge` except a plain disarm. `argv` then omits the selector and
+    /// `--match-head-commit`, so that the caller adds the verified number and head.
+    pub landing: Option<GhLanding>,
+}
+
+pub(crate) struct GhLanding {
+    pub pull: PrSelector,
+    pub expected_head: Option<String>,
+    pub deletes_branch: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrSelector {
+    Number(u64),
+    Branch(String),
+}
+
+impl PrSelector {
+    /// Reads a selector that [`validate_selector`] accepted.
+    fn parse(selector: &str, repo: &RepoSlug) -> Option<Self> {
+        let is_url = selector.contains("://");
+        let target = if is_url {
+            let tail = repo_path_tail(https_path(selector, "github.com")?, repo)?;
+            tail.strip_prefix("pull/")?.split(['/', '?', '#']).next()?
+        } else {
+            selector.strip_prefix('#').unwrap_or(selector)
+        };
+        if is_url || target.bytes().all(|byte| byte.is_ascii_digit()) {
+            let number = target.parse().ok().filter(|number| *number > 0);
+            return number.map(Self::Number);
+        }
+        let branch = selector.split_once(':').map_or(selector, |(_, name)| name);
+        Some(Self::Branch(branch.to_owned()))
+    }
 }
 
 pub(crate) fn validate(
@@ -58,6 +92,13 @@ pub(crate) fn validate(
     issue: u64,
     pr_only: bool,
 ) -> Result<GhCommand, &'static str> {
+    if !(1..=MAX_ARGS).contains(&argv.len())
+        || argv.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES
+        || argv.iter().any(|arg| arg.contains('\0'))
+    {
+        return Err("gh arguments exceed relay limits or contain NUL");
+    }
+
     if pr_only
         && let [group, name, args @ ..] = argv
         && (group.as_str(), name.as_str()) == ("pr", "merge")
@@ -69,13 +110,6 @@ pub(crate) fn validate(
 }
 
 fn scope_command(argv: &[String], repo: &RepoSlug, issue: u64) -> Result<GhCommand, &'static str> {
-    if !(1..=MAX_ARGS).contains(&argv.len())
-        || argv.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES
-        || argv.iter().any(|arg| arg.contains('\0'))
-    {
-        return Err("gh arguments exceed relay limits or contain NUL");
-    }
-
     let api = argv[0] == "api";
     let subcommand = if api {
         None
@@ -88,6 +122,7 @@ fn scope_command(argv: &[String], repo: &RepoSlug, issue: u64) -> Result<GhComma
     };
     let ready = subcommand == Some(("pr", "ready"));
     let repo_view = subcommand == Some(("repo", "view"));
+    let landing = subcommand == Some(("pr", "merge")) && !is_plain_disarm(&argv[2..]);
     let arg_start = if api { 1 } else { 2 };
     let mut args = argv[arg_start..].iter().map(String::as_str);
     let mut command = argv[..arg_start].to_vec();
@@ -96,10 +131,10 @@ fn scope_command(argv: &[String], repo: &RepoSlug, issue: u64) -> Result<GhComma
     while let Some(arg) = args.next() {
         if !arg.starts_with('-') {
             let scoped = scoped_selector(arg, repo, subcommand)?;
-            if selector.replace(scoped).is_some() && (api || repo_view || ready) {
+            if selector.replace(scoped).is_some() && (api || repo_view || ready || landing) {
                 return Err("gh command accepts exactly one endpoint or selector");
             }
-            command.push(scoped.to_owned());
+            command.extend((!landing).then(|| scoped.to_owned()));
             continue;
         }
 
@@ -149,9 +184,38 @@ fn scope_command(argv: &[String], repo: &RepoSlug, issue: u64) -> Result<GhComma
         command.extend(["--repo".to_owned(), repo.as_str().to_owned()]);
     }
 
+    let landing = landing
+        .then(|| take_landing(selector, &mut command, repo))
+        .transpose()?;
+
     Ok(GhCommand {
         argv: command,
+        landing,
         ready_selector: selector.filter(|_| ready).map(str::to_owned),
+    })
+}
+
+fn take_landing(
+    selector: Option<&str>,
+    command: &mut Vec<String>,
+    repo: &RepoSlug,
+) -> Result<GhLanding, &'static str> {
+    let pull = selector
+        .and_then(|selector| PrSelector::parse(selector, repo))
+        .ok_or("gh pr merge requires one pull request number, URL or branch")?;
+    let is_head = |arg: &mut String| arg.starts_with("--match-head-commit=");
+    let mut heads = command
+        .extract_if(.., is_head)
+        .map(|arg| validate_commit_sha(arg.split_once('=')?.1))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("--match-head-commit requires a 40-character hexadecimal SHA")?;
+    if heads.len() > 1 {
+        return Err("gh pr merge accepts at most one --match-head-commit");
+    }
+    Ok(GhLanding {
+        pull,
+        expected_head: heads.pop(),
+        deletes_branch: command.iter().any(|arg| arg.starts_with("--delete-branch")),
     })
 }
 
@@ -727,10 +791,82 @@ mod tests {
     }
 
     #[test]
+    fn api_refuses_every_workflow_dispatch_form() {
+        for endpoint in [
+            "repos/acme/app/actions/workflows/ci.yml/dispatches",
+            "repos/ACME/App/actions/workflows/123/dispatches?a=/comments",
+            "https://api.github.com/repos/acme/app/actions/workflows/ci.yml/dispatches",
+            "repos/acme/app/dispatches",
+        ] {
+            for flags in [
+                &["-X", "POST"][..],
+                &["-Xpost"],
+                &["-f", "ref=main"],
+                &["--input", "-"],
+                &["-XGET", "-XPOST"],
+            ] {
+                let args = [&["api"], flags, &[endpoint]].concat();
+                assert!(check(&args).is_err(), "allowed {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn landings_name_one_pull_request_and_at_most_one_valid_head() {
+        const HEAD: &str = "ABCDEF0123456789abcdef0123456789abcdef01";
+        let number = PrSelector::Number;
+        let branch = |name: &str| PrSelector::Branch(name.to_owned());
+        let attached = format!("--match-head-commit={HEAD}");
+        for (selector, pull) in [
+            ("5", number(5)),
+            ("#5", number(5)),
+            ("https://github.com/ACME/app/pull/5?w=1", number(5)),
+            ("feat/5-work", branch("feat/5-work")),
+            ("acme:feat/5-work", branch("feat/5-work")),
+        ] {
+            let lower = Some(HEAD.to_ascii_lowercase());
+            for (head, expected) in [
+                (&[][..], None),
+                (&[attached.as_str()], lower.clone()),
+                (&["--match-head-commit", HEAD], lower),
+            ] {
+                let args = [&["pr", "merge", "--squash", selector][..], head].concat();
+                let command = check(&args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+                assert_eq!(command.argv[2..], ["--squash", "--repo", "acme/app"]);
+                let landing = command.landing.unwrap();
+                assert_eq!(landing.pull, pull);
+                assert_eq!(landing.expected_head, expected);
+            }
+        }
+        for tail in [
+            &["--squash"][..],
+            &["5", "6"],
+            &[""],
+            &["0"],
+            &["#"],
+            &["99999999999999999999"],
+            &["other:feat/5-work"],
+            &["https://github.com/acme/app/issues/5"],
+            &["https://github.com/acme/app/pull/x"],
+            &["5", "--match-head-commit"],
+            &["5", "--match-head-commit="],
+            &["5", "--match-head-commit", "abc"],
+            &["5", &attached, &attached],
+            &["5", &attached, "--match-head-commit", HEAD],
+        ] {
+            let args = [&["pr", "merge"], tail].concat();
+            assert!(check(&args).is_err(), "allowed {args:?}");
+        }
+    }
+
+    #[test]
     fn refuses_unsafe_commands_flags_and_targets() {
         for args in [
             &[][..],
             &["auth", "token"],
+            &["workflow", "run", "ci.yml"],
+            &["workflow", "run", "ci.yml", "--ref", "main", "-f", "a=b"],
+            &["pr", "merge", "5", "-d"],
             &["pr", "status"],
             &["pr", "create", "--template=template.md"],
             &["pr", "create", "-Ttemplate.md"],

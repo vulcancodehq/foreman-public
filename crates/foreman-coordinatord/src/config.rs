@@ -64,6 +64,8 @@ const fn default_max_cycles() -> u32 {
 
 const MAX_CYCLES: u32 = 4;
 
+const MAX_GUIDANCE_PATH_BYTES: usize = 256;
+
 /// `coordinatord.yml`. Unknown keys are refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,10 +125,31 @@ pub struct ExtraRequiredCheck {
     pub name: String,
     pub app_id: u64,
     pub pending_timeout_secs: u64,
-    /// Lets the lane answer a failed performance proof of this check instead of the founder. At
-    /// most one check may set it.
+    /// Lets the lane answer a failed proof of this check instead of the founder. At most one check
+    /// may set it.
+    #[serde(default)]
+    pub cycles: Option<VerificationCycleConfig>,
+    /// Deprecated alias of `cycles` with the format `legacy_prospector_perf_v1`.
     #[serde(default)]
     pub perf_cycles: Option<PerfCycleConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationCycleFormat {
+    ForemanV1,
+    LegacyProspectorPerfV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationCycleConfig {
+    pub format: VerificationCycleFormat,
+    #[serde(default = "default_max_cycles")]
+    pub max_cycles: u32,
+    /// A regular file at the default branch that every drafter and verifier reads.
+    #[serde(default)]
+    pub guidance_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -286,9 +309,10 @@ impl CoordinatorConfig {
                 ));
             }
         }
-        let cycling = self.extra_required_checks.iter();
-        if cycling.filter(|check| check.perf_cycles.is_some()).count() > 1 {
-            return refuse("only one of extra_required_checks may set perf_cycles".into());
+        let checks = self.extra_required_checks.iter();
+        let mut cycling = checks.filter_map(ExtraRequiredCheck::resolved_cycles);
+        if cycling.nth(1).is_some() {
+            return refuse("only one of extra_required_checks may set cycles".into());
         }
         require_http(&self.github_api_url)?;
         if self.notifier.is_some() && self.telegram.is_some() {
@@ -344,7 +368,23 @@ pub(crate) fn require_http(raw: &str) -> CoordResult<Url> {
     Ok(url)
 }
 
+fn is_clean_repo_path(path: &str) -> bool {
+    (1..=MAX_GUIDANCE_PATH_BYTES).contains(&path.len())
+        && path == path.trim()
+        && path.bytes().all(|b| matches!(b, b' '..=b'~') && b != b'\\')
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 impl ExtraRequiredCheck {
+    pub fn resolved_cycles(&self) -> Option<VerificationCycleConfig> {
+        let alias = |perf: PerfCycleConfig| VerificationCycleConfig {
+            format: VerificationCycleFormat::LegacyProspectorPerfV1,
+            max_cycles: perf.max_cycles,
+            guidance_path: None,
+        };
+        self.cycles.clone().or_else(|| self.perf_cycles.map(alias))
+    }
+
     fn validate(&self) -> CoordResult<()> {
         let refuse = |reason: &str| {
             Err(CoordError::Config(format!(
@@ -366,10 +406,18 @@ impl ExtraRequiredCheck {
         if !(1..=MAX_PENDING_TIMEOUT_SECS).contains(&self.pending_timeout_secs) {
             return refuse("pending_timeout_secs must be from 1 to 86400");
         }
-        if let Some(cycles) = &self.perf_cycles
-            && !(1..=MAX_CYCLES).contains(&cycles.max_cycles)
-        {
-            return refuse("perf_cycles.max_cycles must be from 1 to 4");
+        if self.cycles.is_some() && self.perf_cycles.is_some() {
+            return refuse("may set cycles or its alias perf_cycles, not both");
+        }
+        let Some(cycles) = self.resolved_cycles() else {
+            return Ok(());
+        };
+        if !(1..=MAX_CYCLES).contains(&cycles.max_cycles) {
+            return refuse("max_cycles must be from 1 to 4");
+        }
+        let guidance = cycles.guidance_path.as_deref();
+        if !guidance.is_none_or(is_clean_repo_path) {
+            return refuse("guidance_path must be a clean relative path of at most 256 bytes");
         }
         Ok(())
     }
@@ -523,5 +571,52 @@ budgets:
         ] {
             assert!(load(sink).is_err(), "{sink}");
         }
+    }
+
+    fn cycling(entries: &[&str]) -> CoordResult<CoordinatorConfig> {
+        let entry = |(index, cycles): (usize, &&str)| {
+            format!("  - {{ name: c{index}, app_id: 1, pending_timeout_secs: 1, {cycles} }}\n")
+        };
+        let entries: String = entries.iter().enumerate().map(entry).collect();
+        load(&format!("extra_required_checks:\n{entries}"))
+    }
+
+    #[test]
+    fn cycles_have_one_format_and_a_limit() {
+        use VerificationCycleFormat::{ForemanV1, LegacyProspectorPerfV1};
+        let legacy = "cycles: { format: legacy_prospector_perf_v1, max_cycles: 4 }";
+        let v1 = "cycles: { format: foreman_v1 }";
+        let alias = "perf_cycles: { max_cycles: 2 }";
+        for (entry, format, max_cycles) in [
+            (v1, ForemanV1, 3),
+            (legacy, LegacyProspectorPerfV1, 4),
+            (alias, LegacyProspectorPerfV1, 2),
+        ] {
+            let resolved = cycling(&[entry]).unwrap().extra_required_checks[0].resolved_cycles();
+            let resolved = resolved.map(|cycles| (cycles.format, cycles.max_cycles));
+            assert_eq!(resolved, Some((format, max_cycles)), "{entry}");
+        }
+        for refused in [
+            &["cycles: { format: foreman_v1 }, perf_cycles: {}"][..],
+            &[v1, v1],
+            &[v1, alias],
+            &["cycles: { format: other }"],
+            &["cycles: { format: foreman_v1, max_cycles: 5 }"],
+        ] {
+            assert!(cycling(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_guidance_path_is_clean_and_relative() {
+        let longest = "p".repeat(MAX_GUIDANCE_PATH_BYTES);
+        for path in [".github/guidance.md", "a..b/...", &longest] {
+            assert!(is_clean_repo_path(path), "{path}");
+        }
+        let unclean = "|/abs|../escape|a/../b|./rel|a/.|a//b|dir/|a\\b|a\nb|a\0b|a\u{7f}b|é| a|a ";
+        for path in unclean.split('|').chain([format!("{longest}p").as_str()]) {
+            assert!(!is_clean_repo_path(path), "{path:?}");
+        }
+        assert!(cycling(&["cycles: { format: foreman_v1, guidance_path: ../x }"]).is_err());
     }
 }

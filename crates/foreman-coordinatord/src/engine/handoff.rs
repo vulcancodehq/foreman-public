@@ -21,7 +21,7 @@ pub(super) enum Finding {
     Ready,
     /// Something is still running or unknown.
     Pending,
-    /// A performance proof calls for another cycle of the lane.
+    /// A proof calls for another cycle of the lane.
     Cycle,
     /// The cycles of the pull request ended, and their own alert said so.
     CycleHeld(AlertReason),
@@ -54,7 +54,7 @@ impl Finding {
     }
 }
 
-/// An open pull request whose performance proof calls for another cycle.
+/// An open pull request whose proof calls for another cycle.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DueCycle {
     pub(super) issue: u64,
@@ -351,9 +351,10 @@ impl Engine {
         let (mut outcome, mut due) = (Finding::Ready, None);
         for required in &self.config.extra_required_checks {
             let (pr, head, name) = (pull.number, &pull.head.sha, &required.name);
-            let (found, key) = if required.perf_cycles.is_some() {
+            let (found, key) = if let Some(cycles) = required.resolved_cycles() {
                 let base = pull.base.sha.as_deref().unwrap_or_default();
-                let (found, cycle) = self.proof_finding(issue, pull, required).await?;
+                let check = (required, cycles.format);
+                let (found, cycle) = self.proof_finding(issue, pull, check).await?;
                 due = cycle;
                 (
                     found,

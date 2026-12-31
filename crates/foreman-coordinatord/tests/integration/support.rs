@@ -63,6 +63,7 @@ pub enum Launch {
 pub struct Facts {
     pub pr_only: Value,
     pub repo_config: String,
+    pub mirrors_dir: PathBuf,
     pub implementer_model: String,
     pub reviewer: Value,
     pub paused: bool,
@@ -143,6 +144,7 @@ impl Facts {
         Self {
             pr_only: json!({"disable_auto_merge": true, "relay_policy_error": null}),
             repo_config: REPO_CONFIG.into(),
+            mirrors_dir: "/nonexistent".into(),
             implementer_model: "opus".into(),
             reviewer: json!({"status": "ok", "model": "gpt-6.3-astra", "pr_job_allowance": 4}),
             paused: false,
@@ -233,7 +235,7 @@ impl Facts {
     fn foremand(&mut self, op: &str, params: &Value) -> Result<Value, RpcError> {
         Ok(match op {
             "status" => {
-                let mut status = json!({"mirrors_dir": "/nonexistent", "lanes": self.lanes.iter()
+                let mut status = json!({"mirrors_dir": self.mirrors_dir, "lanes": self.lanes.iter()
                     .filter(|lane| lane["state"] == "running")
                     .map(|lane| { let mut lane = lane.clone(); lane["capability_id"] = json!("cap-1"); lane })
                     .collect::<Vec<_>>()});

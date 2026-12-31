@@ -128,7 +128,9 @@ impl JudgeRequest {
             (JudgeRole::Verifier, Some(_)) => VERIFIER_FOLLOWUP_PROMPT,
             (role, _) => role.instructions(),
         };
-        format!("{instructions}\n# Context\n\n{}\n", self.context)
+        let rubric = self.legacy_perf_rubric();
+        let rubric = rubric.map_or_else(String::new, |text| format!("\n{text}\n"));
+        format!("{instructions}{rubric}\n# Context\n\n{}\n", self.context)
     }
 }
 
@@ -284,6 +286,27 @@ pub fn is_unchanged(draft: &str, sha256: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_legacy_cycle_adds_its_benchmark_rubric_except_to_a_resumed_session() {
+        use JudgeRole::{Drafter, Verifier};
+        for (role, session, has_rubric) in [
+            (Drafter, None, true),
+            (Verifier, None, true),
+            (Verifier, Some("s".to_owned()), false),
+        ] {
+            let request = JudgeRequest {
+                role,
+                profile: JudgeProfile::Primary,
+                context: json!({"perf_cycle": {}}),
+                commit: String::new(),
+                resume_session_id: session,
+                on_spawn: Arc::new(|_| Box::pin(async {})),
+            };
+            let is_added = request.prompt().contains("a benchmark found");
+            assert_eq!(is_added, has_rubric, "{role:?}");
+        }
+    }
 
     #[test]
     fn malformed_oversized_or_contradictory_answers_are_refused() {

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use foreman_contract::body::{
     AbsentSection, ForemanBlockProblem, ForemanBlockRead, ForemanLane, heading_matches, headings,
@@ -288,7 +289,7 @@ impl VerifierSession {
     }
 }
 
-/// The open pull request that a performance cycle refines its issue for.
+/// The open pull request that a cycle refines its issue for.
 pub(super) struct CycleScope {
     pub(super) open_pr: OpenPrRefinement,
     /// The base commit that the proof measured.
@@ -558,7 +559,8 @@ struct Subject<'a> {
     pass: &'a Pass,
     issue: &'a Admitted,
     job: &'a Job<'a>,
-    perf_cycle: Option<Value>,
+    cycle: Option<(&'static str, Value)>,
+    guidance_path: Option<String>,
     brief: Value,
     commit: String,
 }
@@ -578,8 +580,11 @@ impl Subject<'_> {
             },
             "brief": self.brief,
         });
-        if let Some(cycle) = &self.perf_cycle {
-            context["perf_cycle"] = cycle.clone();
+        if let Some((key, cycle)) = &self.cycle {
+            context[*key] = cycle.clone();
+        }
+        if let Some(path) = &self.guidance_path {
+            context["guidance_path"] = json!(path);
         }
         context
     }
@@ -985,8 +990,17 @@ impl Engine {
             base_sha: Some(subject.commit.clone()),
             ..Progress::default()
         };
-        let work = (&mut active, &mut progress);
-        match Box::pin(self.draft_and_verify(&subject, work)).await {
+        let judged = match unreadable_guidance(&subject).await {
+            Ok(None) => {
+                Box::pin(self.draft_and_verify(&subject, (&mut active, &mut progress))).await
+            }
+            Ok(Some(hold)) => Ok(hold_draft(&subject, hold, &progress)),
+            Err(error) => {
+                (active.phase, active.pending) = (Some(JudgeRole::Drafter), None);
+                Err(error.into())
+            }
+        };
+        match judged {
             Ok(Outcome::Verified(draft)) => {
                 let payload = serde_json::to_string(&draft)
                     .map_err(|error| CoordError::answer("judge", error))?;
@@ -1033,11 +1047,15 @@ impl Engine {
             let held = self.give_up(issue, (job, Progress::default()), hold);
             return Ok(Err(held.await?));
         };
-        let perf_cycle = match job.cycle {
-            Some(cycle) => Some(self.cycle_context(cycle).await?),
-            None => None,
-        };
-        Ok(Ok(subject((pass, issue, job), brief, perf_cycle)?))
+        let mut subject = subject((pass, issue, job), brief)?;
+        if let Some((_, cycles)) = self.cycling_check() {
+            if let Some(cycle) = job.cycle {
+                let context = self.cycle_context(cycle).await?;
+                subject.cycle = Some((cycles.format.context_key(), context));
+            }
+            subject.guidance_path = cycles.guidance_path;
+        }
+        Ok(Ok(subject))
     }
 
     /// Schedules the next retry, or settles the work if no retry or no wake for one is left.
@@ -1417,7 +1435,6 @@ fn holds_draft(body: &str, draft: &VerifiedDraft) -> bool {
 fn subject<'a>(
     (pass, issue, job): (&'a Pass, &'a Admitted, &'a Job<'a>),
     brief: RefineBriefPayload,
-    perf_cycle: Option<Value>,
 ) -> CoordResult<Subject<'a>> {
     let commit = pass.snapshot.repo.default_sha.clone().unwrap_or_default();
     let is_current = foreman_protocol::is_sha40(&commit)
@@ -1439,10 +1456,36 @@ fn subject<'a>(
         pass,
         issue,
         job,
-        perf_cycle,
+        cycle: None,
+        guidance_path: None,
         brief,
         commit,
     })
+}
+
+/// Why the judges cannot read the guidance at the commit, which has to be a file and no symbolic link.
+async fn unreadable_guidance(subject: &Subject<'_>) -> Result<Option<Hold>, JudgeError> {
+    let Some(path) = &subject.guidance_path else {
+        return Ok(None);
+    };
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["--literal-pathspecs", "--git-dir"])
+        .arg(&subject.pass.source)
+        .args(["ls-tree", "-z", "--full-tree", &subject.commit, "--", path])
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(Duration::from_secs(10), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => output.stdout,
+        failed => return Err(JudgeError::Unavailable(format!("git ls-tree: {failed:?}"))),
+    };
+    let entry = String::from_utf8_lossy(&output);
+    if entry.starts_with("100644 blob ") || entry.starts_with("100755 blob ") {
+        return Ok(None);
+    }
+    let problem = format!("{path} is not a regular file at {}", subject.commit);
+    Ok(Some(
+        Hold::decide(AlertReason::CorruptWork).because(vec![problem]),
+    ))
 }
 
 fn stored_draft(work: &Work) -> Option<VerifiedDraft> {

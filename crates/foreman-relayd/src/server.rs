@@ -452,11 +452,11 @@ impl RelayService {
             gh_allowlist::validate(&parsed.argv, &repo, claims.issue, self.policy.pr_only)
                 .map_err(|error| RpcError::new(ERR_DISALLOWED_OPERATION, error))?;
         let stdin = decode_gh_stdin(parsed.stdin_b64.as_deref())?;
-        let lane_token = self.fetch_lane_token(repo.as_str()).await?;
+        let mut token = self.fetch_lane_token(repo.as_str()).await?;
         let deadline = Instant::now() + Duration::from_secs(GH_EXEC_TIMEOUT_SECS);
         let argv = if let Some(selector) = command.ready_selector {
             let number = self
-                .verify_ready_target(&claims, &selector, &lane_token.token, deadline)
+                .verify_ready_target(&claims, &selector, &token.token, deadline)
                 .await?;
             vec![
                 "pr".to_owned(),
@@ -465,6 +465,11 @@ impl RelayService {
                 "--repo".to_owned(),
                 claims.repo,
             ]
+        } else if let Some(landing) = command.landing {
+            let guarded = self.guard_gh_merge(&repo, landing, command.argv, &token);
+            let (argv, workflow_token) = guarded.await?;
+            token = workflow_token.unwrap_or(token);
+            argv
         } else {
             command.argv
         };
@@ -474,11 +479,11 @@ impl RelayService {
             .ok_or_else(|| map_gh_run_error(GhRunError::TimedOut))?;
         let result = self
             .gh_runner
-            .run(&argv, stdin, &lane_token.token, timeout)
+            .run(&argv, stdin, &token.token, timeout)
             .await
             .map_err(map_gh_run_error)?;
-        let stdout = scrub_bytes(&result.stdout, &lane_token.token);
-        let stderr = scrub_bytes(&result.stderr, &lane_token.token);
+        let stdout = scrub_bytes(&result.stdout, &token.token);
+        let stderr = scrub_bytes(&result.stderr, &token.token);
         if stdout.len() > MAX_GH_OUTPUT_BYTES || stderr.len() > MAX_GH_OUTPUT_BYTES {
             return Err(map_gh_run_error(GhRunError::OutputTooLarge));
         }
@@ -553,7 +558,7 @@ impl RelayService {
         account: LaneAccount,
         params: Value,
     ) -> Result<ScrubbedResponse, RpcError> {
-        let parsed: GraphqlParams = parse_rpc_params(params, "graphql")?;
+        let mut parsed: GraphqlParams = parse_rpc_params(params, "graphql")?;
         validate_repo_slug(&parsed.repo)
             .map_err(|err| RpcError::new(ERR_INVALID_PARAMS, err.to_string()))?;
         let binding = match (parsed.issue, parsed.attempt_id) {
@@ -595,7 +600,7 @@ impl RelayService {
             };
             RpcError::new(code, err.to_string())
         })?;
-        if self.policy.pr_only && validated_gql.arms_auto_merge {
+        if self.policy.pr_only && validated_gql.auto_merge.is_some() {
             tracing::warn!(repo = %claims.repo, "relay refused to arm auto-merge in PR-only mode");
             return Err(RpcError::new(
                 ERR_DISALLOWED_OPERATION,
@@ -603,15 +608,20 @@ impl RelayService {
             ));
         }
 
-        let lane_token = self.fetch_lane_token(&claims.repo).await?;
+        let mut token = self.fetch_lane_token(&claims.repo).await?;
         if let Some(requested_repo_id) = &validated_gql.create_ref_repo_id {
-            let bound_repo_id = self.bound_repo_id(&claims.repo, &lane_token).await?;
+            let bound_repo_id = self.bound_repo_id(&claims.repo, &token).await?;
             if requested_repo_id != &bound_repo_id {
                 return Err(RpcError::new(
                     ERR_DISALLOWED_OPERATION,
                     "createRef repositoryId does not match the lane repository",
                 ));
             }
+        }
+        if let Some(arming) = &validated_gql.auto_merge {
+            let variables = parsed.variables.as_mut();
+            let guarded = self.guard_auto_merge(&claims.repo, arming, variables, &token);
+            token = guarded.await?.unwrap_or(token);
         }
         self.proxy
             .forward_graphql(
@@ -621,7 +631,7 @@ impl RelayService {
                     operation_name: parsed.operation_name.as_deref(),
                     is_mutation: validated_gql.is_mutation,
                 },
-                (&lane_token.token, lane_token.installation_id),
+                (&token.token, token.installation_id),
                 self.limits.max_graphql_response_bytes,
             )
             .await

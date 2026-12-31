@@ -59,6 +59,7 @@ const GH_TEST_TOKEN: &str = "synthetic-installation-exact-token";
 const CREATE_REF_QUERY: &str =
     "mutation CreateBranch($input: CreateRefInput!) { createRef(input: $input) { ref { name } } }";
 
+type GhCall = (Vec<String>, String);
 struct FakeGhRunner<F>(F);
 
 impl<F> GhRunner for FakeGhRunner<F>
@@ -199,6 +200,7 @@ struct TestRelayHarness {
     broker: Arc<FakeBrokerClient>,
     service: Arc<RelayService>,
     mock_github: MockServer,
+    gh_calls: Arc<Mutex<Vec<GhCall>>>,
     shutdown_tx: watch::Sender<bool>,
     server_task: tokio::task::JoinHandle<io::Result<()>>,
 }
@@ -262,6 +264,17 @@ impl TestRelayHarness {
             Arc::new(foreman_github::SystemClock),
             Arc::new(foreman_github::TokioSleeper),
         ));
+        let gh_calls = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::clone(&gh_calls);
+        let gh_runner = FakeGhRunner(move |argv: &[String], _, token: &SecretString| {
+            let token = token.expose_secret().to_owned();
+            calls.lock().unwrap().push((argv.to_vec(), token.clone()));
+            GhOutput {
+                exit_code: 0,
+                stdout: token.clone().into_bytes(),
+                stderr: token.into_bytes(),
+            }
+        });
         let service = Arc::new(
             RelayService::with_limits_and_governor(
                 config,
@@ -270,7 +283,7 @@ impl TestRelayHarness {
                 clock.clone(),
                 (limits, governor),
             )
-            .map(configure)
+            .map(|service| configure(service.with_gh_runner(Arc::new(gh_runner))))
             .unwrap(),
         );
         let server =
@@ -287,9 +300,32 @@ impl TestRelayHarness {
             broker,
             service,
             mock_github,
+            gh_calls,
             shutdown_tx,
             server_task,
         }
+    }
+
+    fn take_gh_calls(&self) -> Vec<GhCall> {
+        std::mem::take(&mut *self.gh_calls.lock().unwrap())
+    }
+
+    fn workflow_token_fetch_count(&self) -> usize {
+        self.broker.workflow_token_fetches.load(Ordering::SeqCst)
+    }
+
+    /// The bearer token and input of each mutation that a lane sent and the relay forwarded.
+    async fn forwarded_mutations(&self) -> Vec<(String, Value)> {
+        let requests = self.mock_github.received_requests().await.unwrap();
+        let forwarded = requests.iter().filter_map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).ok()?;
+            let token = request.headers["authorization"].to_str().unwrap();
+            let token = token.strip_prefix("Bearer ").unwrap().to_owned();
+            body["operationName"]
+                .is_null()
+                .then(|| (token, body["variables"]["input"].clone()))
+        });
+        forwarded.collect()
     }
 
     fn mint_primary(&self, issue: u64) -> String {
@@ -772,31 +808,16 @@ async fn rejects_disallowed_graphql_operations_fail_closed() {
 
 #[tokio::test]
 async fn pr_only_relay_advertises_its_policy_and_forwards_no_merge_or_arming_request() {
-    const ENABLE: &str = "mutation { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }";
     const DISABLE: &str = "mutation { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }";
+    let input = json!({ "input": { "pullRequestId": "PR_2" } });
     for pr_only in [false, true] {
-        let gh_calls = Arc::new(Mutex::new(Vec::new()));
-        let runner = {
-            let calls = Arc::clone(&gh_calls);
-            FakeGhRunner(move |argv: &[String], _, _: &SecretString| {
-                calls.lock().unwrap().push(argv.to_vec());
-                GhOutput {
-                    exit_code: 0,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                }
-            })
-        };
         let harness =
             TestRelayHarness::start_service(RelayServerLimits::default(), true, |service| {
-                service
-                    .with_pr_only(pr_only)
-                    .with_gh_runner(Arc::new(runner))
+                service.with_pr_only(pr_only)
             })
             .await;
-        Mock::given(method("POST"))
-            .and(path("/graphql"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {} })))
+        Mock::given(wiremock::matchers::any())
+            .respond_with(landing_upstream)
             .mount(&harness.mock_github)
             .await;
         let cap = harness.mint_primary(55);
@@ -813,24 +834,24 @@ async fn pr_only_relay_advertises_its_policy_and_forwards_no_merge_or_arming_req
             .await;
         assert_eq!(lane.error().unwrap().code, ERR_FORBIDDEN);
 
-        let armed = harness.graphql(&cap, ENABLE, Value::Null).await;
+        let armed = harness.graphql(&cap, ARM, input.clone()).await;
         assert_eq!(armed.is_ok(), !pr_only);
         for smuggled in [
-            "mutation { ok: enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
-            "mutation { a: disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } b: enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
-            "mutation A { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } } mutation B { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
-            "mutation { ...F } fragment F on Mutation { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
+            "mutation { ok: enablePullRequestAutoMerge(input: $input) { clientMutationId } }",
+            "mutation { a: disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } b: enablePullRequestAutoMerge(input: $input) { clientMutationId } }",
+            "mutation A { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } } mutation B { enablePullRequestAutoMerge(input: $input) { clientMutationId } }",
+            "mutation { ...F } fragment F on Mutation { enablePullRequestAutoMerge(input: $input) { clientMutationId } }",
             "mutation { mergePullRequest(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
         ] {
-            let refused = harness.graphql(&cap, smuggled, Value::Null).await;
+            let refused = harness.graphql(&cap, smuggled, input.clone()).await;
             assert_eq!(
                 refused.error().unwrap().code,
                 ERR_DISALLOWED_OPERATION,
                 "{smuggled}"
             );
         }
-        let batched = "mutation { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }";
-        let batched = harness.graphql(&cap, batched, Value::Null).await;
+        let batched = "mutation { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } enablePullRequestAutoMerge(input: $input) { clientMutationId } }";
+        let batched = harness.graphql(&cap, batched, input.clone()).await;
         assert_eq!(batched.is_ok(), !pr_only);
         assert!(harness.graphql(&cap, DISABLE, Value::Null).await.is_ok());
 
@@ -839,14 +860,14 @@ async fn pr_only_relay_advertises_its_policy_and_forwards_no_merge_or_arming_req
             harness.call_as(UID_LANE_PRIMARY, "relay.gh", params).await
         };
         for args in [
-            &["pr", "merge", "5", "--auto", "--squash"][..],
-            &["pr", "merge", "5", "--squash"],
-            &["pr", "merge", "5", "--disable-auto", "--squash"],
-            &["pr", "merge", "5", "--disable-auto=false"],
+            &["pr", "merge", "2", "--auto", "--squash"][..],
+            &["pr", "merge", "2", "--squash"],
+            &["pr", "merge", "2", "--disable-auto", "--squash"],
+            &["pr", "merge", "2", "--disable-auto=false"],
         ] {
             assert_eq!(gh(args).await.is_ok(), !pr_only, "{args:?}");
         }
-        assert!(gh(&["pr", "merge", "5", "--disable-auto"]).await.is_ok());
+        assert!(gh(&["pr", "merge", "2", "--disable-auto"]).await.is_ok());
 
         let requests = harness.mock_github.received_requests().await.unwrap();
         let armed = requests
@@ -856,9 +877,9 @@ async fn pr_only_relay_advertises_its_policy_and_forwards_no_merge_or_arming_req
             })
             .count();
         assert_eq!(armed, if pr_only { 0 } else { 2 });
-        let ran = std::mem::take(&mut *gh_calls.lock().unwrap());
+        let ran = harness.take_gh_calls();
         assert_eq!(ran.len(), if pr_only { 1 } else { 5 });
-        assert!(ran.last().unwrap().contains(&"--disable-auto".to_owned()));
+        assert!(ran.last().unwrap().0.contains(&"--disable-auto".to_owned()));
         harness.stop().await;
     }
 }
@@ -2103,7 +2124,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
             &protected,
         ),
         Ok(ValidatedGraphqlRequest {
-            arms_auto_merge: false,
+            auto_merge: None,
             is_mutation: false,
             create_ref_repo_id: None,
         }),
@@ -2134,7 +2155,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
             &protected,
         ),
         Ok(ValidatedGraphqlRequest {
-            arms_auto_merge: false,
+            auto_merge: None,
             is_mutation: false,
             create_ref_repo_id: None,
         }),
@@ -2775,8 +2796,38 @@ fn landing_upstream(request: &wiremock::Request) -> ResponseTemplate {
             "mergePullRequest": { "pullRequest": merged },
         } }));
     }
+    if body["operationName"].is_null() {
+        let leak = authorization.to_str().unwrap();
+        return reply(json!({ "data": {}, "errors": [{ "message": leak }] }));
+    }
     assert_eq!(authorization, &format!("Bearer {UPSTREAM_TOKEN}"));
+    if body["operationName"] == "RelayPullRequestById" {
+        let id = variables["id"].as_str().unwrap();
+        let (kind, number) = id.split_once('_').unwrap();
+        let repository = match kind {
+            "OTHER" => json!({ "nameWithOwner": "vulcancodehq/other" }),
+            "BARE" => Value::Null,
+            _ => json!({ "nameWithOwner": BOUND_REPO.to_uppercase() }),
+        };
+        let node = json!({
+            "__typename": if kind == "I" { "Issue" } else { "PullRequest" },
+            "number": number.parse::<u64>().ok(), "repository": repository,
+        });
+        return reply(json!({ "data": { "node": node } }));
+    }
+    if body["operationName"] == "RelayPullRequestByBranch" {
+        let pull = |fork: bool| json!({ "number": TIER1_PR, "isCrossRepository": fork });
+        let nodes = match variables["branch"].as_str().unwrap() {
+            "feat/55-one" => json!([pull(false)]),
+            "feat/55-zero" => json!([{ "number": 0, "isCrossRepository": false }]),
+            "feat/55-fork" => json!([pull(true)]),
+            "feat/55-two" => json!([pull(false), pull(false)]),
+            _ => json!([]),
+        };
+        return reply(json!({ "data": { "repository": { "pullRequests": { "nodes": nodes } } } }));
+    }
     let number = variables["number"].as_u64().unwrap();
+    assert!(number > 0);
     let reads_files = !variables["head"].is_null();
     let file = |text: &str| {
         let object = json!({ "text": text, "isTruncated": false, "byteSize": text.len() });
@@ -2955,4 +3006,143 @@ async fn founder_workflow_operations_refuse_lanes_invalid_targets_stale_heads_an
     }
     harness.stop().await;
     pr_only.stop().await;
+}
+
+const ARM: &str = "mutation($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { clientMutationId } }";
+const HELD_PRS: [u64; 10] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+
+#[tokio::test]
+async fn lane_arming_is_pinned_to_the_classified_head_and_refused_unless_proven_safe() {
+    let harness = landing_harness(true, false).await;
+    let cap = harness.mint_primary(55);
+    for (id, head, token) in [
+        ("PR_1", None, WORKFLOW_TOKEN),
+        ("PR_1", Some(json!(LANE_TIP)), WORKFLOW_TOKEN),
+        ("PR_2", Some(Value::Null), UPSTREAM_TOKEN),
+        ("PR_2", Some(json!(LANE_TIP)), UPSTREAM_TOKEN),
+    ] {
+        let mut input = json!({ "pullRequestId": id, "mergeMethod": "SQUASH" });
+        if let Some(head) = head {
+            input["expectedHeadOid"] = head;
+        }
+        let armed = harness.graphql(&cap, ARM, json!({ "input": input })).await;
+        assert!(!armed.result().unwrap().to_string().contains(token), "{id}");
+        input["expectedHeadOid"] = json!(LANE_TIP);
+        let forwarded = harness.forwarded_mutations().await;
+        assert_eq!(forwarded.last().unwrap(), &(token.to_owned(), input));
+    }
+
+    const INLINE: &str = "mutation { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_2\" }) { clientMutationId } }";
+    const TWICE: &str = "mutation($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { clientMutationId } enablePullRequestAutoMerge(input: $input) { clientMutationId } }";
+    const BATCHED: &str = "mutation($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { clientMutationId } addComment(input: { subjectId: \"PR_1\", body: \"x\" }) { clientMutationId } }";
+    let id = |id: &str| json!({ "pullRequestId": id });
+    let head = |id: &str, head: Value| json!({ "pullRequestId": id, "expectedHeadOid": head });
+    let mut refusals = vec![
+        (INLINE, id("PR_2")),
+        (TWICE, id("PR_2")),
+        (BATCHED, id("PR_1")),
+        (ARM, Value::Null),
+        (ARM, id(" ")),
+        (ARM, json!({ "pullRequestId": 2 })),
+        (ARM, id("OTHER_2")),
+        (ARM, id("BARE_2")),
+        (ARM, id("I_2")),
+        (ARM, id("PR_x")),
+        (ARM, id("PR_0")),
+        (ARM, head("PR_1", json!(DEFAULT_TIP))),
+        (ARM, head("PR_2", json!(DEFAULT_TIP))),
+        (ARM, head("PR_2", json!("abc"))),
+        (ARM, head("PR_2", json!(7))),
+    ];
+    refusals.extend(HELD_PRS.map(|number| (ARM, id(&format!("PR_{number}")))));
+    for (query, input) in refusals {
+        let refused = harness
+            .graphql(&cap, query, json!({ "input": input }))
+            .await;
+        let error = refused.error().unwrap_or_else(|| panic!("{query} {input}"));
+        assert_eq!(error.code, ERR_DISALLOWED_OPERATION, "{query} {input}");
+    }
+    assert_eq!(harness.forwarded_mutations().await.len(), 4);
+    assert_eq!(harness.workflow_token_fetch_count(), 2);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn lane_gh_merge_is_pinned_to_the_classified_head_and_refused_unless_proven_safe() {
+    let harness = landing_harness(true, false).await;
+    let cap = harness.mint_primary(55);
+    let merge = async |harness: &TestRelayHarness, tail: &[&str]| {
+        let argv = [&["pr", "merge"], tail].concat();
+        let params = json!({ "capability": cap, "repo": BOUND_REPO, "argv": argv });
+        harness.call_as(UID_LANE_PRIMARY, "relay.gh", params).await
+    };
+    let url = format!("https://github.com/{BOUND_REPO}/pull/1");
+    let attached = format!("--match-head-commit={LANE_TIP}");
+    for (tail, number, token) in [
+        (&["1", "--squash"][..], "1", WORKFLOW_TOKEN),
+        (&["--squash", "#1"], "1", WORKFLOW_TOKEN),
+        (&[&url, "--squash"], "1", WORKFLOW_TOKEN),
+        (&["feat/55-one", "--squash"], "1", WORKFLOW_TOKEN),
+        (&["1", "--squash", &attached], "1", WORKFLOW_TOKEN),
+        (&["2", "--squash", &attached], "2", UPSTREAM_TOKEN),
+        (
+            &["2", "--match-head-commit", LANE_TIP, "--squash"],
+            "2",
+            UPSTREAM_TOKEN,
+        ),
+    ] {
+        let response = merge(&harness, tail).await;
+        let result = response.result().unwrap();
+        for stream in ["stdout_b64", "stderr_b64"] {
+            let output = BASE64_STD.decode(result[stream].as_str().unwrap()).unwrap();
+            assert!(!String::from_utf8(output).unwrap().contains(token));
+        }
+        let argv = format!("pr merge {number} --squash --repo {BOUND_REPO} {attached}");
+        let argv = argv.split(' ').map(str::to_owned).collect();
+        assert_eq!(harness.take_gh_calls(), [(argv, token.to_owned())]);
+    }
+    for tail in [&["2", "--delete-branch"], &["5", "--disable-auto"]] {
+        assert!(merge(&harness, tail).await.is_ok());
+    }
+    let calls = harness.take_gh_calls();
+    assert!(calls.iter().all(|(_, token)| token == UPSTREAM_TOKEN));
+    assert_eq!(calls[1].0[2..4], ["5", "--disable-auto"]);
+    assert_eq!(harness.workflow_token_fetch_count(), 5);
+
+    let held = HELD_PRS.map(|number| number.to_string());
+    let mut refusals: Vec<Vec<&str>> = held.iter().map(|pr| vec![pr.as_str()]).collect();
+    refusals.extend([
+        vec!["1", "--delete-branch"],
+        vec!["1", "--delete-branch=true"],
+        vec!["1", "--match-head-commit", DEFAULT_TIP],
+        vec!["2", "--match-head-commit", DEFAULT_TIP],
+        vec!["feat/55-fork"],
+        vec!["feat/55-zero"],
+        vec!["feat/55-two"],
+        vec!["feat/55-none"],
+        vec!["5", "--disable-auto=false"],
+        vec![],
+    ]);
+    let disabled = landing_harness(false, false).await;
+    let pr_only = landing_harness(true, true).await;
+    let refusals = refusals.iter().map(|tail| (&harness, tail.as_slice()));
+    for (relay, tail) in refusals.chain([(&disabled, &["1"][..]), (&pr_only, &["1"])]) {
+        let refused = merge(relay, &[tail, &["--squash"]].concat()).await;
+        let error = refused.error().unwrap_or_else(|| panic!("{tail:?}"));
+        assert_eq!(error.code, ERR_DISALLOWED_OPERATION, "{tail:?}");
+        assert!(relay.take_gh_calls().is_empty(), "{tail:?}");
+    }
+    assert_eq!(harness.workflow_token_fetch_count(), 5);
+    assert!(merge(&disabled, &["2", "--squash"]).await.is_ok());
+    let arm = json!({ "input": { "pullRequestId": "PR_1" } });
+    for relay in [&disabled, &pr_only] {
+        let refused = relay.graphql(&cap, ARM, arm.clone()).await;
+        assert_eq!(refused.error().unwrap().code, ERR_DISALLOWED_OPERATION);
+        assert!(relay.forwarded_mutations().await.is_empty());
+        assert_eq!(relay.workflow_token_fetch_count(), 0);
+    }
+    assert_eq!(pr_only.broker.token_fetch_count(), 0);
+    for relay in [harness, disabled, pr_only] {
+        relay.stop().await;
+    }
 }

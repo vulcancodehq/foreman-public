@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
+import examples from "../contract/examples/output-formats.json" with { type: "json" };
 import { jsonRecord } from "../scripts/distribution/json.ts";
 import { planEnvironment } from "../scripts/macos-e2e/drivers/implement-lane.ts";
 import {
@@ -100,6 +101,54 @@ test("an authority decision is judged by the v2 schema", () => {
     );
 });
 
+test("authority show is judged by its v2 schema, with or without a repository", () => {
+  const guard = new SchemaGuard();
+  const args = ["authority", "show"];
+  const shown = examples.commands["v2-authority-show"];
+  const { repo: _, ...everywhere } = shown;
+  for (const output of [shown, everywhere])
+    assert.deepEqual(guard.parse(args, JSON.stringify(output)), output);
+  const { revision: _revision, ...unversioned } = shown;
+  const [role] = shown.roles;
+  for (const [output, rule] of [
+    [unversioned, "/required"],
+    [{ ...shown, ghp_private: 1 }, "/additionalProperties"],
+    [{ ...shown, repo: null }, "/type"],
+    [{ ...shown, roles: [{ ...role, role: "owner" }] }, "/enum"],
+    [{ ...shown, grants: [{}] }, "/required"],
+  ] as const)
+    assert.throws(
+      () => guard.parse(args, JSON.stringify(output)),
+      refusal("authority show breaks #/$defs/v2-authority-show", rule),
+    );
+});
+
+test("status may report the settings of a restricted host", () => {
+  const guard = new SchemaGuard();
+  const status = {
+    ...examples.commands["v2-status"],
+    disable_auto_merge: true,
+    relay_policy_error: null,
+    disable_visual_qa: true,
+    visual_qa_required_by: ["acme/app"],
+  };
+  for (const output of [status, { ...status, relay_policy_error: "down" }])
+    assert.deepEqual(guard.parse(["status"], JSON.stringify(output)), output);
+  for (const malformed of [
+    { disable_auto_merge: "yes" },
+    { relay_policy_error: false },
+    { disable_visual_qa: null },
+    { visual_qa_required_by: "acme/app" },
+    { visual_qa_required_by: [1] },
+  ])
+    assert.throws(
+      () =>
+        guard.parse(["status"], JSON.stringify({ ...status, ...malformed })),
+      refusal("status breaks #/$defs/v2-status", "/type"),
+      JSON.stringify(malformed),
+    );
+});
+
 test("a command is named by its subcommand, whatever flags surround it", () => {
   for (const [args, key] of [
     ["--json --socket /tmp/x status", "status"],
@@ -115,15 +164,12 @@ test("a command is named by its subcommand, whatever flags surround it", () => {
 test("commands without a schema are listed apart and never refused", () => {
   const guard = new SchemaGuard();
   const commands =
-    "logs lane a,config --explain,activity,telemetry export,authority show,logs";
+    "logs lane a,config --explain,activity,telemetry export,logs";
   for (const command of commands.split(","))
     guard.parse(command.split(" "), '{"anything":true}');
   guard.parse(["lanes"], JSON.stringify(LANES));
   const unmapped = [...guard.unmapped].join();
-  assert.equal(
-    unmapped,
-    "logs,config,activity,telemetry export,authority show",
-  );
+  assert.equal(unmapped, "logs,config,activity,telemetry export");
 });
 
 test("only the output of a command that succeeded is judged", async () => {

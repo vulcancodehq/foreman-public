@@ -140,13 +140,14 @@ export class PullRequests {
       updatedAt: createdAt,
     };
     this.#pulls.set(number, pull);
-    await this.#publishHead(pull);
-    await this.#announce("opened", pull, author);
+    await this.#publishHead(number, headSha);
+    const merge = await this.mergeState(pull);
+    this.#announce(["opened", merge], pull, author);
 
     return pull;
   }
 
-  async #publishHead({ number, headSha }: Pull): Promise<void> {
+  async #publishHead(number: number, headSha: string): Promise<void> {
     const { git } = this.#deps;
     const ref = `refs/pull/${String(number)}/head`;
     await git.updateRef(ref, headSha, await git.resolve(ref));
@@ -157,24 +158,19 @@ export class PullRequests {
     const { base, state = pull.state, ...fields } = patch;
     if (pull.mergedAt !== null && state === "open")
       throw new HttpError(422, "A merged pull request cannot be reopened");
-    Object.assign(pull, fields);
-    const changes =
+    const rebased =
       base === undefined
-        ? undefined
-        : { base: { ref: { from: pull.baseRef } } };
-    if (base !== undefined) {
-      pull.baseSha = await this.#tip(base);
-      pull.baseRef = base;
-    }
-    if (state !== pull.state) {
-      pull.state = state;
-      if (state === "closed") this.#disarm(pull, actor);
-      await this.#announce(
-        state === "closed" ? "closed" : "reopened",
-        pull,
-        actor,
-      );
-    } else await this.#announce("edited", pull, actor, { changes });
+        ? {}
+        : { baseSha: await this.#tip(base), baseRef: base };
+    const next = { ...fields, ...rebased, state };
+    const merge = await this.mergeState({ ...pull, ...next });
+    const transition = state === "closed" ? "closed" : "reopened";
+    const action = state === pull.state ? "edited" : transition;
+    const changes = { base: { ref: { from: pull.baseRef } } };
+    const extra = action === "edited" && base !== undefined ? { changes } : {};
+    Object.assign(pull, next);
+    if (action === "closed") this.#disarm(pull, actor);
+    this.#announce([action, merge], pull, actor, extra);
     await this.settle();
 
     return pull;
@@ -184,11 +180,12 @@ export class PullRequests {
   async headMoved(branch: string, after: string, actor: Actor): Promise<void> {
     for (const pull of this.all()) {
       if (pull.state !== "open" || pull.headRef !== branch) continue;
-      const before = pull.headSha;
-      pull.headSha = after;
-      pull.baseSha = await this.#tip(pull.baseRef);
-      await this.#publishHead(pull);
-      await this.#announce("synchronize", pull, actor, { before, after });
+      const extra = { before: pull.headSha, after };
+      const next = { headSha: after, baseSha: await this.#tip(pull.baseRef) };
+      await this.#publishHead(pull.number, after);
+      const merge = await this.mergeState({ ...pull, ...next });
+      Object.assign(pull, next);
+      this.#announce(["synchronize", merge], pull, actor, extra);
     }
   }
 
@@ -213,7 +210,9 @@ export class PullRequests {
       commitId,
       submittedAt,
     };
-    pull.reviews.push(review);
+    const reviews = [...pull.reviews, review];
+    const merge = await this.mergeState({ ...pull, reviews });
+    pull.reviews = reviews;
     for (const comment of comments)
       pull.reviewComments.push({
         ...comment,
@@ -222,7 +221,7 @@ export class PullRequests {
         createdAt: submittedAt,
         reviewId: review.id,
       });
-    await this.#announceReview("submitted", pull, review);
+    this.#announceReview(["submitted", merge], pull, review);
     await this.settle();
 
     return review;
@@ -236,9 +235,13 @@ export class PullRequests {
     const pull = this.get(number);
     const review = pull.reviews.find((entry) => entry.id === id);
     if (!review || review.author !== actor) throw notFound();
+    const reviews = pull.reviews.map((entry) =>
+      entry === review ? { ...entry, ...change } : entry,
+    );
+    const merge = await this.mergeState({ ...pull, reviews });
     Object.assign(review, change);
     const action = change.state === "DISMISSED" ? "dismissed" : "edited";
-    await this.#announceReview(action, pull, review);
+    this.#announceReview([action, merge], pull, review);
 
     return review;
   }
@@ -324,10 +327,10 @@ export class PullRequests {
     actor: Actor,
   ): Promise<Pull> {
     this.#assertHead(pull, expectedHead);
-    const { status } = await this.mergeState(pull);
-    if (status !== "BLOCKED")
+    const merge = await this.mergeState(pull);
+    if (merge.status !== "BLOCKED")
       throw new Unprocessable(
-        `Pull request Pull request is in ${status.toLowerCase()} status`,
+        `Pull request Pull request is in ${merge.status.toLowerCase()} status`,
       );
     const enabledAt = this.#deps.sequence.timestamp();
     pull.autoMerge = { enabledBy: actor, enabledAt };
@@ -336,7 +339,7 @@ export class PullRequests {
       actor,
       createdAt: enabledAt,
     });
-    await this.#announce("auto_merge_enabled", pull, actor);
+    this.#announce(["auto_merge_enabled", merge], pull, actor);
 
     return pull;
   }
@@ -354,9 +357,10 @@ export class PullRequests {
   }
 
   async disableAutoMerge(pull: Pull, actor: Actor): Promise<Pull> {
+    const merge = await this.mergeState(pull);
     if (!this.#disarm(pull, actor))
       throw new Unprocessable("Can't disable auto-merge for this pull request");
-    await this.#announce("auto_merge_disabled", pull, actor);
+    this.#announce(["auto_merge_disabled", merge], pull, actor);
 
     return pull;
   }
@@ -385,7 +389,7 @@ export class PullRequests {
     pull.mergedAt = sequence.timestamp();
     pull.mergeSha = after;
     pull.autoMerge = null;
-    await this.#announce("closed", pull, actor);
+    this.#announce(["closed", UNKNOWN_MERGE], pull, actor);
     emit(pushEvent(repo, { ref: refOf(pull.baseRef), before, after }, actor));
     for (const number of closingReferences(pull.body))
       if (issues.find(number)?.state === "open")
@@ -402,40 +406,38 @@ export class PullRequests {
     }
   }
 
-  async #announce(
-    action: string,
+  #announce(
+    [action, merge]: readonly [string, MergeState],
     pull: Pull,
     ...[sender, extra = {}]: [Actor, Record<string, unknown>?]
-  ): Promise<void> {
+  ): void {
     pull.updatedAt = this.#deps.sequence.timestamp();
-    const state = await this.mergeState(pull);
     this.#deps.emit({
       event: "pull_request",
       action,
       sender,
       fields: {
         number: pull.number,
-        pull_request: pullJson(this.#deps.repo, pull, state),
+        pull_request: pullJson(this.#deps.repo, pull, merge),
         ...extra,
       },
     });
   }
 
-  async #announceReview(
-    action: string,
+  #announceReview(
+    [action, merge]: readonly [string, MergeState],
     pull: Pull,
     review: Review,
-  ): Promise<void> {
+  ): void {
     const { repo, sequence, emit } = this.#deps;
     pull.updatedAt = sequence.timestamp();
-    const state = await this.mergeState(pull);
     emit({
       event: "pull_request_review",
       action,
       sender: review.author,
       fields: {
         review: reviewJson(repo, pull, review),
-        pull_request: pullJson(repo, pull, state),
+        pull_request: pullJson(repo, pull, merge),
       },
     });
   }

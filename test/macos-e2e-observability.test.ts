@@ -42,12 +42,15 @@ const fields = (pairs: string): Fields =>
     }),
   );
 
-const metadata = (own: string): Fields => ({
-  ...fields(
-    `schema_version=1 pr=7 harness=claude model=custom effort= capture_status=complete ended_at_ms= duration_ms= bytes_dropped=0 ${own}`,
-  ),
+const summary = (own: string): Fields => ({
+  ...fields(`schema_version=1 ${own}`),
   repo: `repo-${sha256(FIXTURE_REPO).slice(0, 12)}`,
 });
+
+const metadata = (own: string): Fields =>
+  summary(
+    `pr=7 harness=claude model=custom effort= capture_status=complete ended_at_ms= duration_ms= bytes_dropped=0 ${own}`,
+  );
 
 const HEAD = `head_sha=${"a".repeat(40)} error_code= transcript_bytes=10`;
 const UNLINKED = "corr_issue= corr_attempt_id= corr_source=";
@@ -80,13 +83,21 @@ const telemetryRecords = () => ({
     phases_ms: fields("provision_ms=1 spawn_ms= first_observed_pr_ms="),
   },
   refine: {
-    ...fields(
-      `schema_version=1 kind=refine_attempt issue=6 attempt_id=${ID} outcome=refused_gaps failure_code=draft_gaps started_at_ms=1000 ended_at_ms=1030 duration_ms=30 gap_count=1 warning_count=0`,
+    ...summary(
+      `kind=refine_attempt issue=6 attempt_id=${ID} outcome=refused_gaps failure_code=draft_gaps started_at_ms=1000 ended_at_ms=1030 duration_ms=30 gap_count=1 warning_count=0`,
     ),
-    repo: `repo-${sha256(FIXTURE_REPO).slice(0, 12)}`,
     dry_run: true,
     phases_ms: fields("preview_ms=30 apply_ms="),
   },
+  closure: {
+    ...summary(
+      `kind=closure_review review_id=${ID} source_issue=5 source_kind=epic reviewed_leaves=3 product_gaps=1 production_items=0 created_at_ms=900`,
+    ),
+    has_rfc: true,
+  },
+  followup: summary(
+    "kind=closure_followup source_issue=5 followup_issue=8 wave=1 resolution=created gap_kind=intent_gap leaked_stage=pair_reviewer created_at_ms=800",
+  ),
 });
 
 const ROW = '{"text":"synthetic"}\n';
@@ -135,6 +146,7 @@ const open: Damage = (path) => {
 const PRIVATE = "the directory is 0700 and each of its files 0600";
 const SENSITIVE = "the manifest declares a sensitive schema 1 bundle";
 const LISTED = "the manifest names the pull request and every file";
+const SCRUBBED = "no capability or token is present";
 const VALID = "each expected file holds valid records";
 
 /** Contents of an array file and of a file with one record per line that hold no valid records. */
@@ -158,11 +170,7 @@ const BUNDLE_DEFECTS: readonly (readonly [string, string, Damage])[] = [
   ...Object.entries(CORRUPT).flatMap(([path, contents]) =>
     contents.map((content) => [VALID, path, write(content)] as const),
   ),
-  [
-    "no capability or token is present",
-    "qa/a.jsonl",
-    write(`{"text":"${CAPABILITY}"}\n`),
-  ],
+  [SCRUBBED, "qa/a.jsonl", write(`{"text":"${CAPABILITY}"}\n`)],
 ];
 
 const broken = (rules: Rules) =>
@@ -172,7 +180,6 @@ const DOCUMENTED = "every record holds exactly its documented metadata";
 const ORDERED = "the records are ordered newest first";
 const ROUTED = "every routed lane names its model only as custom";
 const PSEUDONYM = "each repository appears only as its pseudonym";
-const SCRUBBED = "no capability or token is present";
 
 const judge = (...records: object[]) => {
   const lines = records.map((record) => `${JSON.stringify(record)}\n`);
@@ -181,10 +188,11 @@ const judge = (...records: object[]) => {
 };
 
 test("a telemetry export breaks the rule that its defect concerns", () => {
-  const { qa, review, lane, refine } = telemetryRecords();
+  const { qa, review, lane, refine, closure, followup } = telemetryRecords();
   assert.deepEqual(judge(qa, review, lane), []);
-  assert.deepEqual(judge(qa, review, lane, refine), []);
+  assert.deepEqual(judge(qa, review, lane, refine, closure, followup), []);
   assert.deepEqual(judge(refine, qa, review, lane), [ORDERED]);
+  assert.deepEqual(judge(qa, review, lane, followup, closure), [ORDERED]);
   for (const [change, rules] of [
     [{ schema_version: 2 }, ["every record has schema version 1"]],
     [{ started_at_ms: 2_001 }, [ORDERED]],
@@ -219,9 +227,8 @@ test("a telemetry export breaks the rule that its defect concerns", () => {
     assert.deepEqual(found, rules, JSON.stringify(change));
   }
   assert.deepEqual(judge(lane, qa, review), [ORDERED]);
-  assert.deepEqual(judge(qa, { ...review, admitted_at_ms: 3_001 }, lane), [
-    ORDERED,
-  ]);
+  const early = { ...review, admitted_at_ms: 3_001 };
+  assert.deepEqual(judge(qa, early, lane), [ORDERED]);
   assert.match(judge(qa, review).join(), /^lanes, [\w ]+ all present$/);
   for (const content of ["", "not json\n"])
     assert.notDeepEqual(broken(telemetryRules(content, [])), [], content);
@@ -244,13 +251,17 @@ test("a secondary reviewer is numbered from 1 to 2^60", () => {
 });
 
 /** The fields that `crates/foreman-protocol/src/telemetry.rs` never leaves empty. */
-const ALWAYS_SET = {
+const ALWAYS_SET: Readonly<Record<string, string>> = {
   qa: "schema_version kind repo assessment_id target_kind status screens_total screens_passed screens_failed vision_invoked started_at_ms capture_status",
   review:
     "schema_version kind repo pr job_id reviewer_id job_kind scope round state discussion_exchanges capture_status findings_by_severity.low findings_by_severity.medium findings_by_severity.high findings_by_severity.blocker resolutions_by_disposition.fix resolutions_by_disposition.discuss resolutions_by_disposition.withdrawn resolutions_by_disposition.maintained resolutions_by_disposition.resolved verifier_decisions.kept verifier_decisions.rejected verifier_decisions.duplicate",
   lane: "schema_version kind repo issue attempt_id attempt_num generation route account harness started_at_ms phases_ms current_lane_state capture_status",
   refine:
     "schema_version kind repo issue attempt_id dry_run outcome started_at_ms ended_at_ms duration_ms phases_ms phases_ms.preview_ms gap_count warning_count",
+  closure:
+    "schema_version kind repo review_id source_issue source_kind reviewed_leaves has_rfc product_gaps production_items created_at_ms",
+  followup:
+    "schema_version kind repo source_issue followup_issue wave resolution gap_kind leaked_stage created_at_ms",
 };
 
 /** Every field of a record by its path, with a copy of the record that holds another value there. */
@@ -267,24 +278,21 @@ const variantsOf = (record: Fields) =>
   ]);
 
 test("each telemetry field accepts only values of its own type", () => {
-  const records = telemetryRecords();
+  const records: Readonly<Record<string, Fields>> = telemetryRecords();
 
-  const isDocumented = (record: object) =>
-    !broken(telemetryRules(`${JSON.stringify(record)}\n`, [])).includes(
-      DOCUMENTED,
-    );
+  const isDocumented = (record: object) => !judge(record).includes(DOCUMENTED);
 
-  for (const kind of ["qa", "review", "lane", "refine"] as const) {
-    const required = new Set(ALWAYS_SET[kind].split(" "));
-    assert.ok(isDocumented(records[kind]), kind);
-    for (const { field, set } of variantsOf(records[kind])) {
+  for (const [kind, record] of Object.entries(records)) {
+    const required = new Set(ALWAYS_SET[kind]?.split(" "));
+    for (const { field, set } of variantsOf(record)) {
       const name = `${kind} ${field}`;
       assert.equal(isDocumented(set(null)), !required.has(field), name);
       assert.ok(!isDocumented(set(undefined)), `${name} is missing`);
       const words = ["", "Some_Word", "a b", "arbitrary"];
       const wrong = [true, -1, 1.5, [], {}, ...words];
       const accepted = wrong.filter((value) => isDocumented(set(value)));
-      assert.deepEqual(accepted, field === "dry_run" ? [true] : [], name);
+      const isFlag = typeof record[field] === "boolean";
+      assert.deepEqual(accepted, isFlag ? [true] : [], name);
     }
   }
 });

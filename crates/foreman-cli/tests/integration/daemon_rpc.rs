@@ -1824,6 +1824,11 @@ fn auto_resolved_issues_select_the_same_goal_as_their_explicit_flags()
         {"number": 7, "selector": "issue"},
     ]);
     validate_command_result("bootstrap-startup", &digest)?;
+    for field in ["repo", "unknown"] {
+        let mut extra = digest.clone();
+        extra["authority"][field] = json!("acme/app");
+        assert!(validate_command_result("bootstrap-startup", &extra).is_err());
+    }
     Ok(())
 }
 

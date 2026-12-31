@@ -1084,9 +1084,10 @@ mod tests {
     use foreman_runtime::StaticPressureProbe;
     use foreman_store::StoredCommitCheck;
     use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
-    use foreman_test_support::FixedClock;
+    use foreman_test_support::{FixedClock, MockUnixRpcServer};
 
     use super::*;
+    use crate::config::VisualQaMode;
     use crate::{DaemonConfig, InMemoryBrokerClient, SidecarEndpoints};
 
     #[test]
@@ -1202,6 +1203,96 @@ mod tests {
             let health = status["repos"][0].get("main_health");
             let completed = health.map(|health| health["last_completed"]["status"].clone());
             assert_eq!(completed, expected.map(Value::from), "{repo}");
+        }
+    }
+
+    #[test]
+    fn status_reports_a_restricted_host_within_its_schema() {
+        const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Visual QA]\n";
+        let policy = MockUnixRpcServer::start("policy.sock", |_, _| {
+            Ok(json!({"status": "ok", "policy_version": 1, "pr_only": true}))
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let store = TempStore::open().unwrap();
+            let root = store.path().parent().unwrap();
+            let mut repo = make_repo("acme/app");
+            repo.config_yaml = Some(CONFIG.into());
+            store.store().upsert_repo(repo).await.unwrap();
+            for (restricted, relay, confirmed) in [
+                (true, policy.socket_path.clone(), true),
+                (true, root.join("absent.sock"), false),
+                (false, root.join("absent.sock"), false),
+            ] {
+                let mut cfg = DaemonConfig::in_dir(root);
+                cfg.lane_socket_path = Some(root.join("foremand-lane.sock"));
+                cfg.disable_auto_merge = restricted;
+                cfg.visual_qa = VisualQaMode::from(restricted);
+                let core = DaemonCore::new(
+                    cfg,
+                    store.store().clone(),
+                    Arc::new(InMemoryBrokerClient::new()),
+                    FixedClock::arc(1_700_000_000),
+                    SidecarEndpoints {
+                        relay,
+                        ..SidecarEndpoints::in_dir(root)
+                    },
+                )
+                .unwrap();
+                let mut status = handle_status(&core, None, StatusParams::default())
+                    .await
+                    .unwrap();
+                validate_command_result("v2-status", &status).unwrap();
+                let expected = restricted.then_some(json!(true));
+                assert_eq!(status.get("disable_auto_merge"), expected.as_ref());
+                assert_eq!(status.get("disable_visual_qa"), expected.as_ref());
+                let required_by = restricted.then(|| json!(["acme/app"]));
+                assert_eq!(status.get("visual_qa_required_by"), required_by.as_ref());
+                let error = status.get("relay_policy_error");
+                assert_eq!(error.is_some(), restricted);
+                assert_eq!(error.is_some_and(Value::is_null), confirmed);
+                status["unknown"] = json!(true);
+                assert!(validate_command_result("v2-status", &status).is_err());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn authority_show_matches_its_schema_with_and_without_a_repo() {
+        let store = TempStore::open().unwrap();
+        let root = store.path().parent().unwrap();
+        let core = DaemonCore::new(
+            DaemonConfig::in_dir(root),
+            store.store().clone(),
+            Arc::new(InMemoryBrokerClient::new()),
+            FixedClock::arc(1_700_000_000),
+            SidecarEndpoints::in_dir(root),
+        );
+        let core = Arc::new(core.unwrap());
+        core.store.upsert_repo(make_repo("acme/app")).await.unwrap();
+        let role = json!({"scope": "acme", "role": "autonomous", "retry_cap": 3});
+        let grant = json!({
+            "repo": "acme/app", "id": "g1", "allow": ["retry-extension"], "expires": "2023-11-20",
+            "subjects": [7], "retry_allowance": 1,
+        });
+        for (op, params) in [("authority.role.set", role), ("authority.grant", grant)] {
+            dispatch_unary(&core, None, op, params).await.unwrap();
+        }
+        for params in [json!({}), json!({"repo": "acme/app"})] {
+            let repo = params.get("repo").cloned();
+            let mut shown = dispatch_unary(&core, None, "authority.show", params)
+                .await
+                .unwrap();
+            validate_command_result("v2-authority-show", &shown).unwrap();
+            assert_eq!(shown.get("repo"), repo.as_ref());
+            for list in ["roles", "grants"] {
+                assert_eq!(shown[list].as_array().map(Vec::len), Some(1), "{list}");
+                let mut extra = shown.clone();
+                extra[list][0]["unknown"] = json!(true);
+                assert!(validate_command_result("v2-authority-show", &extra).is_err());
+            }
+            shown["unknown"] = json!(true);
+            assert!(validate_command_result("v2-authority-show", &shown).is_err());
         }
     }
 

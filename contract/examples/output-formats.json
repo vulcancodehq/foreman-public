@@ -442,6 +442,34 @@
       "event_cursor": 12,
       "uptime_secs": 60
     },
+    "v2-authority-show": {
+      "revision": 3,
+      "repo": "acme/app",
+      "roles": [
+        {
+          "scope": "acme/app",
+          "role": "autonomous",
+          "actor": "founder",
+          "expires_at": "2027-01-21T00:00:00Z",
+          "retry_cap": 2,
+          "updated_at": "2026-12-22T00:00:00Z"
+        }
+      ],
+      "grants": [
+        {
+          "grant_id": "grant-1",
+          "repo": "acme/app",
+          "actions": ["retry-extension"],
+          "granted_by": "founder",
+          "revision": 2,
+          "expires_at": "2027-01-21T00:00:00Z",
+          "created_at": "2026-12-22T00:00:00Z",
+          "updated_at": "2026-12-22T00:00:00Z",
+          "subjects": [7],
+          "retry_allowance": 1
+        }
+      ]
+    },
     "v2-roles-show": {
       "path": "/etc/foreman/roles.json",
       "version": 1,

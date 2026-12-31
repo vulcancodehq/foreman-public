@@ -260,7 +260,10 @@ const shaped =
     Object.keys(value).sort().join() === Object.keys(shape).sort().join() &&
     Object.entries(shape).every(([name, field]) => field(value[name]));
 
+const all = (names: string, field: Field) => shaped(each(names, field));
+
 const optionalCount = optional(count);
+const flag = memberOf([true, false]);
 const uuid = matches(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
 const commit = matches(/^[0-9a-f]{40}$/);
 const harness = oneOf("claude codex agy explicit unknown");
@@ -281,20 +284,19 @@ const reviewerId: Field = (value) => {
 
 const EVERY_KIND: Shape = {
   schema_version: count,
-  kind: oneOf("lane_generation review_job qa_assessment refine_attempt"),
+  kind: oneOf(
+    "lane_generation review_job qa_assessment refine_attempt closure_review closure_followup",
+  ),
   repo: matches(/^repo-[0-9a-f]{12}$/),
 };
+
+const CATALOGUED = Object.values(ROLES.roles).map(({ model }) => model);
 
 const SHARED: Shape = {
   ...EVERY_KIND,
   ...each("ended_at_ms duration_ms bytes_dropped", optionalCount),
   /** The export replaces the name of any model that is not in Foreman's catalogue by `custom`. */
-  model: optional(
-    memberOf([
-      "custom",
-      ...Object.values(ROLES.roles).map(({ model }) => model),
-    ]),
-  ),
+  model: optional(memberOf(["custom", ...CATALOGUED])),
   effort: optional(oneOf("low medium high xhigh max ultra")),
   capture_status: oneOf(
     "active complete truncated partial interrupted write_failed pruned unavailable",
@@ -303,13 +305,12 @@ const SHARED: Shape = {
 
 /** Fields that only the records of `foreman-reviewerd` and `foreman-qad` share. */
 const SIDECAR: Shape = {
+  ...each("corr_issue transcript_bytes", optionalCount),
   head_sha: optional(commit),
-  corr_issue: optionalCount,
   corr_attempt_id: optional(uuid),
   corr_source: optional(oneOf("cap_claims founder_hint")),
   harness: optional(harness),
   error_code: optional(errorCode),
-  transcript_bytes: optionalCount,
 };
 
 /** The records of `crates/foreman-protocol/src/telemetry.rs`, by kind. */
@@ -317,13 +318,8 @@ const RECORDS: Readonly<Record<string, Field>> = {
   lane_generation: shaped({
     ...SHARED,
     ...each("issue attempt_num generation started_at_ms", count),
-    ...each("pr rounds_reported followups_count bytes_captured", optionalCount),
     ...each(
-      "peak_input_tokens context_window_tokens auto_compact_tokens compaction_count",
-      optionalCount,
-    ),
-    ...each(
-      "uncached_input_tokens cached_input_tokens cache_creation_input_tokens output_tokens",
+      "pr rounds_reported followups_count bytes_captured peak_input_tokens context_window_tokens auto_compact_tokens compaction_count uncached_input_tokens cached_input_tokens cache_creation_input_tokens output_tokens",
       optionalCount,
     ),
     attempt_id: uuid,
@@ -347,9 +343,7 @@ const RECORDS: Readonly<Record<string, Field>> = {
       ),
     ),
     park_disposition: optional(oneOf("auto_parked manual_parked")),
-    phases_ms: shaped(
-      each("provision_ms spawn_ms first_observed_pr_ms", optionalCount),
-    ),
+    phases_ms: all("provision_ms spawn_ms first_observed_pr_ms", optionalCount),
   }),
   review_job: shaped({
     ...SHARED,
@@ -364,22 +358,16 @@ const RECORDS: Readonly<Record<string, Field>> = {
     state: oneOf("queued running completed failed stale cancelled other"),
     verdict: optional(oneOf("approve request_changes comment other")),
     phases_ms: optional(
-      shaped(
-        each(
-          "context_ms workspace_ms backend_ms verify_ms publish_ms",
-          optionalCount,
-        ),
+      all(
+        "context_ms workspace_ms backend_ms verify_ms publish_ms",
+        optionalCount,
       ),
     ),
-    findings_by_severity: optional(
-      shaped(each("low medium high blocker", count)),
-    ),
+    findings_by_severity: optional(all("low medium high blocker", count)),
     resolutions_by_disposition: optional(
-      shaped(each("fix discuss withdrawn maintained resolved", count)),
+      all("fix discuss withdrawn maintained resolved", count),
     ),
-    verifier_decisions: optional(
-      shaped(each("kept rejected duplicate", count)),
-    ),
+    verifier_decisions: optional(all("kept rejected duplicate", count)),
   }),
   qa_assessment: shaped({
     ...SHARED,
@@ -393,9 +381,7 @@ const RECORDS: Readonly<Record<string, Field>> = {
       "running completed partial skipped already_assessed failed cancelled interrupted",
     ),
     phases_ms: optional(
-      shaped(
-        each("capture_ms baseline_ms vision_ms publish_ms", optionalCount),
-      ),
+      all("capture_ms baseline_ms vision_ms publish_ms", optionalCount),
     ),
   }),
   refine_attempt: shaped({
@@ -403,7 +389,7 @@ const RECORDS: Readonly<Record<string, Field>> = {
     ...each("issue started_at_ms ended_at_ms duration_ms", count),
     ...each("gap_count warning_count", count),
     attempt_id: uuid,
-    dry_run: (value) => typeof value === "boolean",
+    dry_run: flag,
     outcome: oneOf(
       "applied dry_run_ok partial refused_gaps refused_conflict refused_ineligible verifier_rejected error",
     ),
@@ -414,9 +400,28 @@ const RECORDS: Readonly<Record<string, Field>> = {
     ),
     phases_ms: shaped({ preview_ms: count, apply_ms: optionalCount }),
   }),
+  closure_review: shaped({
+    ...EVERY_KIND,
+    ...each("source_issue reviewed_leaves product_gaps", count),
+    ...each("production_items created_at_ms", count),
+    review_id: uuid,
+    source_kind: oneOf("epic goal"),
+    has_rfc: flag,
+  }),
+  closure_followup: shaped({
+    ...EVERY_KIND,
+    ...each("source_issue followup_issue wave created_at_ms", count),
+    resolution: oneOf("created reused"),
+    gap_kind: oneOf(
+      "intent_gap sibling_parity deferred_scope impl_escape policy_gate prod_verify hygiene",
+    ),
+    leaked_stage: oneOf(
+      "investigation refiner verifier implementer pair_reviewer tooling post_deploy",
+    ),
+  }),
 };
 
-/** The kinds that every run of the suite produces. It refines no issue. */
+/** The kinds that every run of the suite produces. It refines and closes no issue. */
 const EXPECTED_KINDS = ["lane_generation", "review_job", "qa_assessment"];
 
 const isDocumented = (record: Fields) =>
@@ -431,9 +436,11 @@ export function parseLine(line: string): Fields {
   }
 }
 
-const orderOf = ({ kind, admitted_at_ms, started_at_ms }: Fields) =>
+const orderOf = ({ kind, ...times }: Fields) =>
   Number(
-    kind === "review_job" ? admitted_at_ms : (started_at_ms ?? Number.NaN),
+    kind === "review_job"
+      ? times.admitted_at_ms
+      : (times.started_at_ms ?? times.created_at_ms ?? Number.NaN),
   );
 
 const PSEUDONYM = `repo-${sha256(FIXTURE_REPO).slice(0, 12)}`;

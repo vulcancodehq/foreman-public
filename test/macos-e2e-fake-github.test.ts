@@ -10,11 +10,37 @@ import { MAINTAINER } from "../scripts/macos-e2e/loopback/identities.ts";
 import { rows } from "../scripts/packaging/json-fields.ts";
 import { CI, GithubHarness } from "./support/fake-github.ts";
 
+const succeeds = async (reply: Promise<{ errors: unknown[] }>) =>
+  assert.deepEqual((await reply).errors, []);
+
+function watchChanges(harness: GithubHarness, number: number) {
+  const { product, events } = harness.github;
+  const pull = product.pulls.get(number);
+  const seen: string[] = [];
+
+  const lastTwo = () => events.slice(-2).map((e) => e.action ?? e.event);
+
+  for (const key of ["autoMerge", "headSha", "mergedAt", "reviews"] as const) {
+    let value: unknown = pull[key];
+    Object.defineProperty(pull, key, {
+      enumerable: true,
+      get: () => value,
+      set: (next: unknown) => {
+        value = next;
+        queueMicrotask(() => {
+          seen.push(`${key}: ${lastTwo().join()}`);
+        });
+      },
+    });
+  }
+
+  return seen;
+}
+
 test("a push names the missing branch or the stale head, as GitHub does", async (t) => {
   const github = await GithubHarness.start(t);
-  const missing = await github.push("lane/one", github.main, {
-    "a.txt": "1\n",
-  });
+  const files = { "a.txt": "1\n" };
+  const missing = await github.push("lane/one", github.main, files);
   assert.deepEqual(missing.data, { createCommitOnBranch: null });
   assert.equal(missing.errors[0]?.type, "NOT_FOUND");
   assert.match(String(missing.errors[0].message), /no ref found for/i);
@@ -30,12 +56,12 @@ test("a push names the missing branch or the stale head, as GitHub does", async 
     name: "refs/heads/lane/one",
     oid: github.main,
   };
-  const created = await github.graphql("lane_token", create, { input });
-  assert.deepEqual(created.errors, []);
+  await succeeds(github.graphql("lane_token", create, { input }));
   const repeated = await github.graphql("lane_token", create, { input });
   assert.match(String(repeated.errors[0]?.message), /already exists/);
 
-  const pushed = await github.push("lane/one", github.main, { "a.txt": "1\n" });
+  const pushed = await github.push("lane/one", github.main, files);
+  assert.deepEqual(pushed.errors, []);
   const { commit } = jsonRecord(pushed.data.createCommitOnBranch);
   const { product } = github.github;
   assert.equal(await product.branch("lane/one"), jsonRecord(commit).oid);
@@ -55,8 +81,7 @@ test("an armed pull request merges into the bare repository once its requirement
     { "a.txt": "armed\n" },
     `Closes #${String(issue.number)}`,
   );
-  const armed = await github.changePull("enablePullRequestAutoMerge", id, head);
-  assert.deepEqual(armed.errors, []);
+  await succeeds(github.changePull("enablePullRequestAutoMerge", id, head));
 
   await github.review(number, head, "REQUEST_CHANGES");
   await github.passChecks(head);
@@ -101,22 +126,17 @@ test("a clean pull request refuses auto-merge and merges only at its expected he
   });
   await github.review(number, head, "APPROVE");
   await github.passChecks(head);
-  const refused = await github.changePull(
-    "enablePullRequestAutoMerge",
-    id,
-    head,
-  );
-  assert.partialDeepStrictEqual(refused.errors[0], {
+  const seen = watchChanges(github, number);
+  const reply = await github.changePull("enablePullRequestAutoMerge", id, head);
+  assert.partialDeepStrictEqual(reply.errors[0], {
     type: "UNPROCESSABLE",
     path: ["enablePullRequestAutoMerge"],
     message: "Pull request Pull request is in clean status",
   });
   const moved = await github.changePull("mergePullRequest", id, github.main);
   assert.equal(moved.errors[0]?.type, "UNPROCESSABLE");
-  assert.deepEqual(
-    (await github.changePull("mergePullRequest", id, head)).errors,
-    [],
-  );
+  await succeeds(github.changePull("mergePullRequest", id, head));
+  assert.deepEqual(seen, ["mergedAt: closed,push", "autoMerge: closed,push"]);
   assert.notEqual(await github.github.product.branch("main"), github.main);
 });
 
@@ -126,18 +146,23 @@ test("a new head needs a new approval, and auto-merge can be switched off", asyn
   const { head, id, number } = await github.openPull("lane/moving", {
     "a.txt": "first\n",
   });
+  const seen = watchChanges(github, number);
   await github.review(number, head, "APPROVE");
-  await github.changePull("enablePullRequestAutoMerge", id, head);
-  await github.push("lane/moving", head, { "a.txt": "second\n" });
+  await succeeds(github.changePull("enablePullRequestAutoMerge", id, head));
+  await succeeds(github.push("lane/moving", head, { "a.txt": "second\n" }));
   const pull = product.pulls.get(number);
   assert.notEqual(pull.headSha, head);
   await github.passChecks(pull.headSha);
   assert.equal(pull.mergedAt, null);
-  assert.deepEqual(
-    (await github.changePull("disablePullRequestAutoMerge", id)).errors,
-    [],
-  );
+  await succeeds(github.changePull("disablePullRequestAutoMerge", id));
   await github.review(number, pull.headSha, "APPROVE");
+  assert.deepEqual(seen, [
+    "reviews: opened,submitted",
+    "autoMerge: submitted,auto_merge_enabled",
+    "headSha: push,synchronize",
+    "autoMerge: completed,auto_merge_disabled",
+    "reviews: auto_merge_disabled,submitted",
+  ]);
   assert.equal(pull.mergedAt, null);
   assert.equal((await product.pulls.mergeState(pull)).status, "CLEAN");
   assert.equal(
@@ -153,7 +178,7 @@ test("a merge makes Git report conflicts and leaves the stored base of other pul
   const disjoint = await github.openPull("lane/disjoint", { "b.txt": "b2\n" });
   await github.review(winner.number, winner.head, "APPROVE");
   await github.passChecks(winner.head);
-  await github.changePull("mergePullRequest", winner.id, winner.head);
+  await succeeds(github.changePull("mergePullRequest", winner.id, winner.head));
   const main = String(await github.github.product.branch("main"));
 
   assert.partialDeepStrictEqual(await github.pull(loser.number), {
@@ -175,14 +200,9 @@ test("a merge makes Git report conflicts and leaves the stored base of other pul
   );
 
   await github.github.product.createBranch("base/other", main, MAINTAINER);
+  const path = `pulls/${String(disjoint.number)}`;
   for (const base of ["base/other", "main"])
-    await github.api(
-      "control_plane_token",
-      ["PATCH", `pulls/${String(disjoint.number)}`],
-      {
-        base,
-      },
-    );
+    await github.api("control_plane_token", ["PATCH", path], { base });
   const refreshed = await github.pull(disjoint.number);
   assert.equal(jsonRecord(refreshed.base).sha, main);
   assert.equal(jsonRecord(refreshed.head).sha, disjoint.head);
@@ -245,10 +265,8 @@ test("issues keep their relations, holds and types across both APIs", async (t) 
   await github.api("control_plane_token", ["POST", `${path}/labels`], {
     labels: ["foreman: hold"],
   });
-  await github.api("control_plane_token", [
-    "DELETE",
-    `${path}/labels/spec%3A%20ready`,
-  ]);
+  const ready = `${path}/labels/spec%3A%20ready`;
+  await github.api("control_plane_token", ["DELETE", ready]);
   const { body } = await github.api("control_plane_token", ["PATCH", path], {
     state: "closed",
     state_reason: "not_planned",
@@ -299,11 +317,8 @@ test("private evidence reads back byte for byte and refuses a rewritten branch",
     tree: tree.sha,
     parents: [parent],
   });
-  const moved = await write(
-    "git/refs/heads/main",
-    { sha: commit.sha, force: false },
-    "PATCH",
-  );
+  const ref = "git/refs/heads/main";
+  const moved = await write(ref, { sha: commit.sha, force: false }, "PATCH");
   assert.equal(moved.status, 200);
 
   const read = (path: string, headers = {}) =>
@@ -327,11 +342,8 @@ test("private evidence reads back byte for byte and refuses a rewritten branch",
     accept: "application/vnd.github.raw+json",
   });
   assert.deepEqual(raw.bytes, PNG);
-  const rewind = { sha: parent, force: false };
-  assert.equal(
-    (await write("git/refs/heads/main", rewind, "PATCH")).status,
-    422,
-  );
+  const rewound = await write(ref, { sha: parent, force: false }, "PATCH");
+  assert.equal(rewound.status, 422);
 });
 
 test("only a synthetic token with the right repository and permission is served", async (t) => {
@@ -347,18 +359,13 @@ test("only a synthetic token with the right repository and permission is served"
     const reply = await github.rest("", ["GET", product], { authorization });
     assert.equal(reply.status, 401, String(authorization));
   }
+  const blobs = `/repos/${EVIDENCE_REPO}/git/blobs`;
   const check = { name: CI, head_sha: github.main, status: "in_progress" };
   for (const [kind, method, path, body, status] of [
     ["lane_token", "POST", `${product}/check-runs`, check, 403],
     ["reviewer_token", "POST", `${product}/issues`, { title: "x" }, 403],
     ["qa_token", "PUT", `${product}/contents/x`, { content: "" }, 403],
-    [
-      "qa_evidence_read_token",
-      "POST",
-      `/repos/${EVIDENCE_REPO}/git/blobs`,
-      { content: "" },
-      403,
-    ],
+    ["qa_evidence_read_token", "POST", blobs, { content: "" }, 403],
     ["qa_evidence_token", "GET", product, undefined, 404],
     ["control_plane_token", "GET", `/repos/${EVIDENCE_REPO}`, undefined, 404],
     ["control_plane_token", "GET", `${product}/unknown`, undefined, 404],
@@ -414,10 +421,8 @@ test("lists paginate, idle connections outlive a 90-second pool and an unchanged
   assert.equal(page.headers.get("keep-alive"), "timeout=120");
   const [, next = ""] =
     /<([^>]+)>; rel="next"/.exec(page.headers.get("link") ?? "") ?? [];
-  const rest = await github.rest("control_plane_token", [
-    "GET",
-    next.replace(github.github.origin, ""),
-  ]);
+  const path = next.replace(github.github.origin, "");
+  const rest = await github.rest("control_plane_token", ["GET", path]);
   assert.equal(rest.list.length, 1);
   assert.equal(rest.headers.get("link"), null);
   const etag = page.headers.get("etag") ?? "";

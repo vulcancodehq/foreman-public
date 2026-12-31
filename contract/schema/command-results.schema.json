@@ -6518,6 +6518,71 @@
       ],
       "additionalProperties": false
     },
+    "v2-authority-show": {
+      "type": "object",
+      "properties": {
+        "revision": { "type": "integer" },
+        "repo": { "type": "string" },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "scope": { "type": "string" },
+              "role": {
+                "$ref": "#/$defs/v2-authority-check/properties/role"
+              },
+              "actor": { "type": "string" },
+              "expires_at": { "type": "string" },
+              "retry_cap": { "type": "integer" },
+              "updated_at": { "type": "string" }
+            },
+            "required": ["scope", "role", "actor", "updated_at"],
+            "additionalProperties": false
+          }
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "grant_id": { "type": "string" },
+              "repo": { "type": "string" },
+              "actions": { "$ref": "#/$defs/Grant/properties/actions" },
+              "granted_by": { "type": "string" },
+              "revision": { "type": "integer" },
+              "expires_at": { "type": "string" },
+              "revoked_at": { "type": "string" },
+              "created_at": { "type": "string" },
+              "updated_at": { "type": "string" },
+              "subjects": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1 }
+              },
+              "retry_allowance": { "type": "integer" },
+              "intake_org": { "type": "string" },
+              "environment": { "type": "string" },
+              "workload": { "type": "string" },
+              "staging_reasons": {
+                "$ref": "#/$defs/Grant/properties/staging_reasons"
+              }
+            },
+            "required": [
+              "grant_id",
+              "repo",
+              "actions",
+              "granted_by",
+              "revision",
+              "created_at",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["revision", "roles", "grants"],
+      "additionalProperties": false
+    },
     "v2-host-pressure": {
       "type": "object",
       "properties": {
@@ -6723,60 +6788,10 @@
           "properties": {
             "revision": { "type": "integer" },
             "roles": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "scope": { "type": "string" },
-                  "role": {
-                    "$ref": "#/$defs/v2-authority-check/properties/role"
-                  },
-                  "actor": { "type": "string" },
-                  "expires_at": { "type": "string" },
-                  "retry_cap": { "type": "integer" },
-                  "updated_at": { "type": "string" }
-                },
-                "required": ["scope", "role", "actor", "updated_at"],
-                "additionalProperties": false
-              }
+              "$ref": "#/$defs/v2-authority-show/properties/roles"
             },
             "grants": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "grant_id": { "type": "string" },
-                  "repo": { "type": "string" },
-                  "actions": { "$ref": "#/$defs/Grant/properties/actions" },
-                  "granted_by": { "type": "string" },
-                  "revision": { "type": "integer" },
-                  "expires_at": { "type": "string" },
-                  "revoked_at": { "type": "string" },
-                  "created_at": { "type": "string" },
-                  "updated_at": { "type": "string" },
-                  "subjects": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 1 }
-                  },
-                  "retry_allowance": { "type": "integer" },
-                  "intake_org": { "type": "string" },
-                  "environment": { "type": "string" },
-                  "workload": { "type": "string" },
-                  "staging_reasons": {
-                    "$ref": "#/$defs/Grant/properties/staging_reasons"
-                  }
-                },
-                "required": [
-                  "grant_id",
-                  "repo",
-                  "actions",
-                  "granted_by",
-                  "revision",
-                  "created_at",
-                  "updated_at"
-                ],
-                "additionalProperties": false
-              }
+              "$ref": "#/$defs/v2-authority-show/properties/grants"
             }
           },
           "required": ["revision", "roles", "grants"],
@@ -7084,7 +7099,14 @@
         "lane_socket_path": { "type": "string" },
         "webhook_bind_addr": { "type": "string" },
         "webhook_configured": { "type": "boolean" },
-        "github_sync_configured": { "type": "boolean" }
+        "github_sync_configured": { "type": "boolean" },
+        "disable_auto_merge": { "type": "boolean" },
+        "relay_policy_error": { "type": ["string", "null"] },
+        "disable_visual_qa": { "type": "boolean" },
+        "visual_qa_required_by": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       },
       "required": [
         "repos",

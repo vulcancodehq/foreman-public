@@ -8,12 +8,14 @@ use foreman_ipc::privilege::rundir::{
     Accounts, DirOwner, RundirLayout, RundirRequest, RundirRoots,
 };
 use foreman_ipc::{IpcError, PeerCredentials, current_egid};
-use foreman_protocol::SocketEndpoint;
-use serde_json::json;
+use foreman_protocol::relay::RelayPolicy;
+use foreman_protocol::{ERR_UNKNOWN_OP, RpcError};
+use serde_json::{Value, json};
 
 use super::control::{report_rundir_findings, validate_logical_ancestors};
 use super::sidecars::{Sidecar, probe_sidecar_socket, sidecar_ping_check};
 use super::webhooks::{FunnelRoute, funnel_webhook_route_json, funnel_webhook_route_text};
+use super::workflow::{probe_workflow_publication, read_relay_policy};
 use super::*;
 use crate::lane_pair::LaneRecord;
 use crate::upgrade::rundir::{Rundir, plist_path};
@@ -1091,5 +1093,289 @@ fn diagnostic_probe_requires_the_advertised_mirror_root() {
         } else {
             assert!(ping.is_none());
         }
+    }
+}
+
+const WORKFLOW_SIDECARS: [&str; 5] = [
+    "sidecar_broker",
+    "sidecar_relay",
+    "sidecar_reviewer",
+    "sidecar_qa_lane",
+    "sidecar_qa_founder",
+];
+
+fn workflow_sidecars() -> Vec<(DoctorCheck, Option<Value>)> {
+    WORKFLOW_SIDECARS
+        .map(|name| {
+            let mut ping = json!({"workflow_claims_supported": true});
+            if name == "sidecar_broker" {
+                ping["workflow_app_repos"] = json!(["acme/app"]);
+                ping["permissions"] = json!({"lane": {"contents": "write"}});
+            }
+            (
+                check("sidecars", name, CheckStatus::Pass, "", None),
+                Some(ping),
+            )
+        })
+        .into()
+}
+
+fn set_sidecar(
+    sidecars: &mut [(DoctorCheck, Option<Value>)],
+    name: &str,
+    status: CheckStatus,
+    ping: Option<Value>,
+) {
+    let entry = sidecars
+        .iter_mut()
+        .find(|(check, _)| check.name == name)
+        .unwrap();
+    entry.0.status = status;
+    entry.1 = ping;
+}
+
+fn workflow_policy(workflows: Value) -> Result<RelayPolicy, String> {
+    let policy = json!({"policy_version": 1, "pr_only": false, "workflows": workflows});
+    Ok(serde_json::from_value(policy).unwrap())
+}
+
+fn enabled_policy() -> Result<RelayPolicy, String> {
+    workflow_policy(json!({"Acme/App": {"allow_tier1": [".github/workflows/ci.yml"]}}))
+}
+
+#[track_caller]
+fn expect_workflow_check(result: &DoctorCheck, status: CheckStatus, details: &[&str]) {
+    assert_eq!(result.status, status, "{}", result.detail);
+    for detail in details {
+        assert!(
+            result.detail.contains(detail),
+            "{detail}: {}",
+            result.detail
+        );
+    }
+    assert_eq!(result.remediation.is_some(), status == CheckStatus::Fail);
+    assert_eq!(
+        DoctorReport::from_checks(true, vec![result.clone()]).ok,
+        status != CheckStatus::Fail
+    );
+}
+
+#[test]
+fn workflow_publication_requires_every_configured_sidecar_when_enabled() {
+    use CheckStatus::{Fail, Pass, Skip};
+
+    let ready = ["locally_ready", "Acme/App", "externally_unverified"];
+    let outcome = |sidecars: &[_], policy| probe_workflow_publication(sidecars, || policy);
+    expect_workflow_check(
+        &outcome(&workflow_sidecars(), enabled_policy()),
+        Pass,
+        &ready,
+    );
+
+    for name in WORKFLOW_SIDECARS {
+        for ping in [json!({}), json!({"workflow_claims_supported": false})] {
+            let mut sidecars = workflow_sidecars();
+            set_sidecar(&mut sidecars, name, Pass, Some(ping));
+            let result = outcome(&sidecars, enabled_policy());
+            expect_workflow_check(&result, Fail, &["incompatible", "Acme/App", name]);
+            expect_workflow_check(
+                &outcome(&sidecars, workflow_policy(json!({}))),
+                if name == "sidecar_broker" { Skip } else { Pass },
+                &["disabled"],
+            );
+        }
+        let mut sidecars = workflow_sidecars();
+        set_sidecar(&mut sidecars, name, Fail, None);
+        let (status, details) = if name == "sidecar_relay" {
+            (Skip, &[name][..])
+        } else {
+            (Fail, &["incompatible", "Acme/App", name][..])
+        };
+        expect_workflow_check(&outcome(&sidecars, enabled_policy()), status, details);
+    }
+
+    let mut without_qa = workflow_sidecars();
+    for name in ["sidecar_qa_lane", "sidecar_qa_founder"] {
+        set_sidecar(&mut without_qa, name, Skip, None);
+    }
+    expect_workflow_check(&outcome(&without_qa, enabled_policy()), Pass, &ready);
+    let disabled = outcome(&without_qa, workflow_policy(json!({})));
+    expect_workflow_check(&disabled, Pass, &["disabled"]);
+
+    let mut unreachable = workflow_sidecars();
+    for name in ["sidecar_broker", "sidecar_relay"] {
+        set_sidecar(&mut unreachable, name, Fail, None);
+    }
+    let result = probe_workflow_publication(&unreachable, || panic!("the relay is unreachable"));
+    expect_workflow_check(&result, Skip, &[]);
+}
+
+#[test]
+fn workflow_publication_checks_lane_permissions_and_enrolled_repositories() {
+    use CheckStatus::{Fail, Pass, Skip};
+
+    let disabled = || workflow_policy(json!({}));
+    let unreadable = || Err("closed".to_owned());
+    let newer = || {
+        enabled_policy().map(|policy| RelayPolicy {
+            policy_version: 2,
+            ..policy
+        })
+    };
+    let tier2 = |pr_only| {
+        let paths = json!({"acme/app": {"allow_tier2": [".github/workflows/ci.yml"]}});
+        workflow_policy(paths).map(|policy| RelayPolicy { pr_only, ..policy })
+    };
+    let safe = json!({"contents": "write"});
+    let writes_workflows = json!({"workflows": "write"});
+    let enrolled = json!(["acme/app"]);
+    for (lane, repos, policy, status, details) in [
+        (
+            &writes_workflows,
+            &enrolled,
+            disabled(),
+            Fail,
+            &["incompatible"][..],
+        ),
+        (
+            &writes_workflows,
+            &enrolled,
+            enabled_policy(),
+            Fail,
+            &["incompatible"],
+        ),
+        (
+            &json!({"actions": "write"}),
+            &enrolled,
+            enabled_policy(),
+            Fail,
+            &["incompatible", "Acme/App"],
+        ),
+        (
+            &json!({"actions": 7}),
+            &enrolled,
+            enabled_policy(),
+            Fail,
+            &["incompatible", "Acme/App"],
+        ),
+        (
+            &json!({"actions": "write"}),
+            &enrolled,
+            disabled(),
+            Pass,
+            &["disabled"],
+        ),
+        (
+            &json!({"actions": "read"}),
+            &enrolled,
+            enabled_policy(),
+            Pass,
+            &["locally_ready"],
+        ),
+        (
+            &json!("write"),
+            &enrolled,
+            enabled_policy(),
+            Fail,
+            &["incompatible", "Acme/App"],
+        ),
+        (&json!("write"), &enrolled, disabled(), Skip, &["disabled"]),
+        (
+            &safe,
+            &json!(["ACME/app"]),
+            enabled_policy(),
+            Pass,
+            &["locally_ready"],
+        ),
+        (
+            &safe,
+            &json!(["acme/other"]),
+            enabled_policy(),
+            Fail,
+            &["incompatible", "Acme/App"],
+        ),
+        (
+            &safe,
+            &Value::Null,
+            enabled_policy(),
+            Fail,
+            &["incompatible", "Acme/App"],
+        ),
+        (
+            &safe,
+            &json!("acme/app"),
+            enabled_policy(),
+            Fail,
+            &["incompatible", "Acme/App"],
+        ),
+        (
+            &safe,
+            &enrolled,
+            tier2(false),
+            Fail,
+            &["incompatible", "acme/app"],
+        ),
+        (&safe, &enrolled, tier2(true), Pass, &["locally_ready"]),
+        (&safe, &enrolled, newer(), Fail, &["incompatible"]),
+        (&safe, &enrolled, unreadable(), Fail, &["incompatible"]),
+    ] {
+        let mut sidecars = workflow_sidecars();
+        let ping = json!({
+            "workflow_claims_supported": true,
+            "workflow_app_repos": repos,
+            "permissions": {"lane": lane},
+        });
+        set_sidecar(&mut sidecars, "sidecar_broker", Pass, Some(ping));
+        expect_workflow_check(
+            &probe_workflow_publication(&sidecars, || policy),
+            status,
+            details,
+        );
+    }
+
+    let mut sidecars = workflow_sidecars();
+    let ping = json!({"permissions": {"lane": writes_workflows}});
+    set_sidecar(&mut sidecars, "sidecar_broker", Pass, Some(ping));
+    set_sidecar(&mut sidecars, "sidecar_relay", Fail, None);
+    let result = probe_workflow_publication(&sidecars, disabled);
+    expect_workflow_check(&result, Fail, &["incompatible"]);
+}
+
+#[test]
+fn workflow_publication_separates_ready_and_incompatible_repositories() {
+    let paths = json!({"allow_tier1": [".github/workflows/ci.yml"]});
+    let policy = workflow_policy(json!({"acme/app": paths, "acme/web": paths}));
+    let result = probe_workflow_publication(&workflow_sidecars(), || policy);
+    expect_workflow_check(&result, CheckStatus::Fail, &["externally_unverified"]);
+    let (incompatible, ready) = result.detail.split_once("locally_ready").unwrap();
+    assert!(incompatible.contains("incompatible"), "{}", result.detail);
+    for (state, listed, other) in [
+        (incompatible, "acme/web", "acme/app"),
+        (ready, "acme/app", "acme/web"),
+    ] {
+        assert!(state.contains(listed), "{}", result.detail);
+        assert!(!state.contains(other), "{}", result.detail);
+    }
+}
+
+#[test]
+fn relay_policy_read_accepts_older_relays_and_reports_other_failures() {
+    let enabled = serde_json::to_value(enabled_policy().unwrap()).unwrap();
+    for (reply, expected) in [
+        (Ok(enabled), Some(1)),
+        (Err(RpcError::new(ERR_UNKNOWN_OP, "relay.policy")), Some(0)),
+        (Err(RpcError::new("forbidden", "founder only")), None),
+        (Ok(json!({"policy_version": 1})), None),
+    ] {
+        let relay = foreman_test_support::MockUnixRpcServer::start("relay.sock", move |op, _| {
+            assert_eq!(op, "relay.policy");
+            reply.clone()
+        });
+        let read = |euid| read_relay_policy(&relay.socket_path, euid, Duration::from_secs(2));
+        let enabled_repos = read(current_euid())
+            .ok()
+            .map(|policy| policy.workflows.len());
+        assert_eq!(enabled_repos, expected);
+        assert!(read(current_euid().wrapping_add(1)).is_err());
     }
 }

@@ -612,11 +612,12 @@ Both commands must fail with permission denied.
 - `lanes_app`: `{app_id, installation_ids, key_path, permissions}` — set `permissions` to `contents: "write"`, `pull_requests: "write"`, `issues: "write"` (and optional `statuses: "write"` only when `lanes.commit_statuses: true`); never grant `workflows`, `administration`, or `checks`.
 - `reviewer_app`: `{app_id, installation_ids, key_path}` and `reviewer_credential_path` (mode-`0600` JSON containing the reviewer model credential).
 - Optional `qa_app`, `evidence_app`, and `qa_evidence_repository` when `foreman-qad` is enabled.
+- Optional `workflow_app`: `{app_id, installation_ids, key_path}`, with `installation_ids` keyed by lowercase owner, for [workflow-file publication](#workflow-file-publication).
 
 `foreman-brokerd` loads all keys into `mlock`-hardened, zeroize-on-drop memory and enforces a fail-closed peer-UID matrix:
 
 - The founder UID (`foremand`) alone can request `broker.control_plane_token` and manage per-lane capabilities.
-- `foreman-relay`: requests repository-scoped `lane-token` installation tokens.
+- `foreman-relay`: requests repository-scoped `lane-token` installation tokens, and alone can request `workflow_app` tokens.
 - `foreman-reviewer`: requests `reviewer-token` and `reviewer-credential`, and reads the capability key and revocations to verify lanes.
 - `vulcan-qa`: requests `qa-token` and evidence tokens, and reads the capability key and revocations to verify lanes.
 - `foreman-lane` / `foreman-routed`: refused all secret/token operations.
@@ -625,9 +626,9 @@ Verify `broker.sock` reachability and peer credentials with `foreman doctor --st
 
 ##### Lane credential relay
 
-`foreman-relayd` runs continuously as `foreman-relay` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.relayd.plist`, listening on `/var/run/foreman/relay/relay.sock`. Configure it at `/Users/foreman-relay/.config/foreman-relay/relayd.json` (owned by `foreman-relay`, mode `0600` or `0400`), setting `lane_user` (plus optional `routed_user`, `founder_user`, `broker_user`, `socket_path`, `broker_socket_path`, `protected_branches`, `verify_revocation_with_broker`, and `gh_bin`). Set `gh_bin` to an absolute path for a custom GitHub CLI installation. The default lookup checks `/opt/homebrew/bin/gh`, `/usr/local/bin/gh`, `/usr/bin/gh`, and the service's `PATH`.
+`foreman-relayd` runs continuously as `foreman-relay` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.relayd.plist`, listening on `/var/run/foreman/relay/relay.sock`. Configure it at `/Users/foreman-relay/.config/foreman-relay/relayd.json` (owned by `foreman-relay`, mode `0600` or `0400`), setting `lane_user` (plus optional `routed_user`, `founder_user`, `broker_user`, `socket_path`, `broker_socket_path`, `protected_branches`, `verify_revocation_with_broker`, `workflows`, and `gh_bin`). Set `gh_bin` to an absolute path for a custom GitHub CLI installation. The default lookup checks `/opt/homebrew/bin/gh`, `/usr/local/bin/gh`, `/usr/bin/gh`, and the service's `PATH`.
 
-`foreman-relayd` accepts `relay.graphql` and `relay.gh` from `foreman-lane` and `foreman-routed`. For each request it verifies the `FOREMAN_LANE_CAP` signature, account, expiry, and revocation status, and scopes the operation to the signed repository. It obtains a transient installation token from `broker.sock` and scrubs credentials from the response. Both lane accounts and the configured founder can call `relay.ping`.
+`foreman-relayd` accepts `relay.graphql`, `relay.gh` and `relay.workflow_commit` from `foreman-lane` and `foreman-routed`. For each request it verifies the `FOREMAN_LANE_CAP` signature, account, expiry, and revocation status, and scopes the operation to the signed repository. It obtains a transient installation token from `broker.sock` and scrubs credentials from the response. Both lane accounts and the configured founder can call `relay.ping`.
 
 Lanes publish commits via `pair push` over `relay.graphql` so GitHub signs published commits as the Lanes App bot. When the branch is missing, the relay checks that `createRef` names a non-protected branch and that its repository node ID matches the lane repository. Use [`foreman relay-gh`](commands.md#foreman-relay-gh) for the allowlisted GitHub CLI commands. Configure each lane account's own unencrypted local SSH signing key for local commit signing without exposing the founder's SSH agent.
 
@@ -656,6 +657,50 @@ On each primary review round, GitHub shows `Pair review` as `in_progress` on the
 Each review or discussion runs in a fresh snapshot without `.git`. The daemon computes the review diff from its bare mirror and passes `--skip-git-repo-check` to `codex exec` with the read-only sandbox. It skips Codex user configuration with `--ignore-user-config` and disables web search with `-c 'web_search="disabled"'`. It gives Claude an empty MCP configuration with `--mcp-config '{"mcpServers":{}}'` and disables all hooks with `--settings '{"disableAllHooks":true}'`. Resumed sessions use the current job's snapshot. No project trust setting is required.
 
 Configure repository branch rulesets so `Pair review` is pinned to the Reviewer App integration ID, keep `workflows` permission off the Lanes App, and restrict non-default self-hosted runner groups to trusted default-branch workflows.
+
+##### Workflow-file publication
+
+Optional and off by default. Without it, only the founder publishes changes to `.github/workflows/*`. See the [publication boundary](isolation.md#workflow-file-publication) for what each control protects.
+
+Before enabling it on a production host, complete the [Step 0 sandbox checks](design/0005-autonomous-workflow-publication.md#8-step-0-sandbox-verification) and audit the [external invariants](design/0005-autonomous-workflow-publication.md#7-mandatory-external-invariants) on GitHub:
+
+- `workflow_app` has zero ruleset bypass and is installed only on enrolled repositories.
+- `Pair review`, pinned to the reviewer App, and `Conventional PR title` stay required.
+- Runner groups run only selected, trusted default-branch workflows.
+- The lanes App has neither `workflows` nor `actions: write`, and the control-plane App has no `workflows`.
+
+Repeat the audit after any change to Apps, rulesets or runners. Then configure the host:
+
+1. Create a separate GitHub App with exactly `contents: write`, `workflows: write` and `pull_requests: write`. Install it only on the enrolled repositories, which must also be in `repositories` in `brokerd.json`. Add the App there with an App ID that no other App in the file uses. `installation_ids` maps each lowercase GitHub owner, such as `acme`, to its installation. Only `repositories` and the `workflows` policy in `relayd.json` use full `owner/repo` names. The broker fixes the token permissions, so the block takes no `permissions`:
+
+   ```json
+   "workflow_app": {
+     "app_id": 123456,
+     "installation_ids": { "acme": 789 },
+     "key_path": "/Users/foreman-broker/.config/foreman-broker/workflow-app.pem"
+   }
+   ```
+
+2. Name every allowed file in `relayd.json`. Paths are exact, `deny` wins over both allowlists, and `allow_tier1` needs `allowed_hosted_runners`. Use `allow_tier2` only on a [PR-only host](#pr-only-and-backend-only-hosts), and only once every host that shares the lanes App for that repository runs a relay with the landing guard:
+
+   ```json
+   "workflows": {
+     "enabled": true,
+     "repos": {
+       "acme/app": {
+         "allow_tier1": [".github/workflows/ci.yml"],
+         "allow_tier2": [],
+         "deny": [".github/workflows/release.yml"],
+         "allowed_hosted_runners": ["ubuntu-24.04"]
+       }
+     }
+   }
+   ```
+
+3. Optionally add `workflow_panel` to `/etc/pair/reviewerd.json`, in the format of [`panel`](#11-pair-role-config). It replaces `panel` for a PR that changes workflow files, and the primary reviewer and every entry must approve. For `foreman-coordinatord`, set `pr_job_allowance` to at least the number of entries plus one, and at most `max_review_rounds` ([start conditions](unattended.md#start-conditions)).
+4. Restart the changed daemons, the broker first. Run `foreman doctor --strict` and confirm that [`workflow_publication`](commands.md#foreman-doctor) reports `locally_ready` for each repository. `externally_unverified` in the same line refers to the audit above.
+
+To turn publication off, set `enabled` to `false` and restart `foreman-relayd`. Follow the [rollback steps](design/0005-autonomous-workflow-publication.md#9-rollout-and-rollback) before a downgrade, because older binaries refuse these keys.
 
 ##### QA isolation
 

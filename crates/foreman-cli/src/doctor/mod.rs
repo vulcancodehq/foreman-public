@@ -8,6 +8,7 @@ mod roles;
 mod sidecars;
 mod storage;
 mod webhooks;
+mod workflow;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -19,7 +20,7 @@ use foreman_host_config::providers::{PROVIDERS_FILE_PATH, read_providers};
 use foreman_host_config::roles::{ROLES_FILE_PATH, read_roles};
 use foreman_ipc::privilege::rundir::{DirOwner, RundirRoots, SystemAccounts};
 use foreman_ipc::{SyncRpcConfig, current_euid, default_foreman_state_dir};
-use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, MAX_CONTROL_FRAME_BYTES, RUN_DIR};
+use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, MAX_CONTROL_FRAME_BYTES, RUN_DIR, SocketEndpoint};
 use serde::Serialize;
 
 use crate::lane_pair;
@@ -374,7 +375,12 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         opts.host_paths.pair_system_config_owner_uid,
         &sidecars,
     );
+    let workflow_publication = workflow::probe_workflow_publication(&sidecars, || {
+        let relay = SocketEndpoint::Relay.sidecar_path_in(&opts.run_dir);
+        workflow::read_relay_policy(&relay, euid, opts.timeout)
+    });
     checks.extend(sidecars.into_iter().map(|(check, _)| check));
+    checks.push(workflow_publication);
     let (host_files, routed_keys) = probe_host_files(&opts.host_paths, visual_qa);
     checks.extend(host_files);
     checks.push(leftovers);

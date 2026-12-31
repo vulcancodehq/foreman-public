@@ -56,6 +56,7 @@ import {
 } from "../lib/repository.ts";
 import { crashForemand, foremandLeaks } from "../lib/services.ts";
 import type { Check } from "../lib/summary.ts";
+import { checkBasePruning } from "./loopback-refine-bridge-prune.ts";
 
 const stat = async (format: string, ...paths: string[]) =>
   (await sudo(["/usr/bin/stat", "-f", format, ...paths])).stdout.trim();
@@ -346,10 +347,8 @@ async function checkSeedCache(host: Host, check: Check): Promise<void> {
   cpSync(repository, join(source, "mirrors", `${FIXTURE_REPO}.git`), {
     recursive: true,
   });
-  const imported = await diagnose("diag.sync_mirror", {
-    commit_sha: headSha,
-    source_mirror_root: source,
-  });
+  const origin = { commit_sha: headSha, source_mirror_root: source };
+  const imported = await diagnose("diag.sync_mirror", origin);
   check(
     "seed-cache: diagd imports the commit from the founder-owned mirror",
     imported.ok,
@@ -424,6 +423,8 @@ export async function processLifecycle(
   await killDaemonAndReattach(host, check);
   await checkSeedCache(host, check);
   await checkReadOnlyReplay(host, check);
+  const source = join(realpathSync(DIAGNOSTIC_SOURCE), "source");
+  await checkBasePruning(check, { ...host.artifacts, source, diagnose });
   const { lanes } = await foremanJson(["lanes", FIXTURE_REPO]);
   check(
     "lifecycle: no lane stays active",

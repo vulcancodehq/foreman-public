@@ -71,6 +71,7 @@ import {
   restartSidecars,
   startForemand,
   waitForSidecar,
+  withFencedCompanion,
 } from "../lib/services.ts";
 import type { FakeGithub } from "./fake-github.ts";
 import { startFixtureGithub } from "./fixture-github.ts";
@@ -296,18 +297,9 @@ const cliJson = async (
 };
 
 async function watchEvents(since: number): Promise<Fields[]> {
-  const { stdout } = await fenced([
-    FOREMAN,
-    "events",
-    FIXTURE_REPO,
-    "--since",
-    String(since),
-    "--batch-ms",
-    "0",
-    "--max-wait-secs",
-    "1",
-    "--json",
-  ]);
+  const window = ["--batch-ms", "0", "--max-wait-secs", "1", "--json"];
+  const command = [FOREMAN, "events", FIXTURE_REPO, "--since", String(since)];
+  const { stdout } = await fenced([...command, ...window]);
 
   return stdout
     .split("\n")
@@ -351,6 +343,7 @@ const hostStage = (host: Host, github: FakeGithub, headSha: string): Stage => ({
 
     return (await fenced(command, options)).code;
   },
+  withCompanion: withFencedCompanion,
   events: watchEvents,
   laneEnvironment: (account) => [
     `FOREMAN_E2E_CAPABILITY_FILE=${capabilityFile(account)}`,

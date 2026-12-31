@@ -20,7 +20,6 @@ import type { Pull } from "../loopback/model.ts";
 import {
   abandon,
   openOutsidePull,
-  reviewPull,
   statusQa,
   checkDelivered,
   reviewedWebhooks,
@@ -34,6 +33,10 @@ import {
   CLASSIFICATION,
 } from "../loopback/check-evidence.ts";
 import { cancelInFlight } from "../loopback/slow-diagnostic.ts";
+import {
+  checkRefineReader,
+  reviewMirrored,
+} from "./loopback-refine-bridge-prune.ts";
 import {
   checkAssessedAfterReview,
   checkReusedPass,
@@ -113,7 +116,7 @@ async function checkUi(stage: Stage, check: Check, pull: Pull): Promise<void> {
     premature.length === 0,
     premature,
   );
-  const verdict = await reviewPull(stage, pull);
+  const verdict = await reviewMirrored(stage, check, pull);
   check(
     "ui: the control App names the dashboard scenario as an obligation",
     verdict === "approve" &&
@@ -212,6 +215,7 @@ export async function visualQaAndDelegated(
   check: Check,
   nested: NestedResult,
 ): Promise<void> {
+  await checkRefineReader(stage, check);
   await checkPulls(stage, check);
   await rejectThenApprove(stage, check, MILESTONE);
   let capabilities: string[] = [];

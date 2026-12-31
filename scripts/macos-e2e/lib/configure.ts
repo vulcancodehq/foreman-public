@@ -390,6 +390,7 @@ export async function installDrivers(source: string): Promise<void> {
     "scripted-lane",
     "scripted-reviewer",
     "scripted-vision",
+    "stub-hc",
     "unix-rpc",
   ])
     await installFile(
@@ -400,6 +401,11 @@ export async function installDrivers(source: string): Promise<void> {
   await installText(
     `#!/bin/sh\nexec ${NODE} ${DRIVERS}/scripted-lane.ts "$@"\n`,
     join(DRIVERS, "claude"),
+    ROOT_PROGRAM,
+  );
+  await installText(
+    `#!/bin/sh\nexec ${NODE} ${DRIVERS}/stub-hc.ts "$@"\n`,
+    join(DRIVERS, "stub-hc"),
     ROOT_PROGRAM,
   );
 }

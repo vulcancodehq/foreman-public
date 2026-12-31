@@ -2,6 +2,7 @@ import type { Fields } from "../../packaging/json-fields.ts";
 import type { RpcReply } from "../drivers/unix-rpc.ts";
 import type { LaneAccount } from "../lib/accounts.ts";
 import type { Overrides } from "../lib/configure.ts";
+import type { withCompanion } from "../lib/services.ts";
 import type { FakeGithub } from "./fake-github.ts";
 
 export interface CliOptions {
@@ -28,6 +29,7 @@ export interface Stage {
   pair: (args: readonly string[], options?: CliOptions) => Promise<Fields>;
   /** The exit status of a `foreman` command that may fail. */
   exitCode: (args: readonly string[]) => Promise<number>;
+  withCompanion: typeof withCompanion;
   /** The watch events after `since`, oldest first. */
   events: (since: number) => Promise<Fields[]>;
   /** Launch flags that the lane driver needs on this host. */

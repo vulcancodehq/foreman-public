@@ -1,9 +1,12 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "../../distribution/json.ts";
 import { jobPresence } from "./absence.ts";
 import { SIDECARS, type Sidecar } from "./accounts.ts";
-import { PublicFailure } from "./failure.ts";
+import { RESTORING } from "./configure.ts";
+import { PublicFailure, recordDiagnostic } from "./failure.ts";
 import { founderRpc } from "./foreman.ts";
 import { ROOT_FILE, installFile } from "./install.ts";
 import {
@@ -21,6 +24,65 @@ import {
   type Clock,
   type CommandOptions,
 } from "./process.ts";
+import { FOUNDER_NETWORK_FENCE } from "./seatbelt.ts";
+
+interface CompanionOptions {
+  env?: Readonly<Record<string, string>>;
+  stopTimeoutMs?: number;
+}
+
+export interface Companion {
+  stdout: () => string;
+  isRunning: () => boolean;
+  stop: () => Promise<number | null>;
+}
+
+export async function withCompanion<T>(
+  [program = "", ...args]: readonly string[],
+  { env = {}, stopTimeoutMs = RESTORING.timeoutMs }: CompanionOptions,
+  work: (companion: Companion) => Promise<T>,
+): Promise<T> {
+  const child = spawn(program, args, {
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const output = { stdout: "", stderr: "" };
+  for (const name of ["stdout", "stderr"] as const)
+    child[name].setEncoding("utf8").on("data", (chunk: string) => {
+      output[name] += chunk;
+    });
+
+  const isRunning = () => child.exitCode === null && child.signalCode === null;
+
+  const hasEnded = () => Promise.resolve(!isRunning());
+
+  const end = async (signal: NodeJS.Signals, timeoutMs: number) => {
+    child.kill(signal);
+    const limits = { ...RESTORING, timeoutMs, intervalMs: 20 };
+    await until(`a companion program to end on ${signal}`, hasEnded, limits);
+
+    return child.exitCode;
+  };
+
+  const stop = () => end("SIGTERM", stopTimeoutMs);
+
+  try {
+    await once(child, "spawn");
+
+    return await work({ stdout: () => output.stdout, isRunning, stop });
+  } catch (error) {
+    recordDiagnostic("companion program", { program, args, ...output });
+    throw error;
+  } finally {
+    if (isRunning() && child.pid !== undefined)
+      await stop().catch(() => end("SIGKILL", RESTORING.timeoutMs));
+  }
+}
+
+const FENCE = ["/usr/bin/sandbox-exec", "-p", FOUNDER_NETWORK_FENCE];
+
+export const withFencedCompanion: typeof withCompanion = (command, ...rest) =>
+  withCompanion([...FENCE, ...command], ...rest);
 
 /** Never a fixed UID: hosted runners do not log in as the first macOS user. */
 export const guiDomain = () => `gui/${String(process.getuid?.())}`;

@@ -7,6 +7,7 @@ const BIN = `${PREFIX}/bin`;
 export const FOREMAN = `${BIN}/foreman`;
 export const FOREMAND = `${BIN}/foremand`;
 export const PAIR = `${BIN}/pair`;
+export const PANE_BRIDGE = `${BIN}/foreman-pane-bridge`;
 export const NODE = `${BIN}/node`;
 export const SHARE = `${PREFIX}/share/foreman`;
 export const LIBEXEC = `${PREFIX}/libexec/foreman`;

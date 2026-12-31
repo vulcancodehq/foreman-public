@@ -1,6 +1,6 @@
 # Architecture
 
-The packaged skills include `foreman-investigate` for evidence-led technical investigation within the caller’s scope and authority.
+The packaged skills start at `/foreman`, which routes a request to one workflow and adds no authority. `/foreman-investigate` answers technical questions read-only from pinned evidence within the caller’s scope and authority. With `--rfc` it produces a private RFC verified by other models, and opens a documentation-only PR under `docs/rfcs/` after separate founder approval. `/foreman-file` turns groomed work into an Epic with leaves that cites the RFC, and `/foreman-issue` files a single issue. `/foreman-coordinator` then refines and supervises the filed issues. See [skills and coordinator sessions](skills.md).
 
 Launch walks `governor.route_failover_order` across native harnesses, the host's provider routes in `/etc/foreman/roles.json` and the repository's declared fallbacks. It skips routes under machine-wide exhaustion marks, which are scoped to a route, a provider or every provider route. A provider route can be the first or only implementer route. `launch --route primary` selects native harnesses only, and another explicit `launch --route <name>` starts from that route. The ledger retains the selection for resume and notify. Provider endpoints come from the root-owned `/etc/foreman/providers.json`. The lane boundary alone reads its key. Pair receives the provider through the launcher file and restores reviewer/verifier environments to their own login and model settings.
 

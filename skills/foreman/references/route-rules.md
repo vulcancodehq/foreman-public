@@ -4,7 +4,7 @@ Choose one route from the available `routes` entries and the founder's requested
 
 If two routes fit, ask one question naming both (for example, release planning through product versus inspecting the current execution plan through status). If no route fits, show the route list and stop. For an empty request, show the resolved target when available and available routes, and ask for the desired outcome. A bare entry never starts coordination implicitly.
 
-Research never publishes, launches, refines with apply, files issues or edits files. An implementation request with an existing issue goes to coordinate with `--target N`. Without an issue, explain the issue-driven requirement and offer issue filing or product planning; never call pair:implement or edit files. Select publish only on an explicit founder publication request; preserve that workflow's separate publication authorization.
+Default Q&A and unapproved research never publish, launch, refine with apply, file issues or edit files. A request for an RFC, a canonical specification or a design verified by other models goes to investigate in RFC mode; see [Other route handoff](route-rules.md#other-route-handoff). An implementation request with an existing issue goes to coordinate with `--target N`. Without an issue, explain the issue-driven requirement and offer issue filing or product planning; never call pair:implement or edit files. Select publish only on an explicit founder publication request; preserve that workflow's separate publication authorization.
 
 ## Filing routes
 
@@ -17,6 +17,8 @@ For `issue`, re-run `foreman context --skill issue --args-file <args-file> --jso
 Use the confirmed entry's `target` and `handoff`. A required target needs a repo and checkout unless `handoff_repo_only` applies. When `checkout` is null, report that no checkout was resolved (`sources.checkout` is `none`). Use that result for repo-only issue filing without code reads, or stop when the route requires a checkout. On a context failure, report its stderr reason and ask before a route that requires a target.
 
 For other routes, present any extra unconsumed request text to the founder for confirmation of the selected route and extracted scope before handoff, keeping that prose in the entry conversation. Quote substituted repository and checkout values for the receiving argument interface. Forward only arguments accepted by the selected workflow, and supply the resolved `checkout` as the receiving workflow's working directory when it takes no checkout argument. Direct specialist commands and legacy coordinator invocations remain supported unchanged.
+
+For an RFC request on investigate, put `--rfc` first in the forwarded request, directly after the target flags: `--repo <repo> --checkout <checkout> --rfc <topic>`. When the founder did not write `--rfc`, confirm the mode and topic with them before handoff. A question that only mentions RFCs or `--rfc` stays in default Q&A without the flag. RFC mode writes private run artifacts; its workflow asks for separate founder approval in a later turn before it opens a documentation PR.
 
 For status, read [Status handoff](route-rules.md#status-handoff) before handing off.
 

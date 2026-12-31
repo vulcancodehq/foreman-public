@@ -125,7 +125,7 @@ Before the handoff, and whenever the run stops early, run `hc kill <address>` an
 
 ## Founder Handoff
 
-Present these four parts in the session, with the plan's path, pinned SHA and status:
+Present these four parts in the session, with the plan's path, its SHA-256 digest from `shasum -a 256 <run-dir>/plan.md`, the pinned SHA and the status:
 
 ```markdown
 ### Recommended first change
@@ -145,7 +145,7 @@ Present these four parts in the session, with the plan's path, pinned SHA and st
 <Each open decision, with options and a recommendation.>
 ```
 
-Then stop. The plan stays private in `<run-dir>`, and the repository and GitHub remain unchanged. Approval of the plan does not authorize this workflow to check it in, open a PR or file issues.
+Then stop. The plan stays private in `<run-dir>`, and the repository and GitHub remain unchanged. Approving the plan alone does not authorize any repository or GitHub write. When the founder asks in a later turn to check in the RFC, including a draft kept unverified, follow [RFC check-in and filing](rfc-handoff.md#rfc-check-in-and-filing).
 
 ## Same-family fallback
 

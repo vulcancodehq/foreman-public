@@ -1092,6 +1092,12 @@ fn entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries() {
                     assert_eq!(row["fix"], "foreman skills install");
                 }
                 "issue" => assert_eq!(entry["handoff_repo_only"], "--repo {repo} {request}"),
+                "investigate" => {
+                    let writes = entry["writes"].as_str().unwrap();
+                    for scope in ["none (Q&A)", "--rfc", "docs/rfcs/"] {
+                        assert!(writes.contains(scope), "{host}: {writes}");
+                    }
+                }
                 "product" => {
                     assert_eq!(entry["target"], "optional");
                     assert_eq!(entry["owner"], "workflow");

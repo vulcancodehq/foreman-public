@@ -86,7 +86,21 @@ When doctor passes and lint has no errors, start the coordinator from the target
 $foreman-coordinator   # Codex
 ```
 
-The session supervises existing issues through implementation and merge. See [skills and coordinator sessions](docs/skills.md) for options, delegation, and founder queues, and [architecture](docs/architecture.md) for how the control plane and sidecars fit together.
+The session supervises existing issues through implementation and merge.
+
+To investigate, design or file work, use the other skills. Codex spells each one with `$` instead of `/`:
+
+```text
+/foreman <request>                      # route any request to the right workflow
+/foreman-investigate <question>         # answer from pinned evidence, read-only
+/foreman-investigate --rfc <topic>      # draft an RFC and have other models verify it
+/foreman-file                           # file an Epic with leaves from work groomed in the session
+/foreman-issue                          # file one issue
+```
+
+An RFC stays private until you approve checking it in. The session then opens a documentation-only PR for you to merge, and `/foreman-file` can file an Epic that cites it.
+
+See [skills and coordinator sessions](docs/skills.md) for options, delegation, and founder queues, and [architecture](docs/architecture.md) for how the control plane and sidecars fit together.
 
 ## Commands
 

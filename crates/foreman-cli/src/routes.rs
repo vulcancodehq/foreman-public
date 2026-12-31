@@ -137,10 +137,10 @@ const ROUTES: &[Route] = &[
         id: "investigate",
         provider: Provider::Foreman("foreman-investigate"),
         target: "required",
-        summary: "Investigate a technical question with pinned evidence",
+        summary: "Investigate a technical question or produce a verified RFC",
         handoff: Some(REQUEST),
         handoff_repo_only: None,
-        writes: "none",
+        writes: "none (Q&A); private run artifacts and founder-approved docs/rfcs/ PR in --rfc mode",
     },
     Route {
         id: "verify",

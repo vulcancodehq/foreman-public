@@ -65,4 +65,4 @@ Use this ending only when the founder chose to keep the research unverified; oth
 - the recommended first change and the decisions the founder must make, with options and a recommendation for each;
 - the grounding checks with gaps, and what remains unverified.
 
-Then stop. The draft stays private in the run directory: it is research, and approval of its contents does not authorize this workflow to check it in, open a PR or file issues.
+Then stop. The draft stays private in the run directory: it is research, and approval of its contents does not authorize this workflow to check it in, open a PR or file issues. When the founder asks in a later turn to check it in, follow [RFC check-in and filing](rfc-handoff.md#rfc-check-in-and-filing).

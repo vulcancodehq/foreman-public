@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::process::Command;
 
 use nix::sys::signal::{Signal, kill};
@@ -305,8 +305,8 @@ fn an_expired_herdr_pane_of_an_earlier_run_is_left_open() {
     assert!(host.has_pane("w1:p2"));
 }
 
-/// Makes the lane of a running bridge expire.
-fn expire_lane(host: &Host) {
+/// Makes the lane of a running bridge expire while keeping its event stream open.
+fn expire_lane(host: &Host) -> File {
     let mut feed = host.feed();
     let mut ended = lane();
     ended["state"] = json!("exited");
@@ -315,6 +315,7 @@ fn expire_lane(host: &Host) {
     let resumed = json!({"seq": 11, "repo": REPO, "event": {"type": "lane_resumed", "repo": REPO,
         "issue": 3576, "attempt_id": ATTEMPT, "reason": "conflict", "ts_unix": 1}});
     send(&mut feed, &resumed);
+    feed
 }
 
 #[test]
@@ -322,11 +323,12 @@ fn an_expired_herdr_pane_goes_away_with_its_follower() {
     let mut host = Host::new();
     let bridge = host.start(&HERDR);
     host.calls.call("herdr pane report-metadata");
-    expire_lane(&host);
+    let feed = expire_lane(&host);
     let calls = host.calls.call("herdr.screen exit 0");
     assert_eq!(count(&calls, "herdr pane release-agent"), 1, "{calls:#?}");
     assert!(!host.has_pane("w1:p2"));
     bridge.stop();
+    drop(feed);
 }
 
 #[test]
@@ -336,13 +338,14 @@ fn a_follower_that_ends_during_the_release_changes_nothing() {
     mkfifo(&gate, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
     let bridge = host.start(&HERDR);
     host.calls.call("herdr pane report-metadata");
-    expire_lane(&host);
+    let feed = expire_lane(&host);
     host.calls.call("herdr pane release-agent");
     kill(host.herdr_follower(), Signal::SIGINT).unwrap();
     host.calls.call("herdr.screen exit 0");
     host.write("panes/w1:p2", "");
     fs::write(&gate, "go\n").unwrap();
     bridge.stop();
+    drop(feed);
     assert_eq!(host.rest_of_calls(), ["end"]);
     assert!(host.has_pane("w1:p2"));
 }

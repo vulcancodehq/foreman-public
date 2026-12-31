@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { isRecord } from "../../distribution/json.ts";
 import type { RepositoryEvent } from "./model.ts";
 
@@ -143,7 +144,7 @@ export class WebhookSender {
     });
   }
 
-  async #post({
+  #post({
     id,
     event,
     body,
@@ -154,24 +155,42 @@ export class WebhookSender {
   }): Promise<Delivery["outcome"]> {
     const { url, secret } = this.#target;
     const digest = createHmac("sha256", secret).update(body).digest("hex");
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        body,
-        headers: {
-          "content-type": "application/json",
-          "x-github-event": event,
-          "x-github-delivery": id,
-          "x-hub-signature-256": `sha256=${digest}`,
-        },
-      });
-      await response.arrayBuffer();
+    const payload = Buffer.from(body, "utf8");
 
-      return response.status;
-    } catch {
-      return "unreachable";
-    }
+    return new Promise((resolve) => {
+      const done = (outcome: Delivery["outcome"]) => {
+        resolve(outcome);
+      };
+
+      const req = httpRequest(
+        url,
+        {
+          method: "POST",
+          agent: false,
+          timeout: TIMEOUT_MS,
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(payload.length),
+            "x-github-event": event,
+            "x-github-delivery": id,
+            "x-hub-signature-256": `sha256=${digest}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.once("end", () => done(res.statusCode ?? "unreachable"));
+          res.once("close", () => {
+            if (!res.complete) done("unreachable");
+          });
+          res.once("error", () => done("unreachable"));
+        },
+      );
+      req.once("timeout", () => {
+        req.destroy();
+        done("unreachable");
+      });
+      req.once("error", () => done("unreachable"));
+      req.end(payload);
+    });
   }
 }

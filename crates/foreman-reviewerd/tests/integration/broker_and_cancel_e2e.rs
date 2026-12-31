@@ -296,7 +296,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         bloat_hand_back_lines: None,
         max_concurrent_per_repo: active_limit as usize + 1,
         max_concurrent_total: 4,
-        max_concurrent_sessions: 4,
+        max_concurrent_sessions: active_limit as usize * 2,
         socket_path: sock.clone(),
         broker_socket_path: tmp.path().join("broker.sock"),
         expected_broker_uid: Some(my_uid),
@@ -386,7 +386,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
     assert_ne!(secondary["loop_id"], start_val["loop_id"]);
     assert_eq!(secondary["reviewer_id"], "secondary");
     let secondary_id = secondary["job_id"].as_str().unwrap();
-    entered.acquire().await.unwrap().forget();
+    entered.acquire_many(active_limit).await.unwrap().forget();
 
     let scoped = rpc_call(
         &sock,
@@ -398,7 +398,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         scoped.result().unwrap()["cancelled_jobs"],
         json!([secondary_id])
     );
-    cancelled.acquire().await.unwrap().forget();
+    cancelled.acquire_many(active_limit).await.unwrap().forget();
     let primary = rpc_call(&sock, "reviewer.status", json!({ "job_id": job_id })).await;
     assert_eq!(primary.result().unwrap()["state"], "running");
     assert_eq!(primary.result().unwrap()["reviewer_id"], "primary");
@@ -478,4 +478,5 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         (JobState::Cancelled, "secondary")
     );
     assert_eq!(entered.available_permits(), 0);
+    assert_eq!(cancelled.available_permits(), 0);
 }

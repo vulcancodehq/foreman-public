@@ -131,6 +131,7 @@ wire_enum!(
         GitError,
         GithubError,
         ImageError,
+        IncompleteReview,
         InternalError,
         InvalidInput,
         InvalidJson,

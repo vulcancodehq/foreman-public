@@ -142,14 +142,12 @@ async fn busy_backend_slots_wait_and_wake_for_cancellation_or_capacity() {
 
 #[test]
 fn any_failed_concern_fails_the_split() {
-    let [correctness, security, compatibility] = Concern::ALL;
+    let [correctness, compatibility] = Concern::ALL;
     for failed in [
         &[][..],
         &[correctness],
-        &[security],
         &[compatibility],
-        &[correctness, security],
-        &[correctness, security, compatibility],
+        &[correctness, compatibility],
     ] {
         let results = Concern::ALL
             .map(|concern| {
@@ -175,7 +173,7 @@ fn any_failed_concern_fails_the_split() {
         match SplitResponses::aggregate("job", results) {
             Ok(responses) => {
                 assert!(failed.is_empty(), "{failed:?}");
-                assert_eq!(responses.summaries.len(), 3);
+                assert_eq!(responses.summaries.len(), Concern::ALL.len());
             }
             Err(failure) => {
                 assert_eq!(failure.state, JobState::Failed);

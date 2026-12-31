@@ -711,7 +711,7 @@ pub(crate) fn build_review_prompt<'a>(
     if let Some(concern) = concern {
         let _ = write!(
             question,
-            " You review one of three concerns: report only {}. Inspect interactions across the whole diff.",
+            " You review one of two concerns: report only {}. Inspect interactions across the whole diff.",
             concern.focus()
         );
     }
@@ -742,7 +742,7 @@ pub(crate) fn build_review_prompt<'a>(
     blocks
 }
 
-const VERIFICATION_TASK: &str = "Their findings are the candidates in the candidates block. Check each candidate on its own against the code at the head, and try to disprove its failure scenario. Report as findings only the failures that you confirm, by the rubric. Merge candidates with one root cause into one finding, and settle contradictory candidates against the code. Return the rubric's JSON object with one more field, `verification`, that decides every candidate exactly once: `{\"verification\":[{\"id\":\"correctness.1\",\"decision\":\"kept|duplicate|rejected\",\"reason\":\"...\",\"merged_into\":1}]}`. Give a specific reason for every decision. `merged_into` is the position in `findings`, from 1, of the finding that a `kept` or `duplicate` candidate became, and null for a `rejected` one. Every finding needs at least one `kept` candidate.";
+const VERIFICATION_TASK: &str = "Their findings are the candidates in the candidates block. Check each candidate on its own against the code at the head, and try to disprove its failure scenario. Report as findings only the failures that you confirm, by the rubric. Merge candidates with one root cause into one finding, and settle contradictory candidates against the code. Return the rubric's JSON object with one more field, `verification`, that decides every candidate exactly once: `{\"verification\":[{\"id\":\"correctness.1\",\"decision\":\"kept|duplicate|rejected\",\"reason\":\"...\",\"merged_into\":1}]}`. Give a specific reason for every decision. The reason for every `kept` `medium` candidate must establish two things. First, reachability: cite the actual producer, caller or external-dependency path that can emit the state in production. Reject a candidate that needs an impossible producer state or a synthetic chain of several faults. Second, lasting consequence: show a broken invariant, data or privacy loss, a stuck state or an irreversible one-shot defect. Downgrade to a `low` advisory, or reject, a transient that heals itself at the next poll and a rare completeness gap in a heuristic that fails closed. `merged_into` is the position in `findings`, from 1, of the finding that a `kept` or `duplicate` candidate became, and null for a `rejected` one. Every finding needs at least one `kept` candidate.";
 
 /// Asks the verifier of a split review to confirm or reject the concern reviewers' findings.
 pub(crate) fn build_verification_prompt<'a>(
@@ -754,7 +754,7 @@ pub(crate) fn build_verification_prompt<'a>(
 ) -> Blocks<'a> {
     let concerns = Concern::ALL.map(Concern::focus).join("; ");
     let question = format!(
-        "# This verification\n\nThree reviewers each reviewed PR #{} in {} for one concern: {concerns}. The diff compares merge base {} with head {}. {VERIFICATION_TASK}",
+        "# This verification\n\nTwo reviewers each reviewed PR #{} in {} for one concern: {concerns}. The diff compares merge base {} with head {}. {VERIFICATION_TASK}",
         params.pr, params.repo, anchor.merge_base_sha, anchor.head_sha
     );
     let mut blocks = review_blocks(format!("{REVIEW_RUBRIC}\n{question}"), params, prompt);
@@ -980,7 +980,7 @@ mod tests {
         }
     }
 
-    fn sample_candidates() -> [Candidate; 3] {
+    fn sample_candidates() -> [Candidate; 2] {
         Concern::ALL.map(|concern| Candidate {
             concern,
             finding: ReviewFinding {

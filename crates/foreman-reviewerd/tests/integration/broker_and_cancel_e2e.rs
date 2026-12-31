@@ -274,7 +274,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
     let mut uid_map = UidRoleMap::new();
     uid_map.insert(my_uid, PeerRole::Founder).unwrap();
     let state_dir = tmp.path().join("state");
-    let active_limit = 3;
+    let active_limit = 2;
     let cfg = ReviewerConfig {
         secondary_panel: vec![ReviewerProfile {
             reviewer_id: "secondary".into(),

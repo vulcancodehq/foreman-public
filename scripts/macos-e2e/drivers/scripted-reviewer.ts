@@ -7,7 +7,7 @@ const REQUEST_CHANGES = "FOREMAN_E2E_REVIEW=request-changes-once";
 /** The pull request body names this marker to have one concern of its first split review fail. */
 const SPLIT_FAIL = "FOREMAN_E2E_REVIEW=split-fail-once";
 const FAILED_CONCERN =
-  "You review one of three concerns: report only concrete security";
+  "You review one of two concerns: report only concrete cross-file";
 const FINDING = "Complete the scripted follow-up";
 const OPEN_FINDING_RE = new RegExp(
   String.raw`"id":\s*"([^"]+)",\s*"status":\s*"open"[^{}]*"title":\s*"${FINDING}"`,

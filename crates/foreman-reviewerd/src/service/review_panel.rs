@@ -26,8 +26,8 @@ use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, s
 use crate::performance::{self, CaptureEnvironment, CaptureInterrupted, PerformanceCapture};
 use crate::prompt::{PromptContext, ReviewTask, build_verification_prompt};
 use crate::rpc::{
-    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INTERNAL,
-    ERR_INVALID_PARAMS, ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary,
+    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INCOMPLETE_REVIEW,
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary,
     parse_review_params,
 };
 use crate::split::{self, Concern, ReviewStrategy};
@@ -489,7 +489,11 @@ impl ReviewRun<'_> {
             (summary, findings, verification, out.session_id)
         };
         let answer = ReviewerAnswer::Review {
-            verdict: ReviewVerdict::Comment,
+            verdict: if findings.iter().any(|f| f.severity.requests_changes()) {
+                ReviewVerdict::RequestChanges
+            } else {
+                ReviewVerdict::Approve
+            },
             summary,
             findings,
             resolutions: Vec::new(),
@@ -596,10 +600,15 @@ impl SplitResponses {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let (_, first) = failures.swap_remove(0);
+            let reported = failures
+                .iter()
+                .position(|(_, failure)| failure.code == ERR_INCOMPLETE_REVIEW)
+                .filter(|_| first.state == JobState::Failed)
+                .unwrap_or(0);
+            let (_, reported) = failures.swap_remove(reported);
             return Err(JobFailure {
                 message: format!("{scope}: {details}"),
-                ..first
+                ..reported
             });
         }
         Ok(Self {
@@ -610,12 +619,11 @@ impl SplitResponses {
 }
 
 async fn run_concerns<T, F: Future<Output = T>>(run: impl Fn(Concern) -> F) -> Vec<(Concern, T)> {
-    let [correctness, security, compatibility] = Concern::ALL;
-    let (correctness_result, security_result, compatibility_result) =
-        tokio::join!(run(correctness), run(security), run(compatibility));
+    let [correctness, compatibility] = Concern::ALL;
+    let (correctness_result, compatibility_result) =
+        tokio::join!(run(correctness), run(compatibility));
     vec![
         (correctness, correctness_result),
-        (security, security_result),
         (compatibility, compatibility_result),
     ]
 }

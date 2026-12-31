@@ -26,6 +26,7 @@ const WIRE_CODES = [
   "git_error",
   "github_error",
   "image_error",
+  "incomplete_review",
   "internal_error",
   "invalid_input",
   "invalid_json",

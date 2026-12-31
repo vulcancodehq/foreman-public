@@ -127,7 +127,8 @@ global file and a PR's `.pair.json` cannot change them.
 
 Only the first review of the whole PR in a loop, `--scope full` without an
 earlier round or `--scope new-loop`, selects a mode. `single` and `split` force
-it. Under `auto`, a human `complexity: xhigh` or `complexity: high` label splits
+it. Under `auto`, `--scope new-loop` runs single, reported as `later_review`;
+only a forced `split` splits it. For the first full review, a human `complexity: xhigh` or `complexity: high` label splits
 the review and `complexity: medium` or `complexity: low` keeps it single.
 Without one of those labels, a PR that changes a path with a risk floor splits,
 even when it changes only docs. The floors are `contract`, `migration`,
@@ -140,24 +141,29 @@ skills are not docs: `AGENTS.md`, `CLAUDE.md`, `SKILL.md` and files under
 `skills/`, `commands/`, `agents/` or `prompts/`. This rule reads every changed
 file, also when the diff is too large to show the reviewer in full. Otherwise
 the review splits when the additions plus deletions since the merge base reach
-`split_min_lines`. When a review goes stale before it posts, the PR's next
-review with the same scope keeps that review's mode and reason, also when a
-`new-loop` retry starts another loop. Later rounds and follow-up, CI-fix, rebase
+`split_min_lines`. When a full review goes stale before it posts, the PR's next
+full review under `auto` keeps that review's mode and reason. Later rounds and follow-up, CI-fix, rebase
 and discussion jobs run single.
 
-A split review runs a correctness, a security and a compatibility reviewer on
-the same head, each in its own workspace. The three reviewers run in parallel
+A split review runs two reviewers on the same head, each in its own workspace.
+The correctness reviewer covers correctness, error handling, and security,
+credential and isolation invariants. The compatibility reviewer covers
+cross-file, wire-protocol, host and caller compatibility. They run in parallel
 when backend session slots are available. When all slots are busy, each waiting
 reviewer starts as a slot frees up. When the reviewers report candidate findings,
 a verifier checks each candidate against the code, keeps only confirmed
 failures and merges duplicates. It decides every candidate once, with a reason.
 The PR gets one review, with one set of findings and the verdict that their
-severities call for. The summary starts by naming a concern reviewer that
-failed, and the review fails only when all three fail or the verifier does.
+severities call for. The review fails when either concern reviewer or the
+verifier fails.
 When the job fails, `pair result --json` names the failed reviewers or verifier
 in `error_message`, with each error code and a bounded, redacted diagnostic.
 Cancelling the job stops every session. A discussion of a split review's finding
 resumes the verifier's session.
+
+A single review or a concern reviewer that returns no findings and no
+resolutions without approving has not reviewed the PR. The job then fails with
+`error_code: "incomplete_review"` and posts no review.
 
 The posted review states the mode and why, for example
 `Review mode: split (human complexity: high label).`,
@@ -444,7 +450,7 @@ models, efforts, or App ID do **not** permit saved JSON `null`.
 | `max_rounds`              | Integer, 1–10 inclusive                                                        | `5`. Review loop cap, read at every admission.                                                                                      |
 | `qa_wait_seconds`         | Integer, 60–7200 inclusive                                                     | `1800`. Total Visual QA wait after approval; cannot be cleared. Separate from 600-second CI discovery and other-check waits.        |
 | `auto_merge`              | String: `off`, `squash`, `merge`, `rebase`                                     | `off`. Implementer policy for arming GitHub auto-merge with the selected method.                                                    |
-| `review_mode`             | String: `single`, `split`, `auto`                                              | `single`. One reviewer; three concern reviewers plus verifier; or strategy selected from labels or the line rule.                   |
+| `review_mode`             | String: `single`, `split`, `auto`                                              | `single`. One reviewer; two concern reviewers plus verifier; or strategy selected from labels or the line rule.                     |
 | `split_min_lines`         | Positive safe integer, 1–9007199254740991 inclusive, **or `null`**             | `null` (disabled). Changed-line floor for `review_mode=auto`; explicit `null` overrides an inherited floor. Ignored outside `auto`. |
 | `$schema`                 | Nonempty string: editor path or URI                                            | Omitted. Editor metadata only.                                                                                                      |
 

@@ -243,7 +243,7 @@ mod tests {
             ..profile("primary")
         };
         let split = PanelPolicySnapshot::from_profiles(&primary, &[], ReviewMode::Split, lines);
-        let concerns = ["correctness", "security", "compatibility"];
+        let concerns = ["correctness", "compatibility"];
         assert_eq!(split.mode.required_concerns, concerns);
         let revisions = HashSet::from([
             panel.policy_rev,

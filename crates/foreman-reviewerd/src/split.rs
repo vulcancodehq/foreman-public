@@ -1,4 +1,4 @@
-//! Split reviews: which reviews run three concern reviewers and a verifier, what the verifier is
+//! Split reviews: which reviews run two concern reviewers and a verifier, what the verifier is
 //! given, and the checks on its answer.
 
 use std::cmp::Reverse;
@@ -35,7 +35,8 @@ pub struct ModeSelection {
 #[serde(tag = "by", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum SelectedBy {
-    /// Only the first review of a loop selects a mode, because a split one starts four sessions.
+    /// Only the first review of a loop selects a mode, because a split one starts up to three sessions.
+    /// Under `auto`, the first review of a `new_loop` counts as a later review.
     LaterReview,
     /// `review_mode` is `single` or `split`.
     Config,
@@ -151,24 +152,20 @@ impl fmt::Display for ModeSelection {
 #[strum(serialize_all = "snake_case")]
 pub enum Concern {
     Correctness,
-    Security,
     Compatibility,
 }
 
 impl Concern {
-    pub const ALL: [Self; 3] = [Self::Correctness, Self::Security, Self::Compatibility];
+    pub const ALL: [Self; 2] = [Self::Correctness, Self::Compatibility];
 
     /// What its reviewer looks for.
     pub const fn focus(self) -> &'static str {
         match self {
             Self::Correctness => {
-                "concrete correctness failures and edge cases in the changed behavior"
-            }
-            Self::Security => {
-                "concrete security and credential handling failures, including unsafe local execution"
+                "concrete correctness, error-handling, and security/credential/isolation invariant failures in the changed behavior"
             }
             Self::Compatibility => {
-                "concrete compatibility and integration failures across files, hosts and callers"
+                "concrete cross-file, wire-protocol, host, and caller compatibility failures"
             }
         }
     }
@@ -498,19 +495,21 @@ mod tests {
     fn the_verifier_accounts_for_every_candidate_and_keeps_each_finding() {
         let candidates = candidates(vec![
             (Concern::Correctness, vec![finding("a")]),
-            (Concern::Security, vec![finding("b"), finding("a again")]),
-            (Concern::Compatibility, vec![]),
+            (
+                Concern::Compatibility,
+                vec![finding("b"), finding("a again")],
+            ),
         ]);
         let ids: Vec<_> = candidates.iter().map(|c| c.finding.id.as_str()).collect();
-        assert_eq!(ids, ["correctness.1", "security.1", "security.2"]);
+        assert_eq!(ids, ["correctness.1", "compatibility.1", "compatibility.2"]);
 
         let (findings, verification) = verified(
             &candidates,
             vec![finding("B"), finding("A")],
             vec![
-                decided("security.1", Kept, Some(1)),
+                decided("compatibility.1", Kept, Some(1)),
                 decided("correctness.1", Kept, Some(2)),
-                decided("security.2", Duplicate, Some(2)),
+                decided("compatibility.2", Duplicate, Some(2)),
             ],
         )
         .unwrap();
@@ -530,8 +529,8 @@ mod tests {
                 1,
                 vec![
                     decided("correctness.1", Kept, Some(1)),
-                    decided("security.1", Rejected, None),
-                    decided("security.9", Rejected, None),
+                    decided("compatibility.1", Rejected, None),
+                    decided("compatibility.9", Rejected, None),
                 ],
             ),
             (
@@ -540,7 +539,7 @@ mod tests {
                 vec![
                     decided("correctness.1", Kept, Some(1)),
                     decided("correctness.1", Rejected, None),
-                    decided("security.1", Rejected, None),
+                    decided("compatibility.1", Rejected, None),
                 ],
             ),
             (
@@ -548,8 +547,8 @@ mod tests {
                 1,
                 vec![
                     decided("correctness.1", Kept, Some(1)),
-                    decided("security.1", Rejected, Some(1)),
-                    decided("security.2", Rejected, None),
+                    decided("compatibility.1", Rejected, Some(1)),
+                    decided("compatibility.2", Rejected, None),
                 ],
             ),
             (
@@ -557,8 +556,8 @@ mod tests {
                 1,
                 vec![
                     decided("correctness.1", Kept, Some(2)),
-                    decided("security.1", Rejected, None),
-                    decided("security.2", Rejected, None),
+                    decided("compatibility.1", Rejected, None),
+                    decided("compatibility.2", Rejected, None),
                 ],
             ),
             (
@@ -566,8 +565,8 @@ mod tests {
                 1,
                 vec![
                     decided("correctness.1", Duplicate, Some(1)),
-                    decided("security.1", Rejected, None),
-                    decided("security.2", Rejected, None),
+                    decided("compatibility.1", Rejected, None),
+                    decided("compatibility.2", Rejected, None),
                 ],
             ),
             (
@@ -578,8 +577,8 @@ mod tests {
                         reason: " ".to_owned(),
                         ..decided("correctness.1", Rejected, None)
                     },
-                    decided("security.1", Rejected, None),
-                    decided("security.2", Rejected, None),
+                    decided("compatibility.1", Rejected, None),
+                    decided("compatibility.2", Rejected, None),
                 ],
             ),
         ];

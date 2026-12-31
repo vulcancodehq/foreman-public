@@ -33,6 +33,7 @@ pub const ERR_STALE_PR: &str = "stale_pr";
 pub const ERR_SCOPE_MISMATCH: &str = "scope_mismatch";
 pub const ERR_WORKSPACE_ERROR: &str = "workspace_error";
 pub const ERR_BACKEND_ERROR: &str = "backend_error";
+pub const ERR_INCOMPLETE_REVIEW: &str = "incomplete_review";
 pub const ERR_TIMEOUT: &str = "timeout";
 pub const ERR_CANCELLED: &str = "cancelled";
 

@@ -2726,24 +2726,20 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
             findings: vec![blocking("Lost write")],
             verification: vec![
                 decided("correctness.1", CandidateDecision::Kept, Some(1)),
-                decided("security.1", CandidateDecision::Duplicate, Some(1)),
-                decided("security.2", CandidateDecision::Rejected, None),
+                decided("compatibility.1", CandidateDecision::Duplicate, Some(1)),
+                decided("compatibility.2", CandidateDecision::Rejected, None),
             ],
         },
         session_id: Some("verifier-session".into()),
     };
     let changes = ReviewVerdict::RequestChanges;
-    let security = vec![blocking("Write lost"), blocking("Token in log")];
+    let compatibility = vec![blocking("Write lost"), blocking("Token in log")];
     h.roles.lock().unwrap().extend([
         (
             "correctness",
             Ok(reviewed(changes, "c", vec![blocking("Lost write")])),
         ),
-        ("security", Ok(reviewed(changes, "s", security))),
-        (
-            "compatibility",
-            Ok(reviewed(ReviewVerdict::Approve, "fine", vec![])),
-        ),
+        ("compatibility", Ok(reviewed(changes, "s", compatibility))),
         ("verifier", Ok(verified)),
     ]);
     let first = h.review("full", None);
@@ -2767,8 +2763,8 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
         first["verification"],
         json!([
             { "id": "correctness.1", "decision": "kept", "reason": "correctness.1 checked", "merged_into": 1 },
-            { "id": "security.1", "decision": "duplicate", "reason": "security.1 checked", "merged_into": 1 },
-            { "id": "security.2", "decision": "rejected", "reason": "security.2 checked", "merged_into": null },
+            { "id": "compatibility.1", "decision": "duplicate", "reason": "compatibility.1 checked", "merged_into": 1 },
+            { "id": "compatibility.2", "decision": "rejected", "reason": "compatibility.2 checked", "merged_into": null },
         ])
     );
 
@@ -2790,10 +2786,10 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
         .collect();
     assert_eq!(roles.pop(), Some("verifier"));
     roles.sort_unstable();
-    assert_eq!(roles, ["compatibility", "correctness", "security"]);
+    assert_eq!(roles, ["compatibility", "correctness"]);
     let workspaces: HashSet<_> = calls.iter().map(|call| &call.workspace).collect();
-    assert_eq!(workspaces.len(), 4);
-    let candidates: Value = serde_json::from_str(block(&calls[3].prompt, "candidates")).unwrap();
+    assert_eq!(workspaces.len(), 3);
+    let candidates: Value = serde_json::from_str(block(&calls[2].prompt, "candidates")).unwrap();
     let candidates: Vec<_> = candidates
         .as_array()
         .unwrap()
@@ -2804,8 +2800,8 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
         candidates,
         [
             ("correctness.1", "correctness"),
-            ("security.1", "security"),
-            ("security.2", "security")
+            ("compatibility.1", "compatibility"),
+            ("compatibility.2", "compatibility")
         ]
     );
     let posted = h.gh_mock.received_requests().await.unwrap();
@@ -2847,7 +2843,7 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
 }
 
 #[tokio::test]
-async fn split_review_runs_three_concerns_and_admits_a_peer_review() {
+async fn split_review_runs_two_concerns_and_admits_a_peer_review() {
     let (started, mut sessions) = unbounded_channel();
     let h = LoopHarness::with_backend_gate(
         create_pr_repo("acme", "loop"),
@@ -2870,7 +2866,7 @@ async fn split_review_runs_three_concerns_and_admits_a_peer_review() {
     h.roles
         .lock()
         .unwrap()
-        .extend(["correctness", "security", "compatibility"].map(|role| (role, approve())));
+        .extend(["correctness", "compatibility"].map(|role| (role, approve())));
     h.answers.lock().unwrap().push_back(approve());
     let (head, base) = h.pull.lock().unwrap().clone();
     Mock::given(method("GET"))
@@ -2906,14 +2902,12 @@ async fn split_review_runs_three_concerns_and_admits_a_peer_review() {
     ];
     let peer = start_review(6).await;
     running.push(sessions.recv().await.unwrap());
-    running.push(sessions.recv().await.unwrap());
     let started: HashSet<_> = running.iter().map(|(id, _)| id.clone()).collect();
     let split_id = split["job_id"].as_str().unwrap();
     assert_eq!(
         started,
         HashSet::from([
             format!("{split_id}-correctness"),
-            format!("{split_id}-security"),
             format!("{split_id}-compatibility"),
             peer["job_id"].as_str().unwrap().to_owned(),
         ])
@@ -2957,13 +2951,15 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
     );
     let failures = [
         (
-            "a required split reviewer failed: security",
+            "a required split reviewer failed: compatibility",
             vec![
                 ("correctness", fine(&long)),
-                ("security", failed("security subprocess diagnostic", "")),
-                ("compatibility", fine(&long)),
+                (
+                    "compatibility",
+                    failed("compatibility subprocess diagnostic", ""),
+                ),
             ],
-            &["security subprocess diagnostic"][..],
+            &["compatibility subprocess diagnostic"][..],
         ),
         (
             "a required split reviewer failed: correctness",
@@ -2972,22 +2968,14 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
                     "correctness",
                     failed("correctness subprocess diagnostic", ""),
                 ),
-                ("security", Ok(changes.clone())),
-                (
-                    "compatibility",
-                    failed("compatibility subprocess diagnostic", ""),
-                ),
+                ("compatibility", Ok(changes.clone())),
             ],
-            &[
-                "correctness subprocess diagnostic",
-                "compatibility subprocess diagnostic",
-            ],
+            &["correctness subprocess diagnostic"],
         ),
         (
             "verifier",
             vec![
                 ("correctness", Ok(changes)),
-                ("security", fine("s")),
                 ("compatibility", fine("s")),
                 (
                     "verifier",
@@ -3003,7 +2991,6 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
                     "correctness",
                     failed("correctness subprocess diagnostic", ""),
                 ),
-                ("security", failed("security subprocess diagnostic", "")),
                 (
                     "compatibility",
                     Err(BackendError::InvalidOutput {
@@ -3015,7 +3002,6 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
             ],
             &[
                 "correctness subprocess diagnostic",
-                "security subprocess diagnostic",
                 "compatibility parser diagnostic",
             ],
         ),
@@ -3059,6 +3045,55 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
 }
 
 #[tokio::test]
+async fn an_empty_answer_that_does_not_approve_fails_the_review() {
+    let empty = |verdict| Ok(reviewed(verdict, "I cannot help with that", vec![]));
+    let (approve, comment, changes) = (
+        ReviewVerdict::Approve,
+        ReviewVerdict::Comment,
+        ReviewVerdict::RequestChanges,
+    );
+    let found = Ok(reviewed(changes, "c", vec![blocking("Lost write")]));
+    let failed = Err(BackendError::NonZeroExit {
+        status: Some(1),
+        stderr: "crashed".into(),
+    });
+    for (single, correctness, compatibility) in [
+        (Some(empty(comment)), None, None),
+        (Some(empty(changes)), None, None),
+        (None, Some(empty(comment)), Some(empty(approve))),
+        (None, Some(found), Some(empty(changes))),
+        (None, Some(failed), Some(empty(comment))),
+    ] {
+        let split = single.is_none();
+        let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
+            if split {
+                cfg.review_mode = ReviewMode::Split;
+            }
+        })
+        .await;
+        h.answers.lock().unwrap().extend(single);
+        let roles = [
+            ("correctness", correctness),
+            ("compatibility", compatibility),
+        ];
+        let roles = roles
+            .into_iter()
+            .filter_map(|(role, answer)| Some((role, answer?)));
+        h.roles.lock().unwrap().extend(roles);
+        let done = h.review("full", None).await;
+        assert_eq!(done["state"], "failed", "{done}");
+        assert_eq!(done["error_code"], "incomplete_review", "{done}");
+        let message = done["error_message"].as_str().unwrap();
+        assert!(!message.contains("I cannot help"), "{message}");
+        assert!(h.posted("/pulls/5/reviews").await.is_empty());
+        let updates = h.check_updates(&done["check_run_id"]).await;
+        assert!(updates.iter().all(|u| u["conclusion"] != "success"));
+        assert_eq!(h.merge_plan().await["arm"], false);
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_split_review_cancelled_after_a_concern_failed_posts_no_review() {
     let (started, mut sessions) = unbounded_channel();
     let h = LoopHarness::with_backend_gate(
@@ -3076,8 +3111,7 @@ async fn a_split_review_cancelled_after_a_concern_failed_posts_no_review() {
     let fine = || Ok(reviewed(ReviewVerdict::Approve, "fine", vec![]));
     h.roles.lock().unwrap().extend([
         ("correctness", fine()),
-        ("security", Err(BackendError::Cancelled)),
-        ("compatibility", fine()),
+        ("compatibility", Err(BackendError::Cancelled)),
     ]);
     let (head, base) = h.pull.lock().unwrap().clone();
     let job = h
@@ -3090,7 +3124,7 @@ async fn a_split_review_cancelled_after_a_concern_failed_posts_no_review() {
         )
         .await;
     let mut running = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         running.push(sessions.recv().await.unwrap().1);
     }
     let id = json!({ "job_id": job["job_id"] });
@@ -3106,7 +3140,7 @@ async fn a_split_review_cancelled_after_a_concern_failed_posts_no_review() {
 }
 
 #[tokio::test]
-async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
+async fn a_stale_full_review_keeps_its_mode_and_auto_runs_a_new_loop_single() {
     let approve = || reviewed(ReviewVerdict::Approve, "s", vec![]);
     for scope in ["full", "new_loop"] {
         let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
@@ -3139,11 +3173,13 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
         let retry = h.review(scope, Some(approve())).await;
         let same_loop = retry["loop_id"] == stale["loop_id"];
         assert_eq!(same_loop, scope == "full", "{scope}");
-        assert_eq!(
-            retry["review_mode"],
-            json!({ "mode": "single", "by": "lines", "threshold": 4, "lines": 2 }),
-            "{scope}"
-        );
+        let later = json!({ "mode": "single", "by": "later_review", "lines": 4 });
+        let expected = if scope == "full" {
+            json!({ "mode": "single", "by": "lines", "threshold": 4, "lines": 2 })
+        } else {
+            later.clone()
+        };
+        assert_eq!(retry["review_mode"], expected, "{scope}");
         assert_eq!(recorded_lines(&h, &retry).await.last(), Some(&Some(4)));
 
         let (head, base) = h.pull.lock().unwrap().clone();
@@ -3154,16 +3190,9 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
         let request = RpcRequest::new("reviewer.review", params);
         let refused = h.svc.handle_request(Some(PeerRole::Founder), request);
         assert_eq!(refused.await.error().unwrap().code, ERR_INVALID_PARAMS);
-        let concerns =
-            ["correctness", "security", "compatibility"].map(|role| (role, Ok(approve())));
-        h.roles.lock().unwrap().extend(concerns);
-        let fresh = h.review("new_loop", None).await;
+        let fresh = h.review("new_loop", Some(approve())).await;
         assert_ne!(fresh["loop_id"], retry["loop_id"]);
-        assert_eq!(
-            fresh["review_mode"],
-            json!({ "mode": "split", "by": "risk_floor", "risk_floors": ["contract"], "lines": 4 }),
-            "{scope}"
-        );
+        assert_eq!(fresh["review_mode"], later, "{scope}");
         h.svc.store().shutdown().await.unwrap();
     }
 }
@@ -3209,7 +3238,6 @@ async fn a_growing_pr_with_recurring_findings_keeps_its_follow_ups_incremental()
     let approve = || reviewed(ReviewVerdict::Approve, "fine", vec![]);
     h.roles.lock().unwrap().extend([
         ("correctness", Ok(answer("a.txt").unwrap())),
-        ("security", Ok(approve())),
         ("compatibility", Ok(approve())),
         ("verifier", Ok(verified)),
     ]);
@@ -3420,7 +3448,7 @@ async fn shadow_triage_records_each_head_locally_and_yields_to_a_label() {
     let unrecorded = h.review("new_loop", Some(approve())).await;
     assert_eq!(unrecorded["state"], "completed");
     assert_eq!(unrecorded["verdict"], "approve");
-    assert_eq!(unrecorded["review_mode"]["by"], "label");
+    assert_eq!(unrecorded["review_mode"]["by"], "later_review");
 
     for request in h.gh_mock.received_requests().await.unwrap() {
         let (path, body) = (request.url.path(), String::from_utf8_lossy(&request.body));
@@ -3472,7 +3500,6 @@ async fn a_risk_floor_splits_only_the_first_review_of_a_loop_and_can_be_turned_o
             };
             h.roles.lock().unwrap().extend([
                 ("correctness", Ok(changes)),
-                ("security", Ok(approve())),
                 ("compatibility", Ok(approve())),
                 ("verifier", Ok(verified)),
             ]);

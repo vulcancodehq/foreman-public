@@ -222,10 +222,10 @@ export async function refuseMissingCheck(
   await lanes.setHold(stage, issue, true);
 }
 
-/** Judges the job of a failed split review, in which only the security concern may have failed. */
+/** Judges the job of a failed split review, in which only the compatibility concern may have failed. */
 export const failedOneConcern = (message: unknown) =>
-  /^a required split reviewer failed: security \((?!.*, compatibility \()/s.test(
-    String(message),
+  String(message).startsWith(
+    "a required split reviewer failed: compatibility (",
   );
 
 async function checkSplitFailure(
@@ -244,7 +244,7 @@ async function checkSplitFailure(
   const wait = ["wait", "--job", run.externalId, "--timeout-ms", "60000"];
   const job = await stage.pair(wait, { allowFailure: true });
   check(
-    "split: one failed concern fails the review that the others approved",
+    "split: one failed concern fails the review that the other approved",
     run.conclusion === "failure" && failedOneConcern(job.error_message),
     { run, job },
   );

@@ -46,7 +46,7 @@ impl ReviewerProfile {
     }
 }
 
-/// How a review that selects a mode runs: one reviewer, three concern reviewers and a verifier, or
+/// How a review that selects a mode runs: one reviewer, two concern reviewers and a verifier, or
 /// whichever the PR's labels and size call for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -121,7 +121,7 @@ async fn a_split_review_keeps_one_scrubbed_transcript_and_a_measured_summary() {
             let secret =
                 format!("{role} {STUB_OPENAI_KEY} ghs_test_token\n{{\"role\":\"{role}\"}}");
             let stderr = match role {
-                "security" => concat!("-----BE", "GIN PRIVATE KEY-----\na2V5\n"),
+                "compatibility" => concat!("-----BE", "GIN PRIVATE KEY-----\na2V5\n"),
                 _ => "plain\n",
             };
             req.transcript.output(exited(&secret, stderr));
@@ -135,7 +135,7 @@ async fn a_split_review_keeps_one_scrubbed_transcript_and_a_measured_summary() {
             findings: vec![blocking("Lost write")],
             verification: vec![
                 decided("correctness.1", CandidateDecision::Kept, Some(1)),
-                decided("security.1", CandidateDecision::Rejected, None),
+                decided("compatibility.1", CandidateDecision::Rejected, None),
             ],
         },
         session_id: None,
@@ -146,11 +146,7 @@ async fn a_split_review_keeps_one_scrubbed_transcript_and_a_measured_summary() {
     };
     h.roles.lock().unwrap().extend([
         ("correctness", changes("Lost write")),
-        ("security", changes("Token in log")),
-        (
-            "compatibility",
-            Ok(reviewed(ReviewVerdict::Approve, "fine", vec![])),
-        ),
+        ("compatibility", changes("Token in log")),
         ("verifier", Ok(verified)),
     ]);
     let done = h.review("full", None).await;
@@ -158,11 +154,11 @@ async fn a_split_review_keeps_one_scrubbed_transcript_and_a_measured_summary() {
 
     let records = h.transcript(&done["job_id"]).await;
     let mut invocations = HashSet::new();
-    for role in ["correctness", "security", "compatibility", "verifier"] {
+    for role in ["correctness", "compatibility", "verifier"] {
         let redacted = format!("{role} [REDACTED] [REDACTED]");
         let answer = format!("{{\"role\":\"{role}\"}}");
         assert_eq!(texts(&records, role, "stdout"), [&redacted, &answer]);
-        let stderr = if role == "security" {
+        let stderr = if role == "compatibility" {
             "[REDACTED_PEM_BLOCK]"
         } else {
             "plain"
@@ -176,7 +172,7 @@ async fn a_split_review_keeps_one_scrubbed_transcript_and_a_measured_summary() {
         assert_eq!(ids.len(), 1);
         invocations.extend(ids);
     }
-    assert_eq!(invocations.len(), 4);
+    assert_eq!(invocations.len(), 3);
     let phases: Vec<_> = events(&records, "phase")
         .iter()
         .map(|r| r["phase"].as_str().unwrap().to_owned())
@@ -242,7 +238,7 @@ async fn a_split_review_without_candidates_says_that_no_verifier_ran() {
     })
     .await;
     let fine = || Ok(reviewed(ReviewVerdict::Approve, "fine", vec![]));
-    let roles = ["correctness", "security", "compatibility"];
+    let roles = ["correctness", "compatibility"];
     h.roles
         .lock()
         .unwrap()
@@ -435,7 +431,7 @@ async fn output_that_the_scrubber_discarded_stays_out_of_the_metadata() {
             detail: format!("unknown field `{DISCARDED}`"),
         })
     };
-    let concerns = ["correctness", "security", "compatibility"];
+    let concerns = ["correctness", "compatibility"];
     for (whole, roles, outcome) in [
         (Some(failed()), vec![], "nonzero_exit"),
         (Some(invalid()), vec![], "invalid_output"),

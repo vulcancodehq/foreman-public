@@ -268,7 +268,7 @@ const uuid = matches(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
 const commit = matches(/^[0-9a-f]{40}$/);
 const harness = oneOf("claude codex agy explicit unknown");
 const errorCode = oneOf(
-  "backend_error broker_error cancelled capture_failed concurrency_limit conflict daemon_restarted evidence_error forbidden git_error github_error image_error internal_error invalid_input invalid_json invalid_params io_error not_found payload_too_large qa_error rate_limited scope_mismatch shutting_down stale_pr store_error timeout vision_failed workspace_error other",
+  "backend_error broker_error cancelled capture_failed concurrency_limit conflict daemon_restarted evidence_error forbidden git_error github_error image_error incomplete_review internal_error invalid_input invalid_json invalid_params io_error not_found payload_too_large qa_error rate_limited scope_mismatch shutting_down stale_pr store_error timeout vision_failed workspace_error other",
 );
 
 /** Rust numbers a secondary reviewer by 60 bits of a digest, plus one. */

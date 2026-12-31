@@ -120,7 +120,7 @@
     },
     "review_mode": {
       "type": "string",
-      "description": "Review strategy: single reviewer; split runs three concern reviewers and a verifier; auto selects from complexity labels or the optional changed-line rule.",
+      "description": "Review strategy: single reviewer; split runs two concern reviewers and a verifier; auto selects from complexity labels or the optional changed-line rule.",
       "enum": ["single", "split", "auto"],
       "default": "single"
     },

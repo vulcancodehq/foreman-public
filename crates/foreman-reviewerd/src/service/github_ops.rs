@@ -15,8 +15,8 @@ use crate::comparison::{
     confirm_comparison,
 };
 use crate::rpc::{
-    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_SCOPE_MISMATCH,
-    ERR_TIMEOUT, ERR_WORKSPACE_ERROR,
+    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INCOMPLETE_REVIEW, ERR_INTERNAL,
+    ERR_SCOPE_MISMATCH, ERR_TIMEOUT, ERR_WORKSPACE_ERROR,
 };
 use crate::store::{
     DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE, FindingCategory, JobState, ReviewFinding,
@@ -472,6 +472,7 @@ fn failed_check_details(code: &str) -> &'static str {
         ERR_BACKEND_ERROR => "The review backend failed.",
         ERR_BROKER_ERROR => "The reviewer could not retrieve a required token or credential.",
         ERR_GITHUB_ERROR => "A GitHub request failed during the review.",
+        ERR_INCOMPLETE_REVIEW => "The reviewer did not complete the review.",
         ERR_SCOPE_MISMATCH => "The selected review scope no longer applies.",
         ERR_TIMEOUT => "The review backend timed out.",
         ERR_WORKSPACE_ERROR => "A review workspace operation failed.",

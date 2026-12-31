@@ -36,18 +36,18 @@ import {
 
 const DRIVERS = resolve(import.meta.dirname, "../scripts/macos-e2e/drivers");
 const MARKER = "FOREMAN_E2E_REVIEW=split-fail-once";
-const CONCERNS = ["correctness failures", "security and", "compatibility and"];
+const CONCERNS = ["correctness, error-handling", "cross-file, wire-protocol"];
 
 test("a marked split review fails for one concern of its first round only", () => {
   const args = [join(DRIVERS, "scripted-reviewer.ts"), "--json-schema", "{}"];
-  const approved = "approve,approve,approve";
+  const approved = "approve,approve";
   for (const [round, body, expected] of [
-    [1, MARKER, "approve,failed,approve"],
+    [1, MARKER, "approve,failed"],
     [2, MARKER, approved],
     [1, "", approved],
   ] as const) {
     const verdicts = CONCERNS.map((concern) => {
-      const input = `Review PR #7 in ${FIXTURE_REPO} round ${String(round)}. You review one of three concerns: report only concrete ${concern}. ${body}`;
+      const input = `Review PR #7 in ${FIXTURE_REPO} round ${String(round)}. You review one of two concerns: report only concrete ${concern}. ${body}`;
       const { status, stdout } = spawnSync(process.execPath, args, { input });
       if (status !== 0) return stdout.length === 0 ? "failed" : "answered";
       const reply = jsonRecord(JSON.parse(stdout.toString()));
@@ -106,7 +106,8 @@ test("a waived check leaves one approved head clean while the check is absent", 
 });
 
 test("a refusal or a partial failure counts only for its own exact reason", () => {
-  const split = "a required split reviewer failed: security (backend_error): x";
+  const split =
+    "a required split reviewer failed: compatibility (backend_error): x";
   const gates =
     "planning error: required checks are not satisfied on head: Fixture CI";
   const refused = "disallowed_operation";
@@ -125,9 +126,8 @@ test("a refusal or a partial failure counts only for its own exact reason", () =
   const { failedOneConcern } = refusals;
   for (const [judge, reason, expected] of [
     [failedOneConcern, split, true],
-    [failedOneConcern, `${split}, compatibility (backend_error): x`, false],
     [failedOneConcern, split.replace("a required", "every"), false],
-    [failedOneConcern, split.replace("security", "correctness"), false],
+    [failedOneConcern, split.replace("compatibility", "correctness"), false],
     [isMissing, `${gates} (Pending)`, true],
     [isMissing, `${gates} (Failed)`, false],
     [isMissing, `${gates} (Pending), Other (Failed)`, false],

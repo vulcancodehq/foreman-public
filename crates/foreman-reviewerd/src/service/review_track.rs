@@ -17,9 +17,9 @@ use super::job_lifecycle::{
 };
 use super::panel_owner::CheckCause;
 use super::telemetry::JobTelemetry;
-use crate::backend::{Question, ReviewBackendOutput, ReviewBackendRequest};
+use crate::backend::{Question, ReviewBackendOutput, ReviewBackendRequest, ReviewerAnswer};
 use crate::comparison::JobComparisonAnchor;
-use crate::config::{ReviewerConfig, ReviewerProfile};
+use crate::config::{ReviewMode, ReviewerConfig, ReviewerProfile};
 use crate::context::ReviewContext;
 use crate::history::render_history;
 use crate::performance::PerformanceCapture;
@@ -28,7 +28,8 @@ use crate::prompt::{
     ReviewTask, build_review_prompt,
 };
 use crate::rpc::{
-    ERR_BROKER_ERROR, ERR_INTERNAL, ERR_SCOPE_MISMATCH, ERR_WORKSPACE_ERROR, ReviewParams,
+    ERR_BROKER_ERROR, ERR_INCOMPLETE_REVIEW, ERR_INTERNAL, ERR_SCOPE_MISMATCH, ERR_WORKSPACE_ERROR,
+    ReviewParams,
 };
 use crate::split::{Concern, ModeSelection, ReviewStrategy};
 use crate::store::{
@@ -139,6 +140,28 @@ fn first_mode(
         docs_only,
         lines,
     )
+}
+
+/// The mode of a review that does not select one. A forced mode never yields to a stale review,
+/// which can predate a change of the configuration.
+fn reused_mode(
+    review_mode: ReviewMode,
+    (scope, has_earlier): (ReviewScope, bool),
+    stale: Option<&(ReviewScope, ModeSelection)>,
+    lines: u64,
+) -> Option<ModeSelection> {
+    let auto = review_mode == ReviewMode::Auto;
+    let first = match scope {
+        ReviewScope::Full => !has_earlier,
+        ReviewScope::NewLoop => !auto,
+        _ => false,
+    };
+    if !first {
+        return Some(ModeSelection::later_review(lines));
+    }
+    stale
+        .filter(|(prior, _)| auto && *prior == scope)
+        .map(|(_, mode)| mode.clone())
 }
 
 impl ReviewRun<'_> {
@@ -252,15 +275,12 @@ impl ReviewRun<'_> {
             .map_err(workspace_failed)?;
         let earlier = self.earlier_rounds(setup, open_findings).await?;
         let scope = self.params.scope;
-        let first = matches!(scope, ReviewScope::Full | ReviewScope::NewLoop);
-        let reused = if !first || earlier.is_some() {
-            Some(ModeSelection::later_review(lines))
-        } else {
-            let stale = history.stale_review.as_ref();
-            stale
-                .filter(|(prior, _)| *prior == scope)
-                .map(|(_, mode)| mode.clone())
-        };
+        let reused = reused_mode(
+            self.svc.config.review_mode,
+            (scope, earlier.is_some()),
+            history.stale_review.as_ref(),
+            lines,
+        );
         let docs_only = self
             .svc
             .workspaces
@@ -611,10 +631,37 @@ impl ReviewRun<'_> {
                 self.telemetry.invocation(&subtask),
             ),
         );
-        self.svc
+        let output = self
+            .svc
             .execute_backend(request, cancel)
             .await
-            .map_err(|error| map_backend_failure(error, cancel))
+            .map_err(|error| map_backend_failure(error, cancel))?;
+        check_review_answer(&output.answer)?;
+        Ok(output)
+    }
+}
+
+/// A model that refuses to review reports nothing and does not approve.
+fn check_review_answer(answer: &ReviewerAnswer) -> Result<(), JobFailure> {
+    match answer {
+        ReviewerAnswer::Review {
+            verdict,
+            findings,
+            resolutions,
+            ..
+        } if findings.is_empty()
+            && resolutions.is_empty()
+            && *verdict != ReviewVerdict::Approve =>
+        {
+            Err(JobFailure::failed(
+                ERR_INCOMPLETE_REVIEW,
+                format!(
+                    "the reviewer answered `{}` without a finding or a resolution",
+                    verdict.as_str()
+                ),
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -699,7 +746,7 @@ mod tests {
     use super::*;
     use crate::backend::OsReviewBackend;
     use crate::broker::UnixReviewerBrokerClient;
-    use crate::config::{PairConfigLayer, ReviewMode, ReviewerEffort};
+    use crate::config::{PairConfigLayer, ReviewerEffort};
 
     #[test]
     fn unknown_changed_paths_leave_auto_to_its_other_rules() {
@@ -724,6 +771,31 @@ mod tests {
             let selected: &str = (&mode.by).into();
             assert_eq!(selected, by, "{lines} lines");
             assert_eq!(mode.mode.as_str() == "split", split, "{lines} lines");
+        }
+    }
+
+    #[test]
+    fn only_auto_reuses_the_mode_of_a_stale_review() {
+        use ReviewMode::{Auto, Single, Split};
+        use ReviewScope::{FollowUp, Full, NewLoop};
+        let stale = ModeSelection {
+            mode: ReviewStrategy::Single,
+            by: crate::split::SelectedBy::Docs,
+            lines: 2,
+        };
+        let later = ModeSelection::later_review(4);
+        for (review_mode, scope, has_earlier, expected) in [
+            (Auto, Full, false, Some(&stale)),
+            (Auto, Full, true, Some(&later)),
+            (Auto, NewLoop, false, Some(&later)),
+            (Split, Full, false, None),
+            (Split, NewLoop, false, None),
+            (Single, NewLoop, false, None),
+            (Split, FollowUp, true, Some(&later)),
+        ] {
+            let prior = (scope, stale.clone());
+            let reused = reused_mode(review_mode, (scope, has_earlier), Some(&prior), 4);
+            assert_eq!(reused.as_ref(), expected, "{review_mode:?} {scope:?}");
         }
     }
 

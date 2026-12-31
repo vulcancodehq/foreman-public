@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub use local::LocalForemanSource;
 pub use sidecar::{SidecarEndpoint, SidecarSockets};
-pub use vps::{VPS_REPO, VpsObserveSource};
+pub use vps::VpsObserveSource;
 
 use crate::model::{
     CoordinatorHealth, LaneRow, LogRecord, SequencedEvent, SidecarKind, SidecarSnapshot,

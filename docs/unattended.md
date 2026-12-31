@@ -252,7 +252,7 @@ The daemon writes `<state_dir>/health.json` after each pass and when a judge job
 
 ## Host observer
 
-`vps-observe` lets an unprivileged account read the state of a host and of its `prospector-foreman` guest. It runs as root, changes nothing and projects every answer to fixed fields. `foreman upgrade` does not install it. The bundle has it in `share/foreman/libexec/`:
+`vps-observe` lets an unprivileged account read the state of a host and of its Foreman guests. It runs as root, changes nothing and projects every answer to fixed fields. `foreman upgrade` does not install it. The bundle has it in `share/foreman/libexec/`:
 
 ```sh
 sudo install -o root -g root -m 0755 <prefix>/share/foreman/libexec/vps-observe /usr/local/libexec/vps-observe
@@ -265,21 +265,55 @@ Defaults:vps-observer !use_pty
 vps-observer ALL=(root) NOPASSWD: /usr/local/libexec/vps-observe ""
 ```
 
+`/etc/vps-observe/host.json` lists the guests, units and containers that a request can name. Deploy it before you install or upgrade `vps-observe`: if the file is missing, unsafe or invalid, every request fails with `host_config_unavailable`. The file (mode `0644` or `0600`) and its directory must belong to root and be writable only by root:
+
+```json
+{
+  "version": 1,
+  "default_target": "main",
+  "targets": {
+    "main": { "guest": "main-foreman", "repo": "acme/app" },
+    "e2e": {
+      "guest": "e2e-foreman",
+      "repo": "acme/e2e",
+      "guest_cgroup": "/sys/fs/cgroup/machine.slice/e2e-foreman.service"
+    }
+  },
+  "status_units": ["systemd-nspawn@main-foreman.service", "acme-backup.timer"],
+  "log_units": ["foreman-tier4-viewer.service"],
+  "docker": {
+    "ci_prefix": "acme-ci-",
+    "compose_prefix": "acme-monitoring-",
+    "containers": [
+      { "name": "acme-alert-bridge", "aliases": ["alert-bridge"] },
+      { "name": "vmalert" }
+    ]
+  }
+}
+```
+
+- `targets` maps a name to a `guest` and the only `repo` that is shown of it. A name has 1 to 64 lowercase letters, digits, `-` and `_`, with a letter or digit first. `guest_cgroup` is optional (default `/sys/fs/cgroup/machine.slice/systemd-nspawn@<guest>.service`). `default_target` must be one of the names.
+- `unit-status` shows the `status_units`. `unit-logs` accepts only the `log_units`. Neither list includes the other.
+- `docker` and each of its fields are optional. `docker-ps` shows the `containers` and those whose name starts with `ci_prefix`. A container is also found by its Compose name, `<compose_prefix><name>-1`, where an entry of `aliases` can stand for the name. `docker-logs` accepts only a `name`.
+
 It reads one JSON object from stdin, up to the end of input: at most 4 KiB within 2 seconds, without duplicate or unknown keys. It prints one JSON object per line.
 
-| `verb`                                                                                                           | Other fields                           | Answer                                                                                |
-| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------- |
-| `docker-ps`, `unit-status`, `host-health`, `coord-health`, `foreman-status`, `foreman-lanes`, `foreman-sidecars` |                                        | One summary                                                                           |
-| `foreman-log-review`                                                                                             | `job_id`, a lowercase UUID (v4)        | `{"status", "capture_status", "records"}` with all stored output of a Pair review job |
-| `foreman-log-qa`                                                                                                 | `assessment_id`, a lowercase UUID (v4) | The same for a Visual QA assessment                                                   |
-| `foreman-events`                                                                                                 | `since` (`0`)                          | Events after this sequence number, without prose                                      |
-| `docker-logs`                                                                                                    | `container`, `tail` (`100`)            | `{"stream", "text", "event"}` for each line, `event` if text is missing               |
-| `unit-logs`                                                                                                      | `unit` (with `.service`), `tail`       | The same                                                                              |
-| `foreman-log-lane`                                                                                               | `attempt_id`, a lowercase UUID (v4)    | Lane log records; messages of `foreman` itself have stream `command`                  |
+| `verb`                                                                               | Other fields                                         | Answer                                                                                |
+| ------------------------------------------------------------------------------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `docker-ps`, `unit-status`                                                           |                                                      | One summary                                                                           |
+| `host-health`, `coord-health`, `foreman-status`, `foreman-lanes`, `foreman-sidecars` | `target`                                             | One summary                                                                           |
+| `foreman-log-review`                                                                 | `job_id`, a lowercase UUID (v4), `target`            | `{"status", "capture_status", "records"}` with all stored output of a Pair review job |
+| `foreman-log-qa`                                                                     | `assessment_id`, a lowercase UUID (v4), `target`     | The same for a Visual QA assessment                                                   |
+| `foreman-events`                                                                     | `since` (`0`), `target`                              | Events after this sequence number, without prose                                      |
+| `docker-logs`                                                                        | `container`, `tail` (`100`)                          | `{"stream", "text", "event"}` for each line, `event` if text is missing               |
+| `unit-logs`                                                                          | `unit` (with its suffix, such as `.service`), `tail` | The same                                                                              |
+| `foreman-log-lane`                                                                   | `attempt_id`, a lowercase UUID (v4), `target`        | Lane log records; messages of `foreman` itself have stream `command`                  |
 
-`foreman-sidecars` lists the review jobs and Visual QA assessments among the 50 newest telemetry records. Foreman data is limited to `vulcancodehq/prospector`. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB. The `skill` of a lane is `pair:implement`, `pair:design`, `custom` or `null`. In `foreman-log-lane`, a `generation_start` record also has its known `role`, `harness` and `model`.
+`target` is optional and names one of the `targets` in `host.json`. Without it, the request reads `default_target`. The verbs for containers and units cover the whole host and refuse a `target`.
 
-`docker-logs`, `unit-logs` and the `foreman-log-*` verbs print transcripts and are refused until `/etc/vps-observe/policy.json` grants them. The file and its directory must belong to root and be writable only by root. `foreman_log_review` and `foreman_log_qa` are `false` if they are absent. All other keys are required:
+`foreman-sidecars` lists the review jobs and Visual QA assessments among the 50 newest telemetry records. Foreman data is limited to the `repo` of the target. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB. The `skill` of a lane is `pair:implement`, `pair:design`, `custom` or `null`. In `foreman-log-lane`, a `generation_start` record also has its known `role`, `harness` and `model`.
+
+`docker-logs`, `unit-logs` and the `foreman-log-*` verbs print transcripts and are refused until `/etc/vps-observe/policy.json` grants them. The file and its directory must belong to root and be writable only by root. `targets` is optional, and `foreman_log_review` and `foreman_log_qa` are `false` if they are absent. All other keys at the top level are required:
 
 ```json
 {
@@ -288,11 +322,20 @@ It reads one JSON object from stdin, up to the end of input: at most 4 KiB withi
   "unit_logs": ["foreman-tier4-viewer.service"],
   "foreman_log_lane": false,
   "foreman_log_review": false,
-  "foreman_log_qa": false
+  "foreman_log_qa": false,
+  "targets": {
+    "e2e": {
+      "foreman_log_lane": true,
+      "foreman_log_review": true,
+      "foreman_log_qa": false
+    }
+  }
 }
 ```
 
-`docker_logs` accepts `prospector-alert-bridge`, `vmalert`, `alertmanager`, `grafana`, `victoriametrics` and `caddy`. `unit_logs` also accepts `foreman-artifacts-tunnel.service`. A missing, unsafe or invalid file grants nothing. Removing a grant ends its running transcripts within about a second.
+The `foreman_log_*` keys at the top level apply only to `default_target`; no other target inherits them. An entry in `targets` grants the transcripts of that target, and a key that it leaves out is `false`. An entry for `default_target` replaces the keys at the top level.
+
+`docker_logs` accepts the container names and `unit_logs` the `log_units` of `host.json`. A missing, unsafe or invalid file grants nothing, and so does one that names an unknown container, unit or target. Removing a grant ends its running transcripts within about a second.
 
 In a `foreman-log-*` answer, a `stdout` record of Claude, Codex or Antigravity has its formatted lines in `display`, each with a `kind` and a `text`, and `null` as `text`. Without `display`, `text` and `event`, it only carried telemetry. Secrets are removed from the whole record before it is formatted.
 
@@ -309,15 +352,22 @@ foreman-pane-bridge run --backend hc --backend herdr --parent "$HC_TERMINAL_ID"
 On an unattended host, the observer account reads through `vps-observe` instead. The pane of the coordinator then shows the last reported health of `foreman-coordinatord`, the judge while one is open, and the tracked lanes, reviews and assessments. It prints this status when its terminal connects. After that, it prints a line only if the status changes in more than its ages, or if a lane, pull request, review or assessment of the repository starts, ends or needs attention:
 
 ```sh
-foreman-pane-bridge run --source vps-observe
+foreman-pane-bridge run --source vps-observe --repo acme/app
+```
+
+This reads the `default_target` of the host. To show another target, run one more bridge with `--target` and the repository of that target. Each target needs its own `--state-dir`, so that no bridge uses the state or the panes of another:
+
+```sh
+foreman-pane-bridge run --source vps-observe --repo acme/e2e --target e2e --state-dir ~/.local/state/foreman-pane-bridge-e2e
 ```
 
 | Flag                                                         | Meaning                                                                                                                                                                                     |
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--source`                                                   | `local` (default) or `vps-observe`                                                                                                                                                          |
-| `--repo`                                                     | Show only this repository. `vps-observe` always reads `vulcancodehq/prospector`                                                                                                             |
+| `--repo`                                                     | Show only this repository. Required with `--source vps-observe`: the `repo` of the target in `host.json`                                                                                    |
+| `--target`                                                   | Target that `vps-observe` reads (default: the `default_target` of the host). Needs `--source vps-observe` and an explicit `--state-dir` that no other target uses                           |
 | `--backend`                                                  | `hc` (default) or `herdr`; repeat it for both                                                                                                                                               |
-| `--state-dir`                                                | Private directory for one bridge (default `$XDG_STATE_HOME/foreman-pane-bridge` or `~/.local/state/foreman-pane-bridge`)                                                                    |
+| `--state-dir`                                                | Private directory for one bridge (default `$XDG_STATE_HOME/foreman-pane-bridge` or `~/.local/state/foreman-pane-bridge`; no default with `--target`)                                        |
 | `--parent`                                                   | `hc` terminal to nest every pane under (default: the coordinator of the repository, see below)                                                                                              |
 | `--hc-space`                                                 | Herdr Desktop space for top-level `hc` terminals without a parent (default: auto-detected for coordinator panes only)                                                                       |
 | `--herdr-pane`, `--herdr-workspace`                          | Pane to split, or workspace for new tabs                                                                                                                                                    |
@@ -383,7 +433,7 @@ Herdr Desktop shows a nested pane as a collapsible sub-agent of its parent in th
 
 The parent is chosen when a pane is created. For live non-coordinator `hc` panes without an explicit `--parent`, the bridge checks parent liveness and moves a pane (starting a replacement follower under the new parent before retiring the old terminal) when its coordinator parent ends or is removed, or when a newer live interactive coordinator for the same repository appears. Panes pinned with `--parent` never move. When no live coordinator exists, a pane moves to a top-level fallback only if `--hc-space` was given; otherwise it stays put rather than opening an unrequested top-level space tab. Because `hc` sets parentage only at creation, a moved pane starts empty rather than replaying earlier lines.
 
-After a restart with the same `--source` and `--repo`, the bridge shows the lanes and jobs it still tracks again. With another source or repository it starts without them.
+After a restart with the same `--source`, `--repo` and `--target`, the bridge shows the lanes and jobs it still tracks again. With another source, repository or target it starts without them.
 
 In `hc`, the bridge removes only terminals whose labels prove that they are its own. In `herdr`, the follower replaces the shell of a new pane, and `herdr` removes the pane when the follower ends: when the lane expires, when the bridge stops or if you press Ctrl-C. The bridge never closes a `herdr` pane itself, and after a restart it creates new ones. If a follower does not start, or `herdr` gives no usable answer about a new pane, the pane can stay open as a shell that you can close. After three such attempts in a row, the bridge creates no more for that lane until it restarts.
 

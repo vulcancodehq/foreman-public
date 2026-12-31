@@ -11,9 +11,7 @@ use crate::follower::{self, FollowerError};
 use crate::model::{AgentId, is_repo};
 use crate::observer::{DEFAULT_DONE_RETENTION_SECS, ObserverConfig};
 use crate::signals;
-use crate::source::{
-    ForemanSource, LocalForemanSource, SidecarSockets, VPS_REPO, VpsObserveSource,
-};
+use crate::source::{ForemanSource, LocalForemanSource, SidecarSockets, VpsObserveSource};
 use crate::store::Scope;
 
 /// Mirrors Foreman lanes, reviews and Visual QA into read-only panes of `hc` and `herdr`.
@@ -44,9 +42,18 @@ enum SourceKind {
 struct RunArgs {
     #[arg(long, value_enum, default_value = "local")]
     source: SourceKind,
-    /// Show only this repository.
-    #[arg(long, value_name = "OWNER/REPO", value_parser = repo)]
+    /// Show only this repository. Required with --source vps-observe.
+    #[arg(
+        long,
+        value_name = "OWNER/REPO",
+        value_parser = repo,
+        required_if_eq("source", "vps-observe")
+    )]
     repo: Option<String>,
+    /// Guest that `vps-observe` reads [default: the default target of the host]. Needs --source
+    /// vps-observe and a --state-dir that no other target uses.
+    #[arg(long, value_name = "NAME", value_parser = target_name, requires = "state_dir")]
+    target: Option<String>,
     /// Repeat to show the panes in both multiplexers.
     #[arg(long, value_enum, default_value = "hc")]
     backend: Vec<BackendKind>,
@@ -135,6 +142,8 @@ pub enum CliError {
     Io(#[from] std::io::Error),
     #[error("set --state-dir, XDG_STATE_HOME or HOME to an absolute path")]
     NoStateDir,
+    #[error("--target needs --source vps-observe")]
+    TargetWithoutHelper,
     #[error("{0} is not installed in a known place; pass --{0}-bin")]
     NoProgram(&'static str),
 }
@@ -151,6 +160,19 @@ fn repo(text: &str) -> Result<String, &'static str> {
     is_repo(text)
         .then(|| text.to_owned())
         .ok_or("expected <owner>/<repo>")
+}
+
+/// Accepts the names that `vps-observe` allows for a target.
+fn target_name(text: &str) -> Result<String, &'static str> {
+    let is_alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let is_name = text.len() <= 64
+        && text.bytes().next().is_some_and(is_alphanumeric)
+        && text
+            .bytes()
+            .all(|b| is_alphanumeric(b) || matches!(b, b'_' | b'-'));
+    is_name
+        .then(|| text.to_owned())
+        .ok_or("expected 1 to 64 of a-z, 0-9, _ and -, with a letter or digit first")
 }
 
 fn identifier(text: &str) -> Result<String, &'static str> {
@@ -209,14 +231,12 @@ impl RunArgs {
     fn run(mut self, stop: std::io::PipeReader) -> Result<(), CliError> {
         set_private_umask();
         let is_vps = self.source == SourceKind::VpsObserve;
-        if is_vps {
-            self.repo.get_or_insert_with(|| VPS_REPO.to_owned());
-        }
         let config = self.config(is_vps)?;
         let source: Arc<dyn ForemanSource> = if is_vps {
             Arc::new(VpsObserveSource {
                 sudo: self.programs.sudo_bin.clone(),
                 helper: self.programs.vps_observe_bin.clone(),
+                target: self.target.clone(),
             })
         } else {
             let foreman = installed("foreman", self.programs.foreman_bin.take())?;
@@ -252,17 +272,24 @@ impl RunArgs {
     }
 
     fn config(&mut self, is_vps: bool) -> Result<BridgeConfig, CliError> {
+        if self.target.is_some() && !is_vps {
+            return Err(CliError::TargetWithoutHelper);
+        }
         let has_health = is_vps || self.coord_health_file.is_some();
         let coordinator = self.repo.as_deref().filter(|_| has_health);
         let coordinator = coordinator.and_then(|repo| AgentId::coordinator(repo).ok());
         let given = self.state_dir.take();
         let source = if is_vps { "vps-observe" } else { "local" };
+        let machine = match &self.target {
+            Some(target) => format!("{source}:{target}"),
+            None => source.to_owned(),
+        };
         Ok(BridgeConfig {
             state_dir: given
                 .or_else(default_state_dir)
                 .ok_or(CliError::NoStateDir)?,
             scope: Scope {
-                machine: source.to_owned(),
+                machine,
                 session: self.herdr_session(),
                 source: source.to_owned(),
                 repo: self.repo.as_deref().map(str::to_ascii_lowercase),
@@ -311,6 +338,74 @@ mod tests {
             Command::Run(run) => *run,
             Command::Follower(_) => unreachable!(),
         })
+    }
+
+    #[test]
+    fn a_target_needs_the_helper_a_repository_and_its_own_state() {
+        let long = "a".repeat(64);
+        let vps = "--source vps-observe --repo a/b --state-dir /s";
+        for (args, is_accepted) in [
+            ("--source local".to_owned(), true),
+            (
+                "--source local --target foo --state-dir /s".to_owned(),
+                false,
+            ),
+            ("--target foo --state-dir /s".to_owned(), false),
+            ("--source vps-observe".to_owned(), false),
+            ("--source vps-observe --repo a/b".to_owned(), true),
+            (
+                "--source vps-observe --target foo --state-dir /s".to_owned(),
+                false,
+            ),
+            (
+                "--source vps-observe --repo a/b --target foo".to_owned(),
+                false,
+            ),
+            (format!("{vps} --target foreman-e2e"), true),
+            (format!("{vps} --target 0_a-"), true),
+            (format!("{vps} --target {long}"), true),
+            (format!("{vps} --target {long}a"), false),
+            (format!("{vps} --target="), false),
+            (format!("{vps} --target=--help"), false),
+            (format!("{vps} --target=-a"), false),
+            (format!("{vps} --target _a"), false),
+            (format!("{vps} --target A"), false),
+            (format!("{vps} --target a.b"), false),
+            (format!("{vps} --target a/b"), false),
+            (format!("{vps} --target a\tb"), false),
+            (format!("{vps} --target é"), false),
+        ] {
+            let args = ["foreman-pane-bridge", "run"]
+                .into_iter()
+                .chain(args.split(' '));
+            let args: Vec<_> = args.collect();
+            let config = parse(&args).ok().and_then(|mut run| {
+                let is_vps = run.source == SourceKind::VpsObserve;
+                run.config(is_vps).ok()
+            });
+            assert_eq!(config.is_some(), is_accepted, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn targets_share_neither_scope_nor_owner() {
+        let scope = |target: &[&str]| {
+            let vps = "foreman-pane-bridge run --source vps-observe --repo a/b --state-dir /s";
+            let args: Vec<_> = vps.split(' ').chain(target.iter().copied()).collect();
+            parse(&args).unwrap().config(true).unwrap().scope
+        };
+        let scopes = [
+            scope(&[]),
+            scope(&["--target", "a"]),
+            scope(&["--target", "b"]),
+        ];
+        assert_eq!(scopes[0].machine, "vps-observe");
+        let owners = scopes
+            .each_ref()
+            .map(|s| bridge::owner_tag(Path::new("/s"), s));
+        for (one, other) in [(0, 1), (0, 2), (1, 2)] {
+            assert!(scopes[one] != scopes[other] && owners[one] != owners[other]);
+        }
     }
 
     #[test]

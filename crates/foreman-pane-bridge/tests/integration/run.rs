@@ -5,6 +5,8 @@ use nix::sys::signal::{Signal, kill};
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
 
+use foreman_pane_bridge::bridge::owner_tag;
+use foreman_pane_bridge::store::Scope;
 use serde_json::{Value, json};
 
 use crate::support::{ATTEMPT, BRIDGE, Bridge, Host, REPO, lane, send};
@@ -207,6 +209,71 @@ fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
         let call = format!("{helper} {request}");
         assert_eq!(count(&calls, &call), 1, "{call} in {calls:#?}");
     }
+}
+
+#[test]
+fn a_named_target_is_in_every_request_and_marks_the_state_and_the_panes() {
+    let mut host = Host::new();
+    let repo = "vulcancodehq/foreman";
+    let mut lane = lane();
+    lane["repo"] = json!(repo);
+    let status = json!({"event_cursor": 10, "repos": [{"repo": repo}], "lanes": [lane],
+        "open_notices": []});
+    host.write("status.json", &status.to_string());
+    let lanes = json!({"repo": repo, "all": false, "lanes": [lane]});
+    host.write("lanes.json", &lanes.to_string());
+    let sidecars = json!({"repo": repo, "reviews": [], "assessments": []});
+    host.write("sidecars.json", &sidecars.to_string());
+    host.live_terminal("t9", &format!("foreman_coordinator={repo}\n"), "");
+    let target = "foreman-e2e";
+    let args = [
+        "--source",
+        "vps-observe",
+        "--repo",
+        repo,
+        "--target",
+        target,
+    ];
+    let bridge = host.start(&args);
+    host.hc
+        .until("transcript disabled by host policy\u{1b}[0m\n");
+    let feed = host.feed();
+    let state = fs::read_to_string(host.state_dir().join("state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    let scope: Scope = serde_json::from_value(state["scope"].clone()).unwrap();
+    assert_eq!(scope.machine, "vps-observe:foreman-e2e");
+    let labels = format!("terminals/{}.labels", host.owned_terminal_of("lane:"));
+    let labels = fs::read_to_string(host.root.join(labels)).unwrap();
+    let owner = owner_tag(&host.state_dir(), &scope);
+    assert!(labels.contains(&owner), "{owner} in {labels}");
+    bridge.stop();
+    drop(feed);
+
+    let calls = host.rest_of_calls();
+    let requests: Vec<Value> = calls
+        .iter()
+        .filter_map(|call| call.strip_prefix("sudo -n /usr/local/libexec/vps-observe "))
+        .map(|request| serde_json::from_str(request).unwrap())
+        .collect();
+    for verb in ["foreman-status", "foreman-events", "foreman-log-lane"] {
+        assert!(requests.iter().any(|r| r["verb"] == verb), "{requests:#?}");
+    }
+    assert!(
+        requests.iter().all(|r| r["target"] == target),
+        "{requests:#?}"
+    );
+}
+
+#[test]
+fn a_target_without_the_helper_is_a_usage_failure() {
+    let state = tempfile::tempdir().unwrap();
+    let output = Command::new(BRIDGE)
+        .args(["run", "--source", "local", "--target", "x", "--state-dir"])
+        .arg(state.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(fs::read_dir(state.path()).unwrap().next().is_none());
 }
 
 const HERDR: [&str; 2] = ["--backend", "herdr"];

@@ -270,7 +270,14 @@ fn the_vps_source_shows_jobs_and_asks_once_for_a_refused_transcript() {
     host.write("health.json", &health.to_string());
     let jobs = |assessments: Value| json!({"repo": REPO, "reviews": [job("running")], "assessments": assessments});
     host.write("sidecars.json", &jobs(json!([])).to_string());
-    let bridge = host.start(&["--source", "vps-observe", "--sidecar-interval-secs", "1"]);
+    let bridge = host.start(&[
+        "--source",
+        "vps-observe",
+        "--repo",
+        REPO,
+        "--sidecar-interval-secs",
+        "1",
+    ]);
     let shown = host
         .hc
         .until("transcript disabled by host policy\u{1b}[0m\n");

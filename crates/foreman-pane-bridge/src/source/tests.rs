@@ -23,6 +23,7 @@ fn vps(fields: &Value) -> ObserverEvent {
     let source = VpsObserveSource {
         sudo: "/s".into(),
         helper: "/h".into(),
+        target: None,
     };
     let mut row = json!({"seq": 7, "repo": REPO, "event_type": "x", "attempt_id": null,
         "issue": null, "attempt": null, "pr_number": null, "outcome": null, "cause": null,
@@ -322,6 +323,56 @@ fn missing_output_shows_only_a_known_reason_and_size() {
         let texts: Vec<_> = lane.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, [expected], "{record}");
         assert_eq!(records::sidecar_lines(record.as_bytes()), lane);
+    }
+}
+
+#[test]
+fn every_request_to_the_helper_names_a_configured_target_only() {
+    let id = ID.parse().unwrap();
+    let transcript = |kind| Query::Transcript {
+        kind,
+        id,
+        cursor: None,
+    };
+    let repo = REPO.to_owned();
+    for (query, expected) in [
+        (Query::Status, json!({"verb": "foreman-status"})),
+        (Query::Lanes(repo.clone()), json!({"verb": "foreman-lanes"})),
+        (
+            Query::Events { since: 7 },
+            json!({"verb": "foreman-events", "since": 7}),
+        ),
+        (
+            Query::Log { repo, attempt: id },
+            json!({"verb": "foreman-log-lane", "attempt_id": ID}),
+        ),
+        (Query::Health, json!({"verb": "coord-health"})),
+        (
+            Query::Sidecars { repo: None },
+            json!({"verb": "foreman-sidecars"}),
+        ),
+        (
+            transcript(SidecarKind::Review),
+            json!({"verb": "foreman-log-review", "job_id": ID}),
+        ),
+        (
+            transcript(SidecarKind::Qa),
+            json!({"verb": "foreman-log-qa", "assessment_id": ID}),
+        ),
+    ] {
+        for target in [None, Some("foreman-e2e")] {
+            let mut expected = expected.clone();
+            if let Some(target) = target {
+                expected["target"] = json!(target);
+            }
+            let source = VpsObserveSource {
+                sudo: "/s".into(),
+                helper: "/h".into(),
+                target: target.map(str::to_owned),
+            };
+            let sent = source.invocation(&query).unwrap().stdin.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), expected);
+        }
     }
 }
 

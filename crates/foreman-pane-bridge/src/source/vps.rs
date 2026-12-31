@@ -12,19 +12,18 @@ use crate::model::{
 use crate::process::{Ended, Invocation};
 use crate::text::code;
 
-/// The repository that `vps-observe` is limited to.
-pub const VPS_REPO: &str = "vulcancodehq/prospector";
-
 /// The root helper `vps-observe`, which takes one JSON request on stdin and no arguments.
 #[derive(Debug, Clone)]
 pub struct VpsObserveSource {
     pub sudo: PathBuf,
     pub helper: PathBuf,
+    /// Guest that every request names. Without one, the helper reads its default target.
+    pub target: Option<String>,
 }
 
 impl ForemanSource for VpsObserveSource {
     fn invocation(&self, query: &Query) -> Option<Invocation> {
-        let request = match query {
+        let mut request = match query {
             Query::Status => json!({"verb": "foreman-status"}),
             Query::Lanes(_) => json!({"verb": "foreman-lanes"}),
             Query::Events { since } => json!({"verb": "foreman-events", "since": since}),
@@ -38,6 +37,9 @@ impl ForemanSource for VpsObserveSource {
                 SidecarKind::Qa => json!({"verb": "foreman-log-qa", "assessment_id": id}),
             },
         };
+        if let Some(target) = &self.target {
+            request["target"] = json!(target);
+        }
         Some(Invocation {
             program: self.sudo.clone(),
             args: vec!["-n".to_owned(), self.helper.to_string_lossy().into_owned()],

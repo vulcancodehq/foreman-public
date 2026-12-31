@@ -193,6 +193,8 @@ export async function launch(
     /** Without pins, Foreman must choose this account and a route by itself. */
     pinned?: boolean;
     branch?: string;
+    /** Replaces the text that the lane writes into its file. */
+    note?: string;
     clock?: Clock;
   },
 ): Promise<LaunchedLane> {
@@ -200,6 +202,7 @@ export async function launch(
     account = "primary",
     pinned = true,
     branch,
+    note,
     clock,
     ...rest
   } = options;
@@ -209,7 +212,7 @@ export async function launch(
     issue: number,
     file,
     branch: branch ?? `test/${String(number)}-lane`,
-    note: `Synthetic lane change for #${String(number)}`,
+    note: note ?? `Synthetic lane change for #${String(number)}`,
   };
   await waitForReady(stage, issue);
   const route = account === "routed" ? ROUTED_ROUTE : "claude";

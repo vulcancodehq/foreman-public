@@ -67,6 +67,8 @@ export interface Stage {
   killForemand: () => Promise<{ before: number; after: number }>;
   /** The newest finished run that `foreman-qad` stored for a head. */
   qaRun: (pull: number, head: string) => Promise<Fields>;
+  /** Every assessment that `foreman-qad` began for a head, oldest first, also those it retried. */
+  qaAssessments: (pull: number, head: string) => Promise<Fields[]>;
   processGroup: (pid: number) => Promise<number>;
   /** Whether signal 0 gives ESRCH for a process, or for a group when `id` is negative. */
   isGone: (id: number) => boolean;

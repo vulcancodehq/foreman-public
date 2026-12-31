@@ -320,21 +320,23 @@ async function watchEvents(since: number): Promise<Fields[]> {
 }
 
 /** Reads as the QA account, because root would leave files that `foreman-qad` cannot open. */
-async function readQaRun(pull: number, head: string): Promise<Fields> {
+async function readQa(table: string, [pull, head]: [number, string]) {
   if (!Number.isSafeInteger(pull) || !/^[0-9a-f]{40}$/.test(head))
-    throw new PublicFailure("A QA run needs a pull request and a commit");
-  const query = `SELECT * FROM qa_runs WHERE pr = ${String(pull)} AND head_sha = '${head}' ORDER BY ended_at DESC LIMIT 1`;
-  const { stdout } = await asUser(USERS.qa, [
-    "/usr/bin/sqlite3",
-    "-readonly",
-    "-json",
-    QA_DATABASE,
-    query,
-  ]);
-  const [record] = rows({ runs: JSON.parse(stdout) as unknown }, "runs");
-  if (!record) throw new PublicFailure("foreman-qad stored no run");
+    throw new PublicFailure("A QA record needs a pull request and a commit");
+  const query = `SELECT * FROM ${table} WHERE pr = ${String(pull)} AND head_sha = '${head}' ORDER BY ${table === "qa_runs" ? "ended_at DESC" : "started_at_ms"}`;
+  const reader = ["/usr/bin/sqlite3", "-readonly", "-json", QA_DATABASE];
+  const { stdout } = await asUser(USERS.qa, [...reader, query]);
+  // `sqlite3 -json` prints nothing for an empty result.
+  const records: unknown = JSON.parse(stdout.trim() || "[]");
 
-  return record;
+  return rows({ records }, "records");
+}
+
+async function readQaRun(pull: number, head: string): Promise<Fields> {
+  const [run] = await readQa("qa_runs", [pull, head]);
+  if (!run) throw new PublicFailure("foreman-qad stored no run");
+
+  return run;
 }
 
 const hostStage = (host: Host, github: FakeGithub, headSha: string): Stage => ({
@@ -396,6 +398,7 @@ const hostStage = (host: Host, github: FakeGithub, headSha: string): Stage => ({
     return pids;
   },
   qaRun: readQaRun,
+  qaAssessments: (...head) => readQa("qa_assessments", head),
   processGroup,
   isGone,
 });

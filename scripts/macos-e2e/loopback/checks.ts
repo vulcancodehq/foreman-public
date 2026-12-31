@@ -54,6 +54,8 @@ function patched(run: CheckRun, patch: CheckPatch, now: string): CheckRun {
 export class CheckRuns {
   readonly #runs = new Map<number, CheckRun>();
   readonly #published: CheckRun[] = [];
+  /** The suites of runs that another suite of the same App published, by run. */
+  readonly #suites = new Map<number, string>();
   readonly #waived = new Set<string>();
   readonly #sequence: Sequence;
   readonly #emit: (event: RepositoryEvent) => void;
@@ -87,6 +89,18 @@ export class CheckRuns {
     return this.#publish(run);
   }
 
+  /** Publishes a completed run in a new check suite, as a second workflow run on a commit does. */
+  rerun(
+    headSha: string,
+    patch: Pick<CheckRun, "name" | "conclusion">,
+    actor: Actor,
+  ): CheckRun {
+    const run = this.create(headSha, patch, actor);
+    this.#suites.set(run.id, `rerun ${String(run.id)}`);
+
+    return run;
+  }
+
   update(id: number, patch: CheckPatch, actor: Actor): CheckRun {
     const run = this.#runs.get(id);
     if (!run) throw notFound();
@@ -115,12 +129,13 @@ export class CheckRuns {
       .reverse();
   }
 
-  /** The newest run of each App and name, which is what decides a merge. */
+  /** The newest run of each App, check suite and name, as `filter=latest` returns them. */
   latest(sha: string): CheckRun[] {
     const seen = new Set<string>();
 
-    return this.all(sha).filter(({ name, actor }) => {
-      const key = `${String(actor.id)} ${name}`;
+    return this.all(sha).filter(({ id, name, actor }) => {
+      const suite = this.#suites.get(id) ?? "";
+      const key = `${String(actor.id)} ${suite} ${name}`;
       if (seen.has(key)) return false;
       seen.add(key);
 

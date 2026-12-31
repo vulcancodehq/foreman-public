@@ -242,8 +242,9 @@ const options = (values: Record<string, string>) =>
 
 /** Commits locally and publishes the same change through the relay. */
 function publish(plan: LanePlan, note: string, expected: string): string {
-  const { file, branch, issue } = plan;
-  writeFileSync(file, changedFixture(file, git("show", `HEAD:${file}`), note));
+  const { file, branch, issue, repairs } = plan;
+  const original = git("show", `${repairs?.base ?? "HEAD"}:${file}`);
+  writeFileSync(file, changedFixture(file, original, note));
   const message = `test: change the fixture for #${String(issue)}`;
   git("add", "--", file);
   git("commit", "--quiet", "--message", message);
@@ -428,7 +429,10 @@ async function passGate(
 
 const CHECK_LOG = ".foreman-e2e-check.log";
 
-/** Pushes a fix to the branch that the workspace still has checked out, and has it reviewed. */
+/**
+ * Pushes a fix to the branch that the workspace still has checked out, and has it reviewed. Pair
+ * takes no CI fix for a failed Visual QA, which needs a full review.
+ */
 function repair(
   plan: LanePlan,
   { pull, head, base, check }: NonNullable<LanePlan["repairs"]>,
@@ -438,7 +442,8 @@ function repair(
   writeFileSync(CHECK_LOG, `${check} failed on ${head}\n`, { mode: 0o600 });
   const scope = ["--scope", "ci-fix", "--failed-check", check];
   const context = [...scope, "--context-file", CHECK_LOG];
-  requireApproval(review(pull, { head: fixed, base }, context));
+  const followUp = check === "Visual QA" ? [] : context;
+  requireApproval(review(pull, { head: fixed, base }, followUp));
 }
 
 /** Runs the whole plan. Returns true when the lane must now wait to be stopped. */

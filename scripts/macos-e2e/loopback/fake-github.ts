@@ -147,13 +147,16 @@ export class FakeGithub {
   readonly requests: RequestRecord[] = [];
   /** Every change of the product repository, also while webhooks are paused. */
   readonly events: RepositoryEvent[] = [];
+  /** When each event happened, because the timestamps of GitHub drop the milliseconds. */
+  readonly emittedAtMs = new WeakMap<RepositoryEvent, number>();
   readonly #server: Server;
   readonly #webhooks: WebhookSender;
   #turn: Promise<unknown> = Promise.resolve();
   #failure: unknown;
 
   private constructor(options: FakeGithubOptions) {
-    const sequence = new Sequence(options.now ?? (() => new Date()));
+    const now = options.now ?? (() => new Date());
+    const sequence = new Sequence(now);
     this.#webhooks = new WebhookSender(options.webhook);
     this.product = new FakeRepository(
       {
@@ -166,6 +169,7 @@ export class FakeGithub {
       },
       sequence,
       (event) => {
+        this.emittedAtMs.set(event, now().getTime());
         this.events.push(event);
         this.#webhooks.send(FIXTURE_REPO, event);
       },

@@ -34,6 +34,11 @@ import {
   CLASSIFICATION,
 } from "../loopback/check-evidence.ts";
 import { cancelInFlight } from "../loopback/slow-diagnostic.ts";
+import {
+  checkAssessedAfterReview,
+  checkReusedPass,
+  rejectThenApprove,
+} from "./loopback-visual-qa-v2.ts";
 import { checkTelemetry, checkVisualRecords } from "./observability.ts";
 
 const MILESTONE = "v3";
@@ -98,11 +103,17 @@ async function checkEvidence(
 }
 
 async function checkUi(stage: Stage, check: Check, pull: Pull): Promise<void> {
-  const verdict = await reviewPull(stage, pull);
   const payload = await classified(stage, pull, {
     base: pull.baseSha,
     as: "ui",
   });
+  const premature = await stage.qaAssessments(pull.number, pull.headSha);
+  check(
+    "ui: Visual QA assesses nothing while the approval is withheld",
+    premature.length === 0,
+    premature,
+  );
+  const verdict = await reviewPull(stage, pull);
   check(
     "ui: the control App names the dashboard scenario as an obligation",
     verdict === "approve" &&
@@ -112,6 +123,7 @@ async function checkUi(stage: Stage, check: Check, pull: Pull): Promise<void> {
     payload,
   );
   await checkEvidence(stage, check, pull);
+  await checkAssessedAfterReview(stage, check, pull);
   await checkDelivered(stage, check, [
     "ui",
     reviewedWebhooks(pull, [REVIEW, CLASSIFICATION, GATE]),
@@ -188,6 +200,7 @@ async function checkPulls(stage: Stage, check: Check): Promise<void> {
     await checkVisualRecords(stage, check, ui);
     await cancelBeforeAdmission(stage, check, ui);
     await cancelInFlight(stage, check, ui);
+    await checkReusedPass(stage, check, ui);
   } finally {
     for (const pull of [ui, nonUi]) await abandon(stage, pull);
   }
@@ -200,6 +213,7 @@ export async function visualQaAndDelegated(
   nested: NestedResult,
 ): Promise<void> {
   await checkPulls(stage, check);
+  await rejectThenApprove(stage, check, MILESTONE);
   let capabilities: string[] = [];
   await countAssertions(nested, check, async (counted) => {
     capabilities = await delegatedAcceptance(stage, counted);

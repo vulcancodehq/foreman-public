@@ -31,13 +31,13 @@ use crate::config::{
 use crate::core::wakes::WakeCause;
 use crate::core::{ParkArmedAuthorization, lane_matches_capability, notice_event};
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::GitHubGateway;
 use crate::harness::{
     LaneInvocationMode, LaneRoleChoices, LaneRouteTarget, NOT_LOGGED_IN_CAUSE,
     NativeInvocationRequest, NativeRouteRequest, had_no_login, infer_route_harness,
     resolve_lane_pair_config,
 };
 use crate::scheduler::ResolvedRoute;
+use crate::tracker_ops::load_pull_for_write_detailed;
 use crate::workspace_access::{
     CommandOutput, CommandRunner, LaneFiles, OsCommandRunner, PrepareFailure, PrepareStage,
     RestrictedResume, lane_tmp_prefix,
@@ -643,9 +643,13 @@ impl LaneLifecycle {
         lane: &LaneRecord,
         pr_number: u64,
     ) -> ForemandResult<ManualParkEvidence> {
-        let live = GitHubGateway::for_repo(&self.core, &lane.repo)?
-            .live_pull(pr_number)
-            .await?;
+        let (pull, live) = load_pull_for_write_detailed(&self.core, &lane.repo, pr_number, false)
+            .await?
+            .and_then(|(pull, live)| Some((pull, live?)))
+            .ok_or_else(|| ForemandError::NotFound {
+                entity: "pull_request",
+                key: format!("{}#{pr_number}", lane.repo),
+            })?;
         let refuse = |reason: &str| {
             Err(conflict(format!(
                 "lane {} stays {}: PR #{pr_number} {reason}",
@@ -667,7 +671,15 @@ impl LaneLifecycle {
             "merged" => Ok(ManualParkEvidence::Merged {
                 head_sha: live.head_sha,
             }),
-            "open" if live.auto_merge && !live.head_sha.is_empty() => Ok(ManualParkEvidence::Armed),
+            "open" if live.auto_merge && !live.head_sha.is_empty() => {
+                match self.core.landing_route(&pull).await {
+                    Ok(_) => Ok(ManualParkEvidence::Armed),
+                    Err(failure) => {
+                        let cause = ForemandError::from(failure).to_rpc_error().message;
+                        refuse(&format!("may not land: {cause}"))
+                    }
+                }
+            }
             "open" => refuse("has no auto-merge armed on its current head"),
             _ => refuse("is not open"),
         }

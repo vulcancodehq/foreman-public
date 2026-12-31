@@ -236,6 +236,7 @@ async fn full_foremand_brokerd_relayd_capability_chain_lane_socket_and_conflict_
         )))
         .with_webhook_enabled(true)
         .with_tracker_write(MockTrackerClient::with_armed_pulls())
+        .assume_no_workflow_changes()
         .start()
         .await
         .unwrap();

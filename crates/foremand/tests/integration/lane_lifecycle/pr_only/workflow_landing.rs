@@ -1,7 +1,7 @@
 use foreman_protocol::relay::{RELAY_WORKFLOW_LAND_OP, RelayWorkflowLandMode as Mode};
 use foreman_protocol::{DisarmAction, EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, RearmResult};
-use foremand::DaemonCore;
 use foremand::tracker_ops::handle_disarm;
+use foremand::{DaemonCore, ERR_CONFLICT};
 
 use super::*;
 
@@ -331,6 +331,77 @@ fn an_approval_parks_a_lane_only_on_a_landable_workflow_verdict() {
             let left = rig.daemon.core().store.owed_follow_ups(NAME).await.unwrap();
             assert_eq!(!left.is_empty(), owed, "{case}: {left:?}");
             rig.finish(&id).await;
+        });
+    }
+}
+
+#[test]
+fn a_requested_park_needs_a_landable_verdict_on_the_live_head_unless_merged() {
+    const MERGED: &str = "merged";
+    for (last, by_lane) in [NONE, TIER1, MERGED]
+        .into_iter()
+        .flat_map(|last| [(last, false), (last, true)])
+    {
+        let case = format!("{last} by_lane={by_lane}");
+        let tmp = TempDir::new().unwrap();
+        let relay = Relay::start(tmp.path());
+        run(async {
+            let rig = rig(tmp.path(), &relay, false, "squash").await;
+            let id = rig.running_lane().await;
+            let token = {
+                let specs = rig.runtime.captured_specs.lock().unwrap();
+                specs[0].capability_token.clone().unwrap()
+            };
+            let lane_sock = rig.daemon.lane_socket_path().unwrap();
+            let (sock, park) = if by_lane {
+                (lane_sock, json!({ "capability": token, "pr_number": PR }))
+            } else {
+                let park = json!({ "attempt_id": id, "pr_number": PR });
+                (rig.daemon.socket_path(), park)
+            };
+            rig.open_pull(false).await;
+            rig.github.arm_pull(NAME, PR);
+            let live_head = "c".repeat(40);
+            rig.github.update_pull(NAME, PR, |pull| {
+                pull["headRefOid"] = json!(live_head);
+            });
+            let running = get_lane(&rig.daemon, &id).await;
+            assert_eq!(running.state, LaneState::Running, "{case}");
+
+            let refused = async |verdict: &str| {
+                let answer = rpc(sock, "lane.park_armed", park.clone()).await;
+                let code = answer.error().map(|error| error.code.as_str());
+                assert_eq!(code, Some(ERR_CONFLICT), "{case} {verdict}: {answer:?}");
+                assert_eq!(get_lane(&rig.daemon, &id).await, running, "{case}");
+                rpc_ok(lane_sock, "status", json!({ "capability": token })).await;
+            };
+            let verdicts = [HOLD, "unknown", "stale", "error", "malformed"];
+            for verdict in verdicts {
+                relay.set(verdict, Arming::Arms);
+                refused(verdict).await;
+            }
+            let asked = relay.calls(RELAY_CLASSIFY_WORKFLOW_PR_OP);
+            assert_eq!(asked.len(), verdicts.len(), "{case}");
+            for params in asked {
+                assert_eq!(params["expected_head_oid"], json!(live_head), "{case}");
+            }
+
+            let expected = if last == MERGED {
+                fs::remove_file(&relay.server.socket_path).unwrap();
+                refused("unreachable").await;
+                rig.github.update_pull(NAME, PR, |pull| {
+                    pull["state"] = json!("MERGED");
+                });
+                LaneState::Merged
+            } else {
+                relay.set(last, Arming::Arms);
+                LaneState::ParkedArmed
+            };
+            rpc_ok(sock, "lane.park_armed", park.clone()).await;
+            assert_eq!(get_lane(&rig.daemon, &id).await.state, expected, "{case}");
+            assert_eq!(relay.landings(), json!([]), "{case}");
+            assert!(rig.mutations().is_empty(), "{case}");
+            rig.daemon.shutdown().await.unwrap();
         });
     }
 }

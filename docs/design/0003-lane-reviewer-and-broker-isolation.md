@@ -32,6 +32,8 @@ Lane-side Pair forwards its seven review-lifecycle commands through the helper, 
 
 D4 keeps PR checks on the existing self-hosted capacity while changing the trust source. PR-title and PR-body checks run on `pull_request_target` using the default branch's workflow and trusted scripts, without checking out the PR head. Runner groups must restrict execution to selected default-branch workflows, and the lanes App must lose workflows permission. Workflow changes become founder work ([CI profiles](../commands.md#foreman-ci-profile)).
 
+> **Superseded in part, 2026-12-31:** [design record 0005](0005-autonomous-workflow-publication.md) lets autonomous modes on an opted-in host publish statically gated workflow changes through an optional `workflow_app`. The founder-only rule remains the default, and the lanes App still has no workflows permission.
+
 Doctor probes secrets, sudo entries, helpers, token scope, runner groups, App workflows permission, the check issuer and PR runner triggers. Machine probes run through the existing founder-to-lane boundary; organization reads use the founder's `gh` login. Missing scopes or failed reads give uncertainty, never assumed success. With a broker configured, the existing lane-credential check reads installation metadata through that login rather than requiring a now-protected PEM ([#779](https://github.com/vulcancodehq/foreman/issues/779), coordinator decision D2, 2026-10-23).
 
 ## 4. Alternatives rejected

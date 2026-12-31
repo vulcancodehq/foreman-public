@@ -15,6 +15,7 @@
 - [Design record 0002](design/0002-coordinator-session-handoff.md): coordinator session handoff investigation.
 - [Design record 0003](design/0003-lane-reviewer-and-broker-isolation.md): lane, reviewer and broker isolation decisions.
 - [Design record 0004](design/0004-container-lane-backend.md): container lane backend on llm-box, comparison and spike plan.
+- [Design record 0005](design/0005-autonomous-workflow-publication.md): opt-in autonomous workflow publication, its security gates and rollout.
 - [Private visual assessment](pilot/visual-assessment.md): regional vision review, evidence integrity and local reports.
 - [Visual QA scenarios](pilot/visual-qa-scenarios.md): versioned pilot inputs and read-only validation.
 

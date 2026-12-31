@@ -10,6 +10,9 @@ fn review(n: u8, state: ReviewState) -> SidecarRow {
         id: attempt(n),
         repo: REPO.to_owned(),
         pr: Some(9),
+        origin_issue: None,
+        corr_issue: None,
+        harness: None,
         model: None,
         error: None,
         status: SidecarStatus::Review {

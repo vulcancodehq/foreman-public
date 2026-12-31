@@ -1,3 +1,4 @@
+use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{LaneAccount, LaneState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -121,6 +122,8 @@ pub struct Entry {
     pub route: Option<String>,
     pub account: Option<LaneAccount>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub harness: Option<ExportHarness>,
     pub designer: bool,
     pub pr: Option<u64>,
     pub head: Option<String>,
@@ -146,6 +149,7 @@ impl Entry {
             route: None,
             account: None,
             model: None,
+            harness: None,
             designer: false,
             pr: None,
             head: None,
@@ -166,16 +170,31 @@ impl Entry {
         self.retained_at.is_none()
     }
 
-    /// Takes the fields that events do not carry.
+    /// Takes the fields that events do not carry. Another route has another model and harness.
     pub fn enrich(&mut self, row: &LaneRow) {
         self.attempt_num = Some(row.attempt_num);
+        self.designer |= row.skill.as_deref() == Some("pair:design");
+        let mut routes = self.route.iter().zip(&row.route);
+        if routes.any(|(known, current)| known != current) {
+            self.model = None;
+            self.harness = None;
+        }
         self.route = row.route.clone().or(self.route.take());
         self.account = row.account.or(self.account);
         self.pr = row.pr.or(self.pr);
     }
 
+    /// Starts a new generation, whose route, model and harness are not known yet.
     pub fn resume(&mut self, reason: Option<String>) {
-        self.phase = Phase::Working { resumed: reason };
+        self.route = None;
+        self.model = None;
+        self.harness = None;
+        self.run(reason);
+    }
+
+    /// Marks the lane as running, with the reason if it was resumed.
+    pub fn run(&mut self, resumed: Option<String>) {
+        self.phase = Phase::Working { resumed };
         self.warning = None;
         self.gate = None;
         self.retained_at = None;

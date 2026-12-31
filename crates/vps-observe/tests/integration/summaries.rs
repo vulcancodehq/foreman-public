@@ -153,7 +153,7 @@ fn coord_health_keeps_the_reported_counters_only() {
 
 fn lane(repo: &str) -> Value {
     json!({"attempt_id": ATTEMPT, "repo": repo, "issue": 3, "attempt_num": 2, "state": "running",
-        "route": "default", "account": "primary", "pid": 4, "thread_id": "SECRET",
+        "skill": "SECRET", "route": "default", "account": "primary", "pid": 4, "thread_id": "SECRET",
         "workspace_path": "/SECRET", "pr_number": 9, "exit_cause": "exited(0): SECRET prose",
         "started_at": 100, "ended_at": null})
 }
@@ -161,12 +161,18 @@ fn lane(repo: &str) -> Value {
 #[test]
 fn foreman_status_drops_prose_paths_and_other_repositories() {
     let host = Host::new();
+    let skilled = |skill: &str| {
+        let mut lane = lane(REPO);
+        lane["skill"] = json!(skill);
+        lane
+    };
     let mut unnamed_lane = lane(REPO);
     unnamed_lane["repo"] = Value::Null;
     let status = json!({
         "repos": [{"repo": REPO, "checkout_path": "/SECRET", "last_sync_at": 50},
             {"repo": "acme/app", "last_sync_at": 1}, {"last_sync_at": 2}],
-        "lanes": [lane(REPO), lane("acme/app"), unnamed_lane],
+        "lanes": [lane(REPO), skilled("pair:design"), skilled("pair:implement"), skilled(" "),
+            lane("acme/app"), unnamed_lane],
         "open_notices": [{"repo": REPO, "message": "SECRET"},
             {"repo": "VulcanCodeHQ/Prospector", "message": "SECRET"},
             {"repo": "acme/app", "message": "SECRET"},
@@ -178,14 +184,18 @@ fn foreman_status_drops_prose_paths_and_other_repositories() {
         "event_cursor": 12, "workspaces_dir": "/SECRET",
     });
     host.tool("systemd-run", &print(&status));
+    let shown = |skill: Option<&str>| {
+        json!({"attempt_id": ATTEMPT, "repo": REPO, "issue": 3, "attempt_num": 2,
+            "state": "running", "skill": skill, "route": "default", "account": "primary",
+            "pr_number": 9, "started_at": 100})
+    };
     assert_eq!(
         host.answer(r#"{"verb":"foreman-status"}"#),
         json!({
             "event_cursor": 12,
             "repos": [{"repo": REPO, "last_sync_at": 50}],
-            "lanes": [{"attempt_id": ATTEMPT, "repo": REPO, "issue": 3, "attempt_num": 2,
-                "state": "running", "route": "default", "account": "primary", "pr_number": 9,
-                "started_at": 100}],
+            "lanes": [shown(Some("custom")), shown(Some("pair:design")),
+                shown(Some("pair:implement")), shown(None)],
             "open_notices": 2,
             "pressure": "warn",
             "sidecars": [{"name": "broker", "status": "reachable"},
@@ -208,7 +218,7 @@ fn foreman_lanes_are_pinned_to_one_repository() {
     assert_eq!(
         host.answer(request),
         json!({"repo": REPO, "lanes": [{"attempt_id": ATTEMPT, "repo": REPO, "issue": 3,
-            "attempt_num": 2, "state": "running", "route": "default", "account": "primary",
+            "attempt_num": 2, "state": "running", "skill": "custom", "route": "default", "account": "primary",
             "pr_number": 9, "exit_cause": "exited(0)", "started_at": "2026-12-26T10:00:00Z",
             "ended_at": null}]})
     );

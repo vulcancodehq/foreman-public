@@ -1,8 +1,9 @@
+use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{DisplayKind, LaneState};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::model::{LogEnding, LogLine, LogStream, ObserverEvent, WarningKind};
+use crate::model::{GenerationStart, LogEnding, LogLine, LogStream, ObserverEvent, WarningKind};
 
 const REPO: &str = "acme/app";
 const ID: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
@@ -144,6 +145,20 @@ fn snapshots_take_both_time_forms_and_say_if_a_row_was_unreadable() {
     for broken in [r#"{"lanes":[]}"#, r#"{"event_cursor":4}"#, "{\"event_cur"] {
         assert_eq!(records::status(broken.as_bytes()), None, "{broken}");
     }
+    for (sent, skill) in [
+        (json!("pair:implement"), Some("pair:implement")),
+        (json!("pair:design"), Some("pair:design")),
+        (json!("my:own"), Some("custom")),
+        (json!(" "), None),
+        (json!(7), None),
+        (json!(null), None),
+    ] {
+        let mut row = row(ID, json!(60));
+        row["skill"] = sent.clone();
+        let lanes = json!({"repo": REPO, "lanes": [row]}).to_string();
+        let lanes = records::lanes(lanes.as_bytes(), REPO).unwrap();
+        assert_eq!(lanes[0].skill.as_deref(), skill, "{sent}");
+    }
     let lanes = json!({"repo": "acme/other", "lanes": []}).to_string();
     assert_eq!(records::lanes(lanes.as_bytes(), REPO), None);
 }
@@ -184,15 +199,33 @@ fn log_records_are_parsed_whole_and_then_cut() {
         assert_eq!(record.lines[0].stream, LogStream::Meta);
     }
 
-    let start = log(
-        json!({"gen": 1, "seq": 1, "stream": "meta", "event": "generation_start",
-        "role": "designer", "model": "opus"}),
-    );
-    let start = start.unwrap();
+    let start = |event: &str, role: Value, harness: Value, model: Value| {
+        let record = log(json!({"gen": 1, "seq": 1, "stream": "meta", "event": event,
+            "role": role, "harness": harness, "model": model}));
+        record.unwrap().generation_start
+    };
+    let known = |event| start(event, json!("designer"), json!("codex"), json!("@preset/x"));
     assert_eq!(
-        (start.designer, start.model.as_deref()),
-        (true, Some("opus"))
+        known("generation_start"),
+        Some(GenerationStart {
+            designer: true,
+            harness: Some(ExportHarness::Codex),
+            model: Some("@preset/x".to_owned()),
+        })
     );
+    assert_eq!(known("generation_end"), None);
+    let unknown = Some(GenerationStart {
+        designer: false,
+        harness: None,
+        model: None,
+    });
+    for (role, harness, model) in [
+        (json!(null), json!(null), json!(null)),
+        (json!("judge"), json!("from_the_future"), json!("two words")),
+        (json!(7), json!({}), json!([])),
+    ] {
+        assert_eq!(start("generation_start", role, harness, model), unknown);
+    }
     let command = log(json!({"stream": "command", "text": "no log", "event": null})).unwrap();
     assert_eq!(
         (command.position, command.lines[0].text.as_str()),
@@ -318,9 +351,11 @@ fn only_a_policy_refusal_ends_the_retries() {
 #[test]
 fn both_sources_give_the_same_jobs() {
     let review = json!({"job_id": ID, "repo": REPO, "pr": 9, "kind": "discuss", "round": 2,
-        "state": "running", "verdict": null, "model": "opus", "error_code": "two words"});
+        "state": "running", "verdict": null, "model": "@preset/x", "error_code": "two words",
+        "origin_issue": 3, "corr_issue": 4, "harness": "claude"});
     let assessment = json!({"assessment_id": ID, "repo": REPO, "pr": null, "status": "partial",
-        "screens_total": 3, "screens_passed": 1, "screens_failed": 2, "error_code": "timeout"});
+        "screens_total": 3, "screens_passed": 1, "screens_failed": 2, "error_code": "timeout",
+        "origin_issue": "3", "corr_issue": 4, "harness": "from_the_future"});
     let mut refused = [review.clone(), review.clone(), review.clone()];
     refused[0]["job_id"] = json!("3F2504E0-4F89-41D3-9A0C-0305E82C3301");
     refused[1]["state"] = json!("from_the_future");
@@ -333,6 +368,16 @@ fn both_sources_give_the_same_jobs() {
     assert_eq!(snapshot.rows, direct.map(Option::unwrap));
     assert_eq!(snapshot.rows[0].error, None);
     assert_eq!(snapshot.rows[1].error.as_deref(), Some("timeout"));
+    let facts = snapshot.rows.iter();
+    let facts = facts.map(|row| (row.origin_issue, row.corr_issue, row.harness));
+    assert_eq!(
+        facts.collect::<Vec<_>>(),
+        [
+            (Some(3), Some(4), Some(ExportHarness::Claude)),
+            (None, Some(4), None)
+        ]
+    );
+    assert_eq!(snapshot.rows[0].model.as_deref(), Some("@preset/x"));
     assert_eq!(records::sidecars(b"{}"), None);
 }
 

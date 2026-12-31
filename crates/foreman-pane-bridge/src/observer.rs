@@ -77,6 +77,20 @@ pub struct Ledger {
     pub history: VecDeque<Evicted>,
 }
 
+impl Ledger {
+    /// The issue of the tracked attempts with this pull request, if they all agree on one.
+    pub fn unique_tracked_issue(&self, repo: &str, pr: Option<u64>) -> Option<u64> {
+        let pr = Some(pr?);
+        let mut issues = self
+            .entries
+            .values()
+            .filter(|entry| entry.pr == pr && entry.repo.eq_ignore_ascii_case(repo))
+            .map(|entry| entry.issue);
+        let issue = issues.next()?;
+        issues.all(|other| other == issue).then_some(issue)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Input {
     Tick,
@@ -134,6 +148,13 @@ struct Unresolved {
     deadline: i64,
 }
 
+/// A lanes query whose answer is awaited.
+struct AskedLanes {
+    repo: String,
+    /// A lane resumed since, so the answer may tell of the generation before.
+    is_stale: bool,
+}
+
 /// When the next snapshot is due, and what was applied when the pending one was asked for.
 #[derive(Default)]
 struct Snapshots {
@@ -151,7 +172,7 @@ pub struct Observer {
     unresolved: Vec<Unresolved>,
     /// Attempts whose end was seen, so that an older answer cannot bring them back.
     ended: VecDeque<Uuid>,
-    asked_lanes: Vec<String>,
+    asked_lanes: Vec<AskedLanes>,
     health: Option<CoordinatorHealth>,
     /// The status that the pane of the coordinator printed last.
     reported: Option<health::Status>,
@@ -558,17 +579,28 @@ impl Observer {
             .entries
             .entry(id.clone())
             .or_insert_with(|| Entry::new(row.attempt, &row.repo, row.issue));
-        entry.enrich(row);
-        if live && !entry.is_live() {
+        let is_resumed = row.state == LaneState::Running && !entry.is_live();
+        if is_resumed {
             entry.resume(None);
             self.effects.extend(self.follows.restart(&id));
-        } else if !live && entry.is_live() {
+        }
+        entry.enrich(row);
+        if !live && entry.is_live() {
             entry.end_as(row, now);
+        }
+        if is_resumed {
+            self.outdate_lanes(&row.repo);
         }
     }
 
     fn on_lanes(&mut self, repo: &str, rows: Option<Vec<LaneRow>>, now: i64) {
-        self.asked_lanes.retain(|asked| asked != repo);
+        let mut asked = self.asked_lanes.iter();
+        let answered = asked.position(|asked| asked.repo.eq_ignore_ascii_case(repo));
+        let answered = answered.map(|index| self.asked_lanes.swap_remove(index));
+        if answered.is_some_and(|asked| asked.is_stale) {
+            self.ask_lanes(repo);
+            return;
+        }
         for row in rows.iter().flatten() {
             self.adopt(row, false, now);
         }
@@ -576,20 +608,38 @@ impl Observer {
     }
 
     fn ask_lanes(&mut self, repo: &str) {
-        if !self.asked_lanes.iter().any(|asked| asked == repo) {
-            self.asked_lanes.push(repo.to_owned());
+        let mut asked = self.asked_lanes.iter();
+        if !asked.any(|asked| asked.repo.eq_ignore_ascii_case(repo)) {
+            self.asked_lanes.push(AskedLanes {
+                repo: repo.to_owned(),
+                is_stale: false,
+            });
             self.effects
                 .push(Effect::Ask(Query::Lanes(repo.to_owned())));
         }
     }
 
-    fn on_log(&mut self, token: u64, record: LogRecord, now: i64) {
-        let Some(id) = self.follows.accept(token, &record) else {
+    fn outdate_lanes(&mut self, repo: &str) {
+        for asked in &mut self.asked_lanes {
+            asked.is_stale |= asked.repo.eq_ignore_ascii_case(repo);
+        }
+    }
+
+    /// A repeated start still tells who runs the lane. A reader prints only the newest
+    /// generation, which Foreman commits together with the event of a resume.
+    fn on_log(&mut self, token: u64, mut record: LogRecord, now: i64) {
+        let Some(id) = self.follows.id(token).cloned() else {
             return;
         };
-        if let Some(entry) = self.ledger.entries.get_mut(&id) {
-            entry.designer |= record.designer;
-            entry.model = record.model.or(entry.model.take());
+        let Some(entry) = self.ledger.entries.get_mut(&id) else {
+            return;
+        };
+        if let Some(start) = record.generation_start.take() {
+            entry.designer |= start.designer;
+            entry.model = start.model;
+            entry.harness = start.harness;
+        }
+        if self.follows.accept(token, &record).is_some() {
             self.show(&id, record.lines, now);
         }
     }
@@ -696,6 +746,9 @@ impl Observer {
     ) {
         let id = AgentId::lane(attempt);
         self.ended.retain(|ended| *ended != attempt);
+        if resumed.is_some() {
+            self.outdate_lanes(repo);
+        }
         self.ask_lanes(repo);
         if is_missed && !self.ledger.entries.contains_key(&id) {
             return;
@@ -707,8 +760,10 @@ impl Observer {
             .or_insert_with(|| Entry::new(attempt, repo, issue));
         if resumed.is_some() {
             self.effects.extend(self.follows.restart(&id));
+            entry.resume(resumed);
+        } else {
+            entry.run(None);
         }
-        entry.resume(resumed);
     }
 
     fn finish(&mut self, attempt: Uuid, now: i64, phase: impl FnOnce(&mut Entry) -> Phase) {

@@ -1,5 +1,121 @@
 # Changelog
 
+## 0.339.0 — 2026-12-30
+
+### feat(status): show advisory default-branch health per repository
+
+#### What changed
+
+- `foreman status --json` adds an optional `main_health` object to each `repos[]` entry: the newest default-branch commit, the last one that passed or failed with its open incident, and the same for the declared release checks.
+- `foreman status` prints one advisory line for each repository that has this object.
+- `foremand` evaluates it from its stored commits and cached configuration, without a GitHub request. The field is absent when either is missing.
+
+#### Why
+
+Default-branch failures are advisory and no longer appear in the plan, and the watcher announces no failure that was already there at its first observation. Nothing showed an operator at startup that the default branch was red.
+
+#### Decisions
+
+- Default-branch health changes neither the exit status nor what the plan admits.
+- Only release checks declared in `.github/foreman.yml` are evaluated. Releases detected from workflow files are left out.
+- `bootstrap` shares the schema definition but does not populate the field.
+
+### feat(cli): auto-resolve issue targets to Epics or single issues
+
+#### What changed
+
+- `bootstrap`, `plan`, `reconcile`, `refine`, `handover`, `recovery-prompt`, `launch` and `resume` accept a repeatable `--target <ISSUE>`. An Epic or an issue with open sub-issues resolves to `--under`, and any other open issue to `--issue`. Several targets form a union.
+- `bootstrap` reports the result in the optional `resolved_targets` field when `--target` or a bare issue was passed.
+- `/foreman coordinate` hands plain issue references off as `--target`, and the coordinator reports and carries the resolved scope.
+
+#### Why
+
+Naming an Epic as "issue 2128" scoped the coordinator to the container itself instead of its descendants.
+
+#### Decisions
+
+- A target that is not an open work issue or fails lint exits 2 and asks for `--under` or `--issue`.
+- Explicit `--issue` and `--under` keep their meaning and cannot be combined with `--target`.
+
+### fix(contract): match the remaining command schemas to v2 output
+
+#### What changed
+
+The `stop`, `retire`, `rearm`, `disarm`, `capacity` and `capacity-clear` definitions in `command-results.schema.json` describe the JSON the commands emit. `notify` accepts only its two v2 shapes. The v1 definitions that nothing else used are gone, and `OUTPUT_FORMAT_VERSION` is `2`.
+
+The visual assessment page says that `visual_qa.incremental_rounds` is deprecated and ignored.
+
+#### Why
+
+These schemas still described version 1 results, so they rejected valid `output:2` JSON. The page described a setting that Foreman ignores as if it worked.
+
+### fix(docs): remove stale Pair delegation docs and dead wrappers
+
+#### What changed
+
+- The architecture, isolation and Visual QA pilot docs no longer describe the retired Pair delegation keys as active.
+- `foreman-reviewerd` and `foreman-runtime::subprocess` no longer export env-allowlist helpers that nothing calls.
+- `foreman-bench` uses the default mirror authentication of `LaneLifecycle` and no longer depends on `foreman-git`.
+
+#### Why
+
+The closure review of Epic #2132 found these leftovers. Runtime behaviour does not change.
+
+### fix(foremand): normalize blank check issuers and unknown App IDs
+
+#### What changed
+
+Live, webhook and delta check runs now use the same issuer rule: the App slug, or the App name when the slug is missing or blank. A check run whose App ID is missing, invalid or zero now has no App ID, so a PR check summary names only a real competing App.
+
+#### Why
+
+A delta check run with a blank slug lost its issuer even when the App had a name. A check run without a usable App ID was reported as `GitHub App 0`, which could hide a real competing App.
+
+### fix(ci): start tracker lint without foreman service accounts
+
+#### What changed
+
+The scheduled `Tracker` workflow starts its temporary `foremand` with a private broker socket path and a `drop_uid_gid` lane identity. It no longer needs the `foreman-broker` or `foreman-lane` OS accounts.
+
+#### Why
+
+GitHub Actions runners have neither account, so `foremand` exited before the workflow could lint the tracker.
+
+#### Decisions
+
+- Use the existing `--broker-socket` and `--config` flags. `foremand` still refuses to start without the accounts when it uses the system broker socket or the default lane identity.
+
+### fix(foremand): trust only the reviewer App in goal outcomes
+
+#### What changed
+
+The planning snapshot now applies the same `Pair review` rule as the rest of `foremand`: only the latest run of the configured Reviewer App counts. Other checks are kept as before.
+
+#### Why
+
+The snapshot copied every stored `Pair review` entry. A run from another App, or an older failed run next to a newer passing one, could switch a goal between `waiting` and `unresolved`.
+
+#### Decisions
+
+- Pull request checks in the snapshot carry only a name and a state. Nothing reads their optional `issuer`, `run`, `job` and `url` fields, and the snapshot schema is unchanged.
+
+### fix(ingress): deduplicate superseded check runs on GitHub fetch and record main-health sweep changes
+
+#### What changed
+
+- Deduplicated fetched GitHub check runs in `read_commit_checks` after collecting all pages and before appending combined commit statuses, dropping strictly lower check-run IDs among fully identified ordinary check runs sharing `(name, issuer, app_id)` while preserving highest-ID ties, ambiguous rows, commit statuses, and `Pair review` runs.
+- Updated `Store::merge_main_health_read` to return `MainHealthMerge { confirmed, changed }` by comparing stored and effective persisted commit windows inside the existing write transaction (ignoring incidental check order) and skipping redundant rewrites when nothing changed.
+- Recorded `main_health_changed` in catch-up sync findings (`DeltaSyncer::refresh_main_health`) whenever a sweep modifies persisted default-branch health.
+
+#### Why
+
+During the seven-day verification in #1961, manually re-dispatching a failed or cancelled `main` CI check created a second workflow run on the same commit. Although the webhook recorded the recovery, the next catch-up health read fetched both check runs, restored the older failure alongside the newer success, and re-announced a duplicate `health_changed` incident. Ordinary pull request checks fetched through the same reader shared the vulnerability, and default-branch health mutations were omitted from `catch-up sync findings`.
+
+#### Decisions
+
+- Keyed ordinary check-run deduplication on `(name, issuer, app_id)` using the check-run ID as the local ordering convention, assuming independent monitored gates on a commit have distinct names and avoiding extra GitHub API calls for workflow IDs.
+- Left webhook check upserts untouched; the next clean catch-up read repairs any already polluted main-health commit windows.
+
 ## 0.338.1 — 2026-12-30
 
 ### fix(foremand): isolate launch checkouts from inherited Git state

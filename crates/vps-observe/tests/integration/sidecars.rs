@@ -27,6 +27,7 @@ fn with(mut value: Value, changes: &Value) -> Value {
 
 fn review() -> Value {
     json!({"schema_version": 1, "kind": "review_job", "repo": REPO, "pr": 9, "head_sha": "SECRET",
+        "origin_issue": 3, "corr_issue": 4, "harness": "claude",
         "job_id": ATTEMPT, "reviewer_id": "SECRET", "job_kind": "review", "scope": "full",
         "round": 2, "state": "running", "verdict": null, "model": "opus", "effort": "SECRET",
         "started_at_ms": 5, "ended_at_ms": null, "error_code": null, "capture_status": "active"})
@@ -34,6 +35,7 @@ fn review() -> Value {
 
 fn assessment() -> Value {
     json!({"schema_version": 1, "kind": "qa_assessment", "repo": REPO, "pr": null,
+        "origin_issue": 3, "corr_issue": 4, "harness": "codex",
         "assessment_id": ATTEMPT, "target_kind": "SECRET", "status": "partial",
         "screens_total": 3, "screens_passed": 1, "screens_failed": 2, "model": null,
         "started_at_ms": 5, "ended_at_ms": 8, "error_code": "timeout",
@@ -51,7 +53,8 @@ fn sidecars_show_known_fields_of_the_pinned_repository() {
         with(review(), &json!({"state": "SECRET prose"})),
         with(
             review(),
-            &json!({"error_code": "SECRET prose", "model": "SECRET prose"}),
+            &json!({"error_code": "SECRET prose", "model": "SECRET prose",
+                "harness": "SECRET prose", "origin_issue": "SECRET", "corr_issue": null}),
         ),
         assessment(),
         with(assessment(), &json!({"repo": null})),
@@ -60,13 +63,16 @@ fn sidecars_show_known_fields_of_the_pinned_repository() {
     let body = format!("echo '{{'\n{}", print(&rows, 0));
     host.tool("systemd-run", &body);
     let shown = json!({"job_id": ATTEMPT, "repo": REPO, "pr": 9, "kind": "review", "round": 2,
+        "origin_issue": 3, "corr_issue": 4, "harness": "claude",
         "state": "running", "verdict": null, "model": "opus", "error_code": null,
         "capture_status": "active", "started_at_ms": 5, "ended_at_ms": null});
     assert_eq!(
         host.answer(SIDECARS),
         json!({"repo": REPO,
-            "reviews": [shown, with(shown.clone(), &json!({"model": null}))],
+            "reviews": [shown, with(shown.clone(), &json!({"model": null, "harness": null,
+                "origin_issue": null, "corr_issue": null}))],
             "assessments": [{"assessment_id": ATTEMPT, "repo": REPO, "pr": null,
+                "corr_issue": 4, "harness": "codex",
                 "status": "partial", "screens_total": 3, "screens_passed": 1,
                 "screens_failed": 2, "model": null, "error_code": "timeout",
                 "capture_status": "complete", "started_at_ms": 5, "ended_at_ms": 8}]})

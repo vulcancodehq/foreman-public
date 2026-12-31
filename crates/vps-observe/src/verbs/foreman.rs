@@ -110,10 +110,20 @@ struct ActiveLane {
     issue: u64,
     attempt_num: u64,
     state: LaneState,
+    skill: Option<&'static str>,
     route: Option<String>,
     account: Option<LaneAccount>,
     pr_number: Option<u64>,
     started_at: Option<Time>,
+}
+
+/// Names the skills of Pair, and tells no more of another one than that it is custom.
+fn skill(text: &str) -> Option<&'static str> {
+    match text {
+        "pair:implement" => Some("pair:implement"),
+        "pair:design" => Some("pair:design"),
+        _ => (!text.trim().is_empty()).then_some("custom"),
+    }
 }
 
 fn active_lane(row: Fields<'_>) -> Option<ActiveLane> {
@@ -123,6 +133,7 @@ fn active_lane(row: Fields<'_>) -> Option<ActiveLane> {
         issue: row.unsigned("issue")?,
         attempt_num: row.unsigned("attempt_num")?,
         state: row.variant("state")?,
+        skill: row.text("skill").and_then(skill),
         route: row.text("route").and_then(name),
         account: row.variant("account"),
         pr_number: row.unsigned("pr_number"),

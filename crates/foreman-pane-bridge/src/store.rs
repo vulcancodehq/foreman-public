@@ -194,6 +194,50 @@ mod tests {
     }
 
     #[test]
+    fn a_state_without_the_newer_facts_keeps_its_lanes_and_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        let (lane, review) = (format!("lane:{id}"), format!("review:{id}"));
+        let state = serde_json::json!({
+            "version": 1,
+            "scope": scope("a"),
+            "ledger": {
+                "last_applied_seq": 7,
+                "entries": {&lane: {
+                    "attempt": id, "repo": "acme/a", "issue": 3, "attempt_num": 1,
+                    "route": "default", "account": "primary", "model": "opus", "designer": false,
+                    "pr": 9, "head": null, "armed": false,
+                    "phase": {"phase": "working", "resumed": null},
+                    "warning": null, "gate": null, "retained_at": null,
+                }},
+                "sidecars": {&review: {
+                    "row": {
+                        "id": id, "repo": "acme/a", "pr": 9, "model": "opus", "error": null,
+                        "status": {"kind": "review", "is_discussion": false, "round": 1,
+                            "state": "running", "phase": null, "verdict": null},
+                    },
+                    "is_lost": false, "retained_at": null,
+                }},
+                "history": [],
+            },
+            "panes": {},
+        });
+        fs::write(temp.path().join(STATE_FILE), state.to_string()).unwrap();
+        let (_store, state) = Store::open(temp.path(), scope("a")).unwrap();
+        assert_eq!(state.ledger.last_applied_seq, Some(7));
+        let entry = &state.ledger.entries[&lane.parse().unwrap()];
+        assert_eq!(
+            (entry.model.as_deref(), entry.harness),
+            (Some("opus"), None)
+        );
+        let row = &state.ledger.sidecars[&review.parse().unwrap()].row;
+        assert_eq!(
+            (row.pr, row.origin_issue, row.corr_issue, row.harness),
+            (Some(9), None, None, None)
+        );
+    }
+
+    #[test]
     fn a_write_cut_before_its_rename_keeps_the_last_state() {
         let temp = tempfile::tempdir().unwrap();
         let (mut store, _) = Store::open(temp.path(), scope("a")).unwrap();

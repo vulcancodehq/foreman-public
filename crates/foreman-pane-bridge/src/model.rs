@@ -2,6 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
+use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{DisplayKind, LaneAccount, LaneState};
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant};
@@ -220,6 +221,8 @@ pub struct LaneRow {
     pub issue: u64,
     pub attempt_num: u32,
     pub state: LaneState,
+    /// `pair:implement`, `pair:design` or `custom`.
+    pub skill: Option<String>,
     pub route: Option<String>,
     pub account: Option<LaneAccount>,
     pub pr: Option<u64>,
@@ -440,6 +443,14 @@ pub enum LogEnding {
     Cap,
 }
 
+/// Who runs a generation. A fact that its record lacks is unknown, not unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationStart {
+    pub designer: bool,
+    pub harness: Option<ExportHarness>,
+    pub model: Option<String>,
+}
+
 /// A parsed lane log record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRecord {
@@ -448,8 +459,7 @@ pub struct LogRecord {
     /// Empty if the record only carries telemetry.
     pub lines: Vec<LogLine>,
     pub ending: Option<LogEnding>,
-    pub designer: bool,
-    pub model: Option<String>,
+    pub generation_start: Option<GenerationStart>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +511,12 @@ pub struct SidecarRow {
     pub id: Uuid,
     pub repo: String,
     pub pr: Option<u64>,
+    #[serde(default)]
+    pub origin_issue: Option<u64>,
+    #[serde(default)]
+    pub corr_issue: Option<u64>,
+    #[serde(default)]
+    pub harness: Option<ExportHarness>,
     pub model: Option<String>,
     pub error: Option<String>,
     pub status: SidecarStatus,

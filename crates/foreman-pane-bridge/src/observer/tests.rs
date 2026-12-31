@@ -1,7 +1,11 @@
+use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{DisplayKind, LaneState};
 
 use super::*;
-use crate::model::{AgentState, BlockedKind, Gap, LogEnding, LogStream, WarningKind};
+use crate::model::AgentRole;
+use crate::model::{
+    AgentState, BlockedKind, Gap, GenerationStart, LogEnding, LogStream, WarningKind,
+};
 
 mod coordinator;
 mod sidecars;
@@ -22,6 +26,7 @@ fn row(n: u8, state: LaneState) -> LaneRow {
         issue: u64::from(n),
         attempt_num: 1,
         state,
+        skill: None,
         route: Some("default".to_owned()),
         account: None,
         pr: None,
@@ -170,8 +175,7 @@ fn record(generation: u32, seq: u64, text: &str) -> LogRecord {
         position: Some((generation, seq)),
         lines: vec![LogLine::plain(LogStream::Stdout, text)],
         ending: None,
-        designer: false,
-        model: None,
+        generation_start: None,
     }
 }
 
@@ -180,6 +184,35 @@ fn last_record(generation: u32, seq: u64) -> LogRecord {
         ending: Some(LogEnding::Generation),
         ..record(generation, seq, "[generation_end: complete]")
     }
+}
+
+fn first_record(generation: u32, harness: Option<ExportHarness>, model: Option<&str>) -> LogRecord {
+    LogRecord {
+        generation_start: Some(GenerationStart {
+            designer: false,
+            harness,
+            model: model.map(str::to_owned),
+        }),
+        ..record(generation, 1, "[generation_start]")
+    }
+}
+
+type Facts<'a> = (Option<&'a str>, Option<&'a str>, Option<ExportHarness>);
+
+fn facts(rig: &Rig, n: u8) -> Facts<'_> {
+    let entry = &rig.observer.ledger().entries[&AgentId::lane(attempt(n))];
+    (
+        entry.route.as_deref(),
+        entry.model.as_deref(),
+        entry.harness,
+    )
+}
+
+fn on_route(route: Option<&str>) -> Vec<LaneRow> {
+    vec![LaneRow {
+        route: route.map(str::to_owned),
+        ..row(1, LaneState::Running)
+    }]
 }
 
 fn texts(effects: &[Effect]) -> Vec<&str> {
@@ -425,6 +458,200 @@ fn a_resume_reads_the_newer_generation_in_the_same_pane() {
 
     rig.wait(DONE_MS);
     assert_eq!(rig.shown(1), working("resumed (conflict)"), "never expires");
+}
+
+#[test]
+fn a_resume_forgets_the_last_generation_until_the_new_reader_tells_the_current_one() {
+    let old = (Some("default"), Some("opus"), Some(ExportHarness::Claude));
+    let first = first_record(1, Some(ExportHarness::Claude), Some("opus"));
+    let second = first_record(2, Some(ExportHarness::Codex), Some("@preset/x"));
+    let capped = LogRecord {
+        ending: Some(LogEnding::Cap),
+        ..record(2, 2, "[cap_reached]")
+    };
+    let read_before_the_resume = [
+        vec![],
+        vec![last_record(1, 2)],
+        vec![last_record(1, 2), second.clone()],
+        vec![second.clone(), capped],
+    ];
+    for (has_event, read) in [true, false]
+        .into_iter()
+        .flat_map(|has_event| read_before_the_resume.clone().map(|read| (has_event, read)))
+    {
+        let what = format!("event {has_event}, read {read:?}");
+        let mut rig = Rig::new(Ledger::default());
+        rig.send(Input::Tick);
+        let token = follow_token(&rig.send(snapshot(10, running(&[1]))));
+        rig.send(Input::Log(token, first.clone()));
+        rig.event(11, started(1));
+        if has_event {
+            rig.event(12, exited(1, "exited_with_pr", Some(9)));
+        } else {
+            rig.send(snapshot(12, vec![row(1, LaneState::ParkedArmed)]));
+        }
+        assert_eq!(facts(&rig, 1), old, "only a resume forgets: {what}");
+        let is_shown = read.iter().any(|record| record.position >= second.position);
+        for record in read {
+            rig.send(Input::Log(token, record));
+        }
+
+        let effects = if has_event {
+            rig.event(13, resumed(1))
+        } else {
+            let effects = rig.send(snapshot(12, vec![row(1, LaneState::Resuming)]));
+            assert_eq!(effects, [], "no new generation is committed: {what}");
+            rig.send(snapshot(13, running(&[1])))
+        };
+        rig.send(Input::Log(token, first.clone()));
+        let route = (!has_event).then_some("default");
+        assert_eq!(facts(&rig, 1), (route, None, None), "{what}");
+
+        let shown = rig.send(Input::Log(follow_token(&effects), second.clone()));
+        assert_eq!(texts(&shown).is_empty(), is_shown, "{what}");
+        for _stale_then_fresh in 0..2 {
+            rig.send(Input::Lanes(REPO.to_owned(), Some(running(&[1]))));
+        }
+        assert_eq!(
+            facts(&rig, 1),
+            (
+                Some("default"),
+                Some("@preset/x"),
+                Some(ExportHarness::Codex)
+            ),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn only_another_known_route_or_generation_replaces_the_model_and_harness() {
+    let claude = Some(ExportHarness::Claude);
+    let mut rig = Rig::new(Ledger::default());
+    rig.send(Input::Tick);
+    let token = follow_token(&rig.send(snapshot(10, on_route(None))));
+    rig.send(Input::Log(token, first_record(1, claude, Some("opus"))));
+    for (route, expected) in [
+        (Some("a"), (Some("a"), Some("opus"), claude)),
+        (None, (Some("a"), Some("opus"), claude)),
+        (Some("a"), (Some("a"), Some("opus"), claude)),
+        (Some("b"), (Some("b"), None, None)),
+    ] {
+        let effects = rig.send(snapshot(10, on_route(route)));
+        assert_eq!(effects, [], "the reader goes on: {route:?}");
+        assert_eq!(facts(&rig, 1), expected, "{route:?}");
+    }
+    for (sent, model, harness) in [
+        (first_record(2, claude, Some("opus")), Some("opus"), claude),
+        (record(2, 2, "text"), Some("opus"), claude),
+        (first_record(3, claude, None), None, claude),
+        (first_record(4, None, Some("opus")), Some("opus"), None),
+    ] {
+        rig.send(Input::Log(token, sent.clone()));
+        assert_eq!(facts(&rig, 1), (Some("b"), model, harness), "{sent:?}");
+    }
+}
+
+#[test]
+fn a_lane_answer_from_before_a_resume_is_discarded_and_asked_for_again() {
+    let codex = Some(ExportHarness::Codex);
+    let current = (Some("b"), Some("@preset/x"), codex);
+    let lanes = Effect::Ask(Query::Lanes(REPO.to_owned()));
+    for (has_event, is_capped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("event {has_event}, capped {is_capped}");
+        let mut rig = Rig::new(Ledger::default());
+        rig.send(Input::Tick);
+        rig.send(snapshot(10, on_route(Some("a"))));
+        let effects = rig.event(11, started(1));
+        assert_eq!(effects, std::slice::from_ref(&lanes), "{what}");
+        let effects = if has_event {
+            rig.event(12, resumed(1))
+        } else {
+            rig.send(snapshot(12, vec![row(1, LaneState::ParkedArmed)]));
+            let mut rows = on_route(Some("b"));
+            rows[0].repo = REPO.to_uppercase();
+            rig.send(snapshot(12, rows))
+        };
+        assert!(!effects.contains(&lanes), "one query at a time: {what}");
+        let token = follow_token(&effects);
+        rig.send(Input::Log(token, first_record(2, codex, Some("@preset/x"))));
+        if is_capped {
+            let capped = LogRecord {
+                ending: Some(LogEnding::Cap),
+                ..record(2, 2, "[cap_reached]")
+            };
+            rig.send(Input::Log(token, capped));
+        }
+
+        let stale = Input::Lanes(REPO.to_owned(), Some(on_route(Some("a"))));
+        assert_eq!(rig.send(stale), std::slice::from_ref(&lanes), "{what}");
+        let effects = rig.send(snapshot(12, on_route(Some("b"))));
+        assert_eq!(effects, [], "{what}");
+        assert_eq!(facts(&rig, 1), current, "{what}");
+        let fresh = Input::Lanes(REPO.to_owned(), Some(on_route(Some("b"))));
+        assert_eq!(rig.send(fresh), [], "{what}");
+
+        if is_capped {
+            rig.send(Input::LogEnded(token, LogEnd::Ended));
+            for _ in 0..3 {
+                let mut effects = rig.wait(MAX_BACKOFF_MS);
+                effects.extend(rig.send(snapshot(12, on_route(Some("b")))));
+                let is_read = |effect: &Effect| matches!(effect, Effect::Follow { .. });
+                assert!(!effects.iter().any(is_read), "a full log is read once");
+            }
+        }
+        assert_eq!(facts(&rig, 1), current, "{what}");
+    }
+}
+
+#[test]
+fn a_design_skill_makes_a_designer_for_good() {
+    let mut rig = Rig::new(Ledger::default());
+    rig.send(Input::Tick);
+    for (skill, role) in [
+        (Some("pair:implement"), AgentRole::Lane),
+        (Some("pair:design"), AgentRole::Design),
+        (None, AgentRole::Design),
+    ] {
+        let mut lanes = running(&[1]);
+        lanes[0].skill = skill.map(str::to_owned);
+        rig.send(snapshot(10, lanes));
+        let view = &rig.observer.views(rig.now)[&AgentId::lane(attempt(1))];
+        assert_eq!(view.role, role, "{skill:?}");
+    }
+}
+
+#[test]
+fn a_pull_request_names_an_issue_only_if_all_its_attempts_agree() {
+    let lane = |n, issue, pr, repo: &str| LaneRow {
+        issue,
+        pr,
+        repo: repo.to_owned(),
+        ..row(n, LaneState::Running)
+    };
+    let mut rig = Rig::new(Ledger::default());
+    rig.send(Input::Tick);
+    rig.send(snapshot(
+        10,
+        vec![
+            lane(1, 3, Some(9), REPO),
+            lane(2, 3, Some(9), "Acme/App"),
+            lane(3, 4, Some(8), REPO),
+            lane(4, 5, Some(8), REPO),
+            lane(5, 6, None, REPO),
+            lane(6, 7, Some(9), "acme/other"),
+        ],
+    ));
+    for (repo, pr, issue) in [
+        ("ACME/app", Some(9), Some(3)),
+        (REPO, Some(8), None),
+        (REPO, Some(7), None),
+        (REPO, None, None),
+        ("acme/other", Some(9), Some(7)),
+    ] {
+        let found = rig.observer.ledger().unique_tracked_issue(repo, pr);
+        assert_eq!(found, issue, "{repo} {pr:?}");
+    }
 }
 
 const DONE_MS: i64 = DEFAULT_DONE_RETENTION_MS;

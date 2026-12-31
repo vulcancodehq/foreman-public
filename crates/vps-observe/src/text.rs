@@ -35,6 +35,13 @@ pub(crate) fn name(text: &str) -> Option<String> {
     })
 }
 
+/// Accepts a model ID such as `@preset/x` or `vendor/model:tag`.
+pub(crate) fn model_id(text: &str) -> Option<String> {
+    bounded(text, MAX_CODE_BYTES, |c| {
+        c.is_ascii_alphanumeric() || "-_./:@".contains(c)
+    })
+}
+
 /// Accepts a single snake-case word such as an event type.
 pub(crate) fn word(text: &str) -> Option<String> {
     bounded(text, MAX_CODE_BYTES, |c| c.is_ascii_lowercase() || c == '_')

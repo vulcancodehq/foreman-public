@@ -1,5 +1,7 @@
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
-use foreman_protocol::telemetry::{ExportErrorCode, ExportJobKind, ExportJobState, ExportVerdict};
+use foreman_protocol::telemetry::{
+    ExportErrorCode, ExportHarness, ExportJobKind, ExportJobState, ExportVerdict,
+};
 use foreman_protocol::{DisplayLine, OutputStream};
 use serde::Serialize;
 use serde_json::Value;
@@ -20,10 +22,13 @@ struct Review {
     job_id: String,
     repo: &'static str,
     pr: u64,
+    origin_issue: Option<u64>,
+    corr_issue: Option<u64>,
     kind: ExportJobKind,
     round: u64,
     state: ExportJobState,
     verdict: Option<ExportVerdict>,
+    harness: Option<ExportHarness>,
     model: Option<String>,
     error_code: Option<ExportErrorCode>,
     capture_status: Option<CaptureStatus>,
@@ -36,10 +41,12 @@ struct Assessment {
     assessment_id: String,
     repo: &'static str,
     pr: Option<u64>,
+    corr_issue: Option<u64>,
     status: AssessmentStatus,
     screens_total: u64,
     screens_passed: u64,
     screens_failed: u64,
+    harness: Option<ExportHarness>,
     model: Option<String>,
     error_code: Option<ExportErrorCode>,
     capture_status: Option<CaptureStatus>,
@@ -59,10 +66,13 @@ fn review(row: Fields<'_>) -> Option<Review> {
         job_id: record_id(row, "job_id")?,
         repo: REPO,
         pr: row.unsigned("pr")?,
+        origin_issue: row.unsigned("origin_issue"),
+        corr_issue: row.unsigned("corr_issue"),
         kind: row.variant("job_kind")?,
         round: row.unsigned("round")?,
         state: row.variant("state")?,
         verdict: row.variant("verdict"),
+        harness: row.variant("harness"),
         model: row.text("model").and_then(name),
         error_code: row.variant("error_code"),
         capture_status: row.variant("capture_status"),
@@ -76,10 +86,12 @@ fn assessment(row: Fields<'_>) -> Option<Assessment> {
         assessment_id: record_id(row, "assessment_id")?,
         repo: REPO,
         pr: row.unsigned("pr"),
+        corr_issue: row.unsigned("corr_issue"),
         status: row.variant("status")?,
         screens_total: row.unsigned("screens_total")?,
         screens_passed: row.unsigned("screens_passed")?,
         screens_failed: row.unsigned("screens_failed")?,
+        harness: row.variant("harness"),
         model: row.text("model").and_then(name),
         error_code: row.variant("error_code"),
         capture_status: row.variant("capture_status"),

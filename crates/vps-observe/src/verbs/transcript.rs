@@ -1,6 +1,8 @@
-use foreman_protocol::observability::CaptureStatus;
+use foreman_protocol::observability::{CaptureStatus, GenerationRole};
+use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{DisplayLine, OutputStream};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::docker;
 use super::foreman::{FOREMAN, REPO, STREAM_SECS, guest};
@@ -10,7 +12,7 @@ use crate::error::ObserveError;
 use crate::policy::Transcript;
 use crate::request::{Container, LogUnit, RecordId, Tail};
 use crate::session::{Session, Sink};
-use crate::text::{Lines, Scrubbed, Scrubber, push_record, word};
+use crate::text::{Fields, Lines, Scrubbed, Scrubber, model_id, push_record, word};
 
 /// One line of a transcript. `event` tells why text is missing.
 #[derive(Serialize)]
@@ -133,6 +135,32 @@ struct LaneRecord {
     capture_status: Option<CaptureStatus>,
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     display: Vec<DisplayLine>,
+    #[serde(skip_deserializing, flatten)]
+    generation: Option<Generation>,
+}
+
+/// Who runs a generation, which only its `generation_start` record tells.
+#[derive(Serialize)]
+struct Generation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<GenerationRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness: Option<ExportHarness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
+
+impl Generation {
+    /// Leaves out unknown values, so that they never cost the whole record.
+    fn read(line: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(line).ok()?;
+        let start = Fields(&value);
+        Some(Self {
+            role: start.variant("role"),
+            harness: start.variant("harness"),
+            model: start.text("model").and_then(model_id),
+        })
+    }
 }
 
 /// Lane records on stdout, and the messages of the `foreman` command itself on stderr.
@@ -169,7 +197,11 @@ fn project(line: &[u8], stdout: &mut Scrubber, stderr: &mut Scrubber) -> Option<
         }
         LaneStream::Meta => {
             record.text = None;
-            record.event = Some(word(record.event.as_deref()?)?);
+            let event = word(record.event.as_deref()?)?;
+            if event == "generation_start" {
+                record.generation = Generation::read(line);
+            }
+            record.event = Some(event);
             return Some(record);
         }
     }
@@ -217,7 +249,7 @@ pub(super) fn lane(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -264,6 +296,44 @@ mod tests {
                 "event": "generation_end", "capture_status": "complete"})
         );
         assert_eq!(records[0].as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn only_the_start_of_a_generation_tells_who_runs_it() {
+        let shown_facts = |stream: &str, event: &str, facts: &Value| {
+            let mut body = json!({"text": "x", "event": event});
+            let facts = facts.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(facts);
+            let [shown] = &shown(&[record(stream, body)])[..] else {
+                panic!("not one record: {stream} {event}");
+            };
+            let mut shown = shown.as_object().unwrap().clone();
+            shown.retain(|key, _| ["role", "harness", "model", "effort"].contains(&key.as_str()));
+            Value::Object(shown)
+        };
+        let facts = |model: &str| json!({"role": "designer", "harness": "codex", "model": model});
+        for model in ["opus", "@preset/deepseek-only", "qwen/qwen3:free"] {
+            let mut sent = facts(model);
+            sent["effort"] = json!("high");
+            assert_eq!(shown_facts("meta", "generation_start", &sent), facts(model));
+        }
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for unknown in [
+            json!({"role": "judge", "harness": "from_the_future", "model": token}),
+            json!({"role": 7, "harness": ["codex"], "model": {"a": 1}}),
+            json!({"role": null, "harness": null, "model": "two words"}),
+        ] {
+            let shown = shown_facts("meta", "generation_start", &unknown);
+            assert_eq!(shown, json!({}), "{unknown}");
+        }
+        for (stream, event) in [
+            ("stdout", "generation_start"),
+            ("stderr", "generation_start"),
+            ("meta", "generation_end"),
+        ] {
+            let shown = shown_facts(stream, event, &facts("opus"));
+            assert_eq!(shown, json!({}), "{stream} {event}");
+        }
     }
 
     #[test]

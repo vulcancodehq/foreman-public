@@ -2,6 +2,7 @@
 
 use chrono::DateTime;
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
+use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{
     DisplayLine, LaneAccount, LaneState, bound_display_lines, format_agent_record,
 };
@@ -9,10 +10,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::{
-    Gap, LaneRow, LogEnding, LogLine, LogRecord, LogStream, ReviewState, SidecarRow,
-    SidecarSnapshot, SidecarStatus, SidecarTranscript, StatusSnapshot, canonical_id, is_repo,
+    Gap, GenerationStart, LaneRow, LogEnding, LogLine, LogRecord, LogStream, ReviewState,
+    SidecarRow, SidecarSnapshot, SidecarStatus, SidecarTranscript, StatusSnapshot, canonical_id,
+    is_repo,
 };
-use crate::text::{MAX_DISPLAY_BYTES, clean, code};
+use crate::text::{MAX_DISPLAY_BYTES, clean, code, model_id};
 
 /// `foreman status` prints Unix seconds, and `foreman lanes` prints RFC 3339.
 #[derive(Deserialize)]
@@ -40,12 +42,27 @@ struct Row {
     issue: u64,
     attempt_num: u32,
     state: LaneState,
+    skill: Option<Value>,
     route: Option<String>,
     account: Option<LaneAccount>,
     pr_number: Option<u64>,
     exit_cause: Option<String>,
     started_at: Option<Time>,
     ended_at: Option<Time>,
+}
+
+fn skill(value: &Value) -> Option<String> {
+    let skill = match value.as_str()? {
+        blank if blank.trim().is_empty() => return None,
+        known @ ("pair:implement" | "pair:design") => known,
+        _ => "custom",
+    };
+    Some(skill.to_owned())
+}
+
+/// A harness of a newer daemon is unknown, and does not make its row unreadable.
+fn harness(value: &Value) -> Option<ExportHarness> {
+    value.as_str()?.parse().ok()
 }
 
 fn lane(value: &Value) -> Option<LaneRow> {
@@ -57,6 +74,7 @@ fn lane(value: &Value) -> Option<LaneRow> {
         issue: row.issue,
         attempt_num: row.attempt_num,
         state: row.state,
+        skill: row.skill.as_ref().and_then(skill),
         route: row.route.as_deref().and_then(code),
         account: row.account,
         pr: row.pr_number,
@@ -107,8 +125,9 @@ struct Record {
     capture_status: Option<String>,
     #[serde(flatten)]
     missing: Missing,
-    role: Option<String>,
-    model: Option<String>,
+    role: Option<Value>,
+    harness: Option<Value>,
+    model: Option<Value>,
     #[serde(default)]
     display: Vec<DisplayLine>,
 }
@@ -177,8 +196,15 @@ pub(super) fn log(line: &[u8]) -> Option<LogRecord> {
             Some("cap_reached") => Some(LogEnding::Cap),
             _ => None,
         },
-        designer: starts && record.role.as_deref() == Some("designer"),
-        model: record.model.as_deref().filter(|_| starts).and_then(code),
+        generation_start: starts.then(|| GenerationStart {
+            designer: record.role.is_some_and(|role| role == "designer"),
+            harness: record.harness.as_ref().and_then(harness),
+            model: record
+                .model
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(model_id),
+        }),
     })
 }
 
@@ -207,8 +233,7 @@ pub(super) fn oversized() -> LogRecord {
         position: None,
         lines: vec![suppressed()],
         ending: None,
-        designer: false,
-        model: None,
+        generation_start: None,
     }
 }
 
@@ -222,6 +247,9 @@ struct ReviewRow {
     job_id: String,
     repo: String,
     pr: u64,
+    origin_issue: Option<Value>,
+    corr_issue: Option<Value>,
+    harness: Option<Value>,
     kind: String,
     round: u32,
     state: ReviewState,
@@ -239,7 +267,10 @@ pub(super) fn review(value: &Value) -> Option<SidecarRow> {
         id: canonical_id(&row.job_id)?,
         repo: row.repo,
         pr: Some(row.pr),
-        model: short(row.model),
+        origin_issue: row.origin_issue.as_ref().and_then(Value::as_u64),
+        corr_issue: row.corr_issue.as_ref().and_then(Value::as_u64),
+        harness: row.harness.as_ref().and_then(harness),
+        model: row.model.as_deref().and_then(model_id),
         error: short(row.error_code),
         status: SidecarStatus::Review {
             is_discussion: row.kind == "discuss",
@@ -257,6 +288,9 @@ struct AssessmentRow {
     assessment_id: String,
     repo: String,
     pr: Option<u64>,
+    origin_issue: Option<Value>,
+    corr_issue: Option<Value>,
+    harness: Option<Value>,
     status: AssessmentStatus,
     screens_total: u64,
     screens_passed: u64,
@@ -272,7 +306,10 @@ pub(super) fn assessment(value: &Value) -> Option<SidecarRow> {
         id: canonical_id(&row.assessment_id)?,
         repo: row.repo,
         pr: row.pr,
-        model: row.model.as_deref().and_then(code),
+        origin_issue: row.origin_issue.as_ref().and_then(Value::as_u64),
+        corr_issue: row.corr_issue.as_ref().and_then(Value::as_u64),
+        harness: row.harness.as_ref().and_then(harness),
+        model: row.model.as_deref().and_then(model_id),
         error: row.error_code.as_deref().and_then(code),
         status: SidecarStatus::Qa {
             status: row.status,

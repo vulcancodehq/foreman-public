@@ -239,7 +239,7 @@ It reads one JSON object from stdin, up to the end of input: at most 4 KiB withi
 | `unit-logs`                                                                                                      | `unit` (with `.service`), `tail`       | The same                                                                              |
 | `foreman-log-lane`                                                                                               | `attempt_id`, a lowercase UUID (v4)    | Lane log records; messages of `foreman` itself have stream `command`                  |
 
-`foreman-sidecars` lists the review jobs and Visual QA assessments among the 50 newest telemetry records. Foreman data is limited to `vulcancodehq/prospector`. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB.
+`foreman-sidecars` lists the review jobs and Visual QA assessments among the 50 newest telemetry records. Foreman data is limited to `vulcancodehq/prospector`. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB. The `skill` of a lane is `pair:implement`, `pair:design`, `custom` or `null`. In `foreman-log-lane`, a `generation_start` record also has its known `role`, `harness` and `model`.
 
 `docker-logs`, `unit-logs` and the `foreman-log-*` verbs print transcripts and are refused until `/etc/vps-observe/policy.json` grants them. The file and its directory must belong to root and be writable only by root. `foreman_log_review` and `foreman_log_qa` are `false` if they are absent. All other keys are required:
 

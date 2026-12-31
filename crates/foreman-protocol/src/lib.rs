@@ -50,7 +50,9 @@ pub use broker::{BrokerPingGeneration, BrokerPingResult, BrokerPingStatus};
 pub use capability::{
     CAPABILITY_TOKEN_VERSION, CapClaims, CapabilityAudience, CapabilityError, CapabilitySecret,
     ERR_CAPABILITY_REVOKED, ERR_UNAUTHORIZED_CAPABILITY, ExpectedBinding, FOREMAN_DAEMON_UID_ENV,
-    FOREMAN_LANE_CAP_ENV, LaneAccount, MAX_CAPABILITY_TTL_SECS, is_issue_branch, sign_capability,
+    FOREMAN_LANE_CAP_ENV, LaneAccount, MAX_CAPABILITY_TTL_SECS, MAX_WORKFLOW_GRANTS,
+    WorkflowFileGrant, WorkflowGrantError, WorkflowTier, canonicalize_workflow_grants,
+    is_issue_branch, is_workflow_grant_path, sign_capability, validate_workflow_grants,
     verify_capability,
 };
 pub use control::{

@@ -1,10 +1,13 @@
 //! Per-lane HMAC-SHA256 capability token signing and verification.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
 use strum::{Display, EnumString, IntoStaticStr};
 use thiserror::Error;
@@ -101,6 +104,118 @@ impl CapabilityAudience {
     }
 }
 
+/// Maximum number of workflow files that one lane may be granted.
+pub const MAX_WORKFLOW_GRANTS: usize = 16;
+
+/// Publication tier of a granted workflow file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowTier {
+    Tier1SafeCi,
+    Tier2PrOnly,
+}
+
+/// Permission to publish one exact workflow file. Deserializes only from a map, never from a
+/// positional sequence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct WorkflowFileGrant {
+    pub path: String,
+    pub tier: WorkflowTier,
+}
+
+impl<'de> Deserialize<'de> for WorkflowFileGrant {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            path: String,
+            tier: WorkflowTier,
+        }
+
+        struct GrantVisitor;
+
+        impl<'de> Visitor<'de> for GrantVisitor {
+            type Value = WorkflowFileGrant;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a workflow grant object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let Fields { path, tier } = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(WorkflowFileGrant { path, tier })
+            }
+        }
+
+        deserializer.deserialize_map(GrantVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WorkflowGrantError {
+    #[error("{actual} workflow grants exceed the limit of {MAX_WORKFLOW_GRANTS}")]
+    TooMany { actual: usize },
+
+    #[error("{path:?} is not a .yml or .yaml file directly under .github/workflows/")]
+    InvalidPath { path: String },
+
+    #[error("workflow path {path:?} is granted more than once")]
+    DuplicatePath { path: String },
+
+    #[error("workflow grants are not sorted by path at {path:?}")]
+    Unsorted { path: String },
+}
+
+/// Returns `true` if `path` is exactly `.github/workflows/<name>.yml` or `.yaml`, without
+/// nested directories, `..` or control characters.
+pub fn is_workflow_grant_path(path: &str) -> bool {
+    path.strip_prefix(".github/workflows/")
+        .and_then(|name| {
+            name.strip_suffix(".yml")
+                .or_else(|| name.strip_suffix(".yaml"))
+        })
+        .is_some_and(|stem| {
+            !stem.is_empty() && !stem.contains('/') && !stem.chars().any(char::is_control)
+        })
+        && !path.contains("..")
+}
+
+/// Accepts only canonical grants: at most [`MAX_WORKFLOW_GRANTS`] valid, unique paths in
+/// ascending byte order.
+pub fn validate_workflow_grants(grants: &[WorkflowFileGrant]) -> Result<(), WorkflowGrantError> {
+    if grants.len() > MAX_WORKFLOW_GRANTS {
+        return Err(WorkflowGrantError::TooMany {
+            actual: grants.len(),
+        });
+    }
+    if let Some(grant) = grants
+        .iter()
+        .find(|grant| !is_workflow_grant_path(&grant.path))
+    {
+        return Err(WorkflowGrantError::InvalidPath {
+            path: grant.path.clone(),
+        });
+    }
+    for (previous, next) in grants.iter().zip(grants.iter().skip(1)) {
+        let path = || next.path.clone();
+        match previous.path.cmp(&next.path) {
+            Ordering::Less => {}
+            Ordering::Equal => return Err(WorkflowGrantError::DuplicatePath { path: path() }),
+            Ordering::Greater => return Err(WorkflowGrantError::Unsorted { path: path() }),
+        }
+    }
+    Ok(())
+}
+
+/// Sorts `grants` by path, then applies [`validate_workflow_grants`].
+pub fn canonicalize_workflow_grants(
+    mut grants: Vec<WorkflowFileGrant>,
+) -> Result<Vec<WorkflowFileGrant>, WorkflowGrantError> {
+    grants.sort_unstable();
+    validate_workflow_grants(&grants)?;
+    Ok(grants)
+}
+
 /// Claims embedded in a signed per-lane capability token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +227,9 @@ pub struct CapClaims {
     pub attempt_id: Uuid,
     pub account: LaneAccount,
     pub exp_unix: i64,
+    /// Omitted when empty so that readers without this field still accept ordinary tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_grants: Vec<WorkflowFileGrant>,
 }
 
 /// Required audience, scope, and OS peer-account binding verified against decoded claims.
@@ -413,7 +531,159 @@ mod tests {
             attempt_id: Uuid::new_v4(),
             account,
             exp_unix: 2_000_000_000,
+            workflow_grants: Vec::new(),
         }
+    }
+
+    fn grant(path: &str, tier: WorkflowTier) -> WorkflowFileGrant {
+        WorkflowFileGrant {
+            path: path.to_owned(),
+            tier,
+        }
+    }
+
+    const LEGACY_V1_CLAIMS: &str = concat!(
+        r#"{"cap_id":"00000000-0000-0000-0000-000000000001","aud":"relay","#,
+        r#""repo":"vulcancodehq/foreman","issue":10,"#,
+        r#""attempt_id":"00000000-0000-0000-0000-000000000002","#,
+        r#""account":"primary","exp_unix":2000000000}"#,
+    );
+    const LEGACY_V1_SIGNATURE: &str = "2nRbTSJNpRk2BlKPh0JGI1HZqhyT9cAeZvyLfHAWlZk";
+
+    const RELAY_PEER: ExpectedBinding<'static> = ExpectedBinding::Peer {
+        aud: CapabilityAudience::Relay,
+        account: LaneAccount::Primary,
+    };
+
+    #[test]
+    fn claims_without_workflow_grants_keep_the_legacy_v1_wire_bytes() {
+        let secret = sample_secret();
+        let token = format!(
+            "v1.{}.{LEGACY_V1_SIGNATURE}",
+            URL_SAFE_NO_PAD.encode(LEGACY_V1_CLAIMS)
+        );
+
+        let claims = verify_capability(&secret, &token, 1_000, RELAY_PEER, |_| false).unwrap();
+
+        assert_eq!(claims.workflow_grants, []);
+        assert_eq!(serde_json::to_string(&claims).unwrap(), LEGACY_V1_CLAIMS);
+        assert_eq!(sign_capability(&secret, &claims).unwrap(), token);
+    }
+
+    #[test]
+    fn workflow_grants_round_trip_and_reject_malformed_entries() {
+        let secret = sample_secret();
+        let mut claims = sample_claims(LaneAccount::Primary);
+        claims.workflow_grants = vec![
+            grant(".github/workflows/ci.yml", WorkflowTier::Tier1SafeCi),
+            grant(".github/workflows/tracker.yaml", WorkflowTier::Tier2PrOnly),
+        ];
+        let token = sign_capability(&secret, &claims).unwrap();
+        assert_eq!(
+            verify_capability(&secret, &token, 1_000, RELAY_PEER, |_| false).unwrap(),
+            claims
+        );
+
+        let wire = serde_json::to_value(&claims).unwrap();
+        assert_eq!(
+            wire["workflow_grants"],
+            serde_json::json!([
+                {"path": ".github/workflows/ci.yml", "tier": "tier1_safe_ci"},
+                {"path": ".github/workflows/tracker.yaml", "tier": "tier2_pr_only"},
+            ])
+        );
+        let path = ".github/workflows/ci.yml";
+        let entry = format!(r#"{{"path":"{path}","tier":"tier1_safe_ci"}}"#);
+        let with_entry = |entry: &str| {
+            let claims = LEGACY_V1_CLAIMS.strip_suffix('}').unwrap();
+            serde_json::from_str::<CapClaims>(&format!(r#"{claims},"workflow_grants":[{entry}]}}"#))
+        };
+        assert_eq!(
+            with_entry(&entry).unwrap().workflow_grants,
+            [grant(path, WorkflowTier::Tier1SafeCi)]
+        );
+        for invalid in [
+            format!(r#"["{path}","tier1_safe_ci"]"#),
+            "[]".to_owned(),
+            "{}".to_owned(),
+            "null".to_owned(),
+            format!(r#""{path}""#),
+            format!(r#"{{"path":"{path}"}}"#),
+            r#"{"tier":"tier1_safe_ci"}"#.to_owned(),
+            format!(r#"{{"path":"{path}","tier":"tier3"}}"#),
+            format!(r#"{{"path":"{path}","tier":"tier1_safe_ci","extra":"x"}}"#),
+            format!(r#"{{"path":"{path}","path":"{path}","tier":"tier1_safe_ci"}}"#),
+        ] {
+            assert!(with_entry(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn workflow_grant_paths_name_one_workflow_file() {
+        for (path, valid) in [
+            (".github/workflows/ci.yml", true),
+            (".github/workflows/release-binaries.yaml", true),
+            ("../foo.yml", false),
+            (".github/workflows/../foo.yml", false),
+            (".github/workflows/sub/a.yml", false),
+            (".github/workflows//a.yml", false),
+            (".github/workflows/a.txt", false),
+            (".github/workflows/a.yml/", false),
+            ("/.github/workflows/a.yml", false),
+            (".github/workflows/.yml", false),
+            (".github/workflows/a\0.yml", false),
+            (".github/workflows/a\n.yml", false),
+            (".github/workflows/a.YML", false),
+            (".GitHub/workflows/a.yml", false),
+            (".github/workflows/", false),
+            ("", false),
+        ] {
+            assert_eq!(is_workflow_grant_path(path), valid, "{path:?}");
+            assert_eq!(
+                validate_workflow_grants(&[grant(path, WorkflowTier::Tier1SafeCi)]).is_ok(),
+                valid,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_grant_lists_are_bounded_unique_and_sorted() {
+        let numbered = |count: usize| -> Vec<_> {
+            (0..count)
+                .map(|n| {
+                    grant(
+                        &format!(".github/workflows/{n:02}.yml"),
+                        WorkflowTier::Tier1SafeCi,
+                    )
+                })
+                .collect()
+        };
+        let full = numbered(MAX_WORKFLOW_GRANTS);
+        assert_eq!(validate_workflow_grants(&[]), Ok(()));
+        assert_eq!(validate_workflow_grants(&full), Ok(()));
+        assert_eq!(
+            canonicalize_workflow_grants(numbered(MAX_WORKFLOW_GRANTS + 1)),
+            Err(WorkflowGrantError::TooMany { actual: 17 })
+        );
+
+        let reversed: Vec<_> = full.iter().rev().cloned().collect();
+        assert!(matches!(
+            validate_workflow_grants(&reversed),
+            Err(WorkflowGrantError::Unsorted { .. })
+        ));
+        assert_eq!(canonicalize_workflow_grants(reversed), Ok(full));
+
+        let path = ".github/workflows/ci.yml";
+        assert_eq!(
+            canonicalize_workflow_grants(vec![
+                grant(path, WorkflowTier::Tier2PrOnly),
+                grant(path, WorkflowTier::Tier1SafeCi),
+            ]),
+            Err(WorkflowGrantError::DuplicatePath {
+                path: path.to_owned()
+            })
+        );
     }
 
     #[test]

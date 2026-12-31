@@ -125,6 +125,7 @@ impl QaBrokerClient for MockBroker {
                 status: "ok".into(),
                 generation: Uuid::new_v4(),
                 role: "qa".into(),
+                workflow_claims_supported: true,
             })
         })
     }

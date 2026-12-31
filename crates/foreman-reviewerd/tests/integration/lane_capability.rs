@@ -485,7 +485,8 @@ async fn an_expiring_capability_stops_working_and_ping_never_needs_one() {
         PeerRole::LaneRouted,
         PeerRole::Founder,
     ] {
-        assert!(lanes.call(role, "reviewer.ping", json!({})).await.is_ok());
+        let ping = lanes.call(role, "reviewer.ping", json!({})).await;
+        assert_eq!(ping.result().unwrap()["workflow_claims_supported"], true);
         let params = json!({ "capability": lanes.broker.sign(&own) });
         let refused = lanes.call(role, "reviewer.ping", params).await;
         assert_eq!(refused.error().unwrap().code, ERR_INVALID_PARAMS);

@@ -156,6 +156,7 @@ impl ReviewerBrokerClient for DummyRevBroker {
                 status: "ok".to_owned(),
                 generation: Uuid::new_v4(),
                 role: "reviewer".to_owned(),
+                workflow_claims_supported: true,
             })
         })
     }

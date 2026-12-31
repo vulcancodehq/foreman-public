@@ -1654,6 +1654,7 @@ async fn broker_ping_redacts_internal_telemetry_for_untrusted_lane_roles() {
         assert_eq!(obj["role"], json!(role));
         assert_eq!(obj["repositories"], json!([TEST_REPO]));
         assert_eq!(obj["reviewer_app_id"], json!(102));
+        assert_eq!(obj["workflow_claims_supported"], json!(true));
         assert!(
             obj.contains_key("permissions")
                 && obj.contains_key("secrets_loaded")

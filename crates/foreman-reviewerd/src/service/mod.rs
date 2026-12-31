@@ -357,6 +357,7 @@ impl ReviewerService {
                 "role": role.as_str(),
                 "pid": std::process::id(),
                 "restart_supported": true,
+                "workflow_claims_supported": true,
                 "backend": profile.as_ref().map(|profile| profile.backend.as_str()),
                 "model": profile.as_ref().map(|profile| &profile.model),
                 "effort": profile.as_ref().map(|profile| profile.effort.as_str()),

@@ -302,6 +302,7 @@ impl BrokerService {
             "status": "ok",
             "generation": self.generation,
             "role": role.as_str(),
+            "workflow_claims_supported": true,
             "control_plane_app_configured": control_plane_app.is_some(),
             "control_plane_app_id": control_plane_app.map(|app| app.app_id),
             "reviewer_app_id": Some(self.config.reviewer_app.app_id).filter(|&id| id != 0),

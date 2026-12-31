@@ -291,7 +291,7 @@ async fn missing_broker_socket_retains_pending_revocations_until_real_unix_broke
     assert_eq!(ov["broker"]["available"], json!(true));
     assert_eq!(
         ov["broker"]["info"],
-        json!({ "status": "ok", "generation": 1, "role": "founder" })
+        json!({ "status": "ok", "generation": 1, "role": "founder", "workflow_claims_supported": false })
     );
     assert_eq!(ov["sidecars"][0]["status"], json!("reachable"));
 
@@ -521,6 +521,7 @@ async fn founder_rpc_covers_core_ops_planning_reconcile_notices_and_error_codes(
         workspace_path: None,
         capability_id: None,
         started_at: 1_700_000_000,
+        workflow_grants: Vec::new(),
     };
     let rows = store
         .reserve_lanes_atomic("acme/app", vec![res])
@@ -863,6 +864,7 @@ async fn founder_rpc_covers_core_ops_planning_reconcile_notices_and_error_codes(
         workspace_path: None,
         capability_id: None,
         started_at: 1_700_000_001,
+        workflow_grants: Vec::new(),
     };
     let rows2 = store
         .reserve_lanes_atomic("acme/app", vec![res2])
@@ -1615,6 +1617,7 @@ async fn an_idle_wait_ends_on_the_first_clock_and_yields_to_terminal_causes() {
                 attempt_id,
                 account: LaneAccount::Primary,
                 exp_unix,
+                workflow_grants: Vec::new(),
             },
         )
         .unwrap();
@@ -2513,6 +2516,7 @@ async fn live_lane_for_closed_issue_occupies_running_slot_and_caps_batch() {
                 workspace_path: None,
                 capability_id: None,
                 started_at: 1_700_000_000,
+                workflow_grants: Vec::new(),
             }],
         )
         .await
@@ -2597,6 +2601,7 @@ async fn reconcile_ignores_historical_merged_prs_for_reopened_issue_attempts() {
         workspace_path: None,
         capability_id: None,
         started_at,
+        workflow_grants: Vec::new(),
     };
     let a8_1 = store
         .reserve_lanes_atomic("acme/app", vec![mk(8, 1_700_000_500)])
@@ -3636,6 +3641,7 @@ async fn verify_lane_capability_fails_closed_when_pending_revocations_read_fails
         workspace_path: None,
         capability_id: Some(minted.cap_id.to_string()),
         started_at: 1_700_000_000,
+        workflow_grants: Vec::new(),
     };
     core.store
         .reserve_lanes_atomic("acme/app", vec![res])

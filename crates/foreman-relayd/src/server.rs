@@ -354,6 +354,7 @@ impl RelayService {
             "broker_generation": self.capabilities.broker_generation(),
             "pid": std::process::id(),
             "restart_supported": true,
+            "workflow_claims_supported": true,
         });
         if let Some(account) = lane_account_for_role(Some(role))
             && let Some(obj) = body.as_object_mut()

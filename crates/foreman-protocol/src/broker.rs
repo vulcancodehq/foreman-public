@@ -7,6 +7,9 @@ pub struct BrokerPingStatus<G = Uuid, R = String> {
     pub status: String,
     pub generation: G,
     pub role: R,
+    /// `false` when the broker predates `CapClaims::workflow_grants`.
+    #[serde(default)]
+    pub workflow_claims_supported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +43,7 @@ mod tests {
                 "status": "ok",
                 "generation": generation,
                 "role": "founder",
+                "workflow_claims_supported": true,
                 "control_plane_app_configured": false,
                 "secrets_loaded": {"capability_secret_mlocked": true},
             });
@@ -57,5 +61,18 @@ mod tests {
             serde_json::from_value(json!({"status": "ok", "generation": id})).unwrap();
         assert_eq!(relay.generation, id);
         assert!(relay.role.is_none());
+    }
+
+    #[test]
+    fn a_broker_ping_reports_workflow_claims_only_when_the_broker_does() {
+        for (reported, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let mut wire = json!({"status": "ok", "generation": 1, "role": "founder"});
+            if let Some(reported) = reported {
+                wire["workflow_claims_supported"] = json!(reported);
+            }
+            let result: BrokerPingResult = serde_json::from_value(wire).unwrap();
+            assert_eq!(result.ping.workflow_claims_supported, expected);
+            assert!(result.telemetry.is_empty());
+        }
     }
 }

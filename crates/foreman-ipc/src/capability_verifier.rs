@@ -347,6 +347,7 @@ mod tests {
                 attempt_id: Uuid::nil(),
                 account: LaneAccount::Primary,
                 exp_unix,
+                workflow_grants: Vec::new(),
             };
             let token = sign_capability(&CapabilitySecret::new(self.key), &claims).unwrap();
             (token, claims.cap_id)

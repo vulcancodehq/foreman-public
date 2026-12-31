@@ -168,6 +168,7 @@ impl ReviewerBrokerClient for StubBroker {
                 status: "ok".into(),
                 generation: Uuid::new_v4(),
                 role: "reviewer".into(),
+                workflow_claims_supported: true,
             })
         })
     }

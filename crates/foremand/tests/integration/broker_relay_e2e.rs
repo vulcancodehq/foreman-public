@@ -630,6 +630,7 @@ async fn lane_status_and_subscription_share_the_bound_repo_cursor()
             attempt_id,
             account: LaneAccount::Primary,
             exp_unix,
+            workflow_grants: Vec::new(),
         },
     )?;
     core.store
@@ -864,6 +865,7 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
             attempt_id,
             account: LaneAccount::Primary,
             exp_unix: now + 3600,
+            workflow_grants: Vec::new(),
         },
     )
     .unwrap();
@@ -1008,6 +1010,7 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
             attempt_id,
             account: LaneAccount::Primary,
             exp_unix: now + 3600,
+            workflow_grants: Vec::new(),
         },
     )
     .unwrap();

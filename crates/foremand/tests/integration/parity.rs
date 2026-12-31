@@ -644,6 +644,7 @@ merge:
             ended_at: None,
             retirement: None,
             spawn_attempted: true,
+            workflow_grants: Vec::new(),
         })
         .await
         .unwrap();
@@ -672,6 +673,7 @@ merge:
             ended_at: Some(now_unix - 200),
             retirement: None,
             spawn_attempted: true,
+            workflow_grants: Vec::new(),
         })
         .await
         .unwrap();
@@ -1556,6 +1558,7 @@ async fn parity_review_regressions_pagination_422_active_lanes_under_and_parked_
             ended_at: None,
             retirement: None,
             spawn_attempted: true,
+            workflow_grants: Vec::new(),
         })
         .await
         .unwrap();

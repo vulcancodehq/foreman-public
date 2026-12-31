@@ -109,5 +109,6 @@ pub fn lane_claims(repo: &str, issue: u64, account: LaneAccount, exp_unix: i64) 
         attempt_id: Uuid::new_v4(),
         account,
         exp_unix,
+        workflow_grants: Vec::new(),
     }
 }

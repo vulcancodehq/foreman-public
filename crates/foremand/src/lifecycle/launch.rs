@@ -794,6 +794,7 @@ impl LaneLifecycle {
                     workspace_path: Some(workspace.to_string_lossy().into_owned()),
                     capability_id: None,
                     started_at,
+                    workflow_grants: Vec::new(),
                 };
                 (
                     reservation,

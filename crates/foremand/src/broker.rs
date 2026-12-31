@@ -309,6 +309,7 @@ impl BrokerClient for InMemoryBrokerClient {
                 attempt_id: req.attempt_id,
                 account: req.account,
                 exp_unix: self.clock.now_unix().saturating_add(req.ttl_secs.max(1)),
+                workflow_grants: Vec::new(),
             };
             let token = sign_capability(&self.secret, &claims)
                 .map_err(|e| ForemandError::Broker(e.to_string()))?;
@@ -345,6 +346,7 @@ impl BrokerClient for InMemoryBrokerClient {
                     status: "ok".to_owned(),
                     generation: BrokerPingGeneration::Number(1.into()),
                     role: "founder".to_owned(),
+                    workflow_claims_supported: true,
                 },
                 telemetry: Default::default(),
             })

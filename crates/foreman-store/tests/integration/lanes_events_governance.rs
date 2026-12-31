@@ -953,6 +953,7 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
             workspace_path: Some(format!("/ws/{issue}")),
             capability_id: cap.map(Into::into),
             started_at: 1_000,
+            workflow_grants: Vec::new(),
         }
     };
 

@@ -464,6 +464,7 @@ impl InProcessForemand {
                     ended_at: Some(1_800_000_100),
                     retirement: None,
                     spawn_attempted: true,
+                    workflow_grants: Vec::new(),
                 })
                 .await
                 .unwrap();

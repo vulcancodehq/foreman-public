@@ -189,6 +189,7 @@ impl CapabilityRegistry {
             attempt_id: params.attempt_id,
             account: params.account,
             exp_unix,
+            workflow_grants: Vec::new(),
         };
         let minted = MintedCapability {
             token: sign_capability(secret, &claims)?,
@@ -336,6 +337,7 @@ mod tests {
                 attempt_id: Uuid::nil(),
                 account: LaneAccount::Primary,
                 exp_unix: 3600,
+                workflow_grants: Vec::new(),
             },
         };
         let debug = format!("{minted:?}");

@@ -142,14 +142,19 @@ const M0024: Migration = Migration::from_static(
     "0024_closure_observability",
     include_str!("../migrations/0024_closure_observability.sql"),
 );
+const M0025: Migration = Migration::from_static(
+    25,
+    "0025_lane_workflow_grants",
+    include_str!("../migrations/0025_lane_workflow_grants.sql"),
+);
 
 const FOREMAND_MIGRATIONS: &[Migration] = &[
     M0001, M0002, M0003, M0005, M0006, M0007, M0008, M0009, M0010, M0011, M0012, M0013, M0014,
-    M0015, M0017, M0018, M0019, M0021, M0022, M0023, M0024,
+    M0015, M0017, M0018, M0019, M0021, M0022, M0023, M0024, M0025,
 ];
 const QAD_MIGRATIONS: &[Migration] = &[M0004, M0016, M0020];
 
-const _: () = assert!(BUILTIN_MIGRATIONS.len() == 24);
+const _: () = assert!(BUILTIN_MIGRATIONS.len() == 25);
 
 impl SchemaProfile {
     /// Returns the built-in migration slice selected by this profile.
@@ -208,7 +213,7 @@ pub struct AppliedMigration {
 /// Built-in migrations in ascending application order for [`SchemaProfile::Full`].
 pub const BUILTIN_MIGRATIONS: &[Migration] = &[
     M0001, M0002, M0003, M0004, M0005, M0006, M0007, M0008, M0009, M0010, M0011, M0012, M0013,
-    M0014, M0015, M0016, M0017, M0018, M0019, M0020, M0021, M0022, M0023, M0024,
+    M0014, M0015, M0016, M0017, M0018, M0019, M0020, M0021, M0022, M0023, M0024, M0025,
 ];
 
 const CREATE_SCHEMA_MIGRATIONS_SQL: &str = "\

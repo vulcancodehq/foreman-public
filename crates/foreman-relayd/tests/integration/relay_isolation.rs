@@ -157,6 +157,7 @@ fn mint_cap(
         attempt_id,
         account,
         exp_unix,
+        workflow_grants: Vec::new(),
     };
     let token = sign_capability(secret, &claims).unwrap();
     (token, claims)
@@ -305,6 +306,10 @@ async fn refuses_every_non_lane_peer_uid_and_allows_primary_and_routed_only() {
         .await;
     assert!(primary_ping.is_ok());
     assert_eq!(primary_ping.result().unwrap()["account"], json!("primary"));
+    assert_eq!(
+        primary_ping.result().unwrap()["workflow_claims_supported"],
+        true
+    );
 
     let routed_ping = harness
         .call_as(UID_LANE_ROUTED, "relay.ping", Value::Null)
@@ -319,6 +324,7 @@ async fn refuses_every_non_lane_peer_uid_and_allows_primary_and_routed_only() {
     let founder_ping = founder_ping.result().unwrap();
     assert_eq!(founder_ping["pid"], std::process::id());
     assert_eq!(founder_ping["restart_supported"], true);
+    assert_eq!(founder_ping["workflow_claims_supported"], true);
     assert_eq!(founder_ping["role"], json!("founder"));
     assert!(founder_ping.get("account").is_none());
 
@@ -1671,6 +1677,7 @@ async fn syncs_7500_active_revocations_across_paginated_256kib_broker_frames() {
             attempt_id: Uuid::new_v4(),
             account: LaneAccount::Primary,
             exp_unix: clock.now_unix() + 3600,
+            workflow_grants: Vec::new(),
         };
         let tok = sign_capability(&secret_2, &claims).unwrap();
         let resp = service

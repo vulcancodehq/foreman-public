@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: 9c84ab43ce9940796540a9c0668a6a707537e74d
+sync_commit: 56f55689801392ae7f6aec87dc8d3a4c213e86b4
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -40,13 +40,13 @@ mutations:
     config: verification/tla/LaneLifecycleMutParkEntry.cfg
     expected_violation: ParkEntersArmed
 covered_files:
-  crates/foreman-store/src/lanes.rs: "2fef7316b542be95b6b0532795fddb9605d19b8b"
+  crates/foreman-store/src/lanes.rs: "55ed76294fdb985856ee81605e45d0b6875adf3f"
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
   crates/foreman-store/src/sidecar.rs: "99c832a581e8c01e5f50d93a00e14f45b4fa76a4"
   crates/foremand/src/config/mod.rs: "ef3b9305357ad0eeb93a8ea39d415a78ef6f9203"
   crates/foremand/src/daemon/catchup.rs: "786113456d3be6ba992b896d357dbb2d8096fd09"
   crates/foremand/src/lifecycle/mod.rs: "f463f9472b28a2fa688f378d744b9c3d9aa42b00"
-  crates/foremand/src/lifecycle/launch.rs: "31f66e1301daa1ebe04e5d239601fa6c4943e42c"
+  crates/foremand/src/lifecycle/launch.rs: "121cddbcc43ecc398ab0290e04397980d19d6c26"
   crates/foremand/src/lifecycle/resume.rs: "6507bea17ec73cf3452455c1555c4b588c88a9de"
   crates/foremand/src/lifecycle/supervisor.rs: "aead0d4229501b8478baf18d2ede5403fb2bc912"
   crates/foremand/src/lifecycle/verify.rs: "0301710fde54eced5323755130afec0e9eadeef8"
@@ -60,7 +60,7 @@ covered_files:
   crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "19bdaca81d9655caf8a7d157dc706cd817fb3f36"
   crates/foremand/src/rpc/lane.rs: "e807da76acac19adfc8b9c2ae7ebd8a2214c16c7"
   crates/foremand/src/core/auth.rs: "4693bc3f39ed593d3e3af3086b81397804113ebc"
-  crates/foreman-brokerd/src/capability.rs: "b1acf7327196cb897cf66bb0f765333296cad976"
+  crates/foreman-brokerd/src/capability.rs: "fab199a20f6441a0f7baf66377c4ab3fac262032"
 ---
 
 Run `pnpm verify:formal --model verify-lane-lifecycle` from the repository root with Java on PATH. Pass `--no-download` to use the SHA-256-verified TLC v1.7.4 JAR offline. The baseline must pass and each mutation must fail on the property named here. TLC 2.19 omits the name from its temporal violation, so the runner verifies that the mutation config lists exactly that property.

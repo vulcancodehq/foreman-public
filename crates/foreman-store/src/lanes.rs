@@ -2,7 +2,8 @@
 
 use foreman_protocol::observability::GenerationRole;
 use foreman_protocol::{
-    HarnessKind, LaneAccount, LaneState, MAX_CAPABILITY_TTL_SECS, ParseEnumError, sha256_hex,
+    HarnessKind, LaneAccount, LaneState, MAX_CAPABILITY_TTL_SECS, ParseEnumError,
+    WorkflowFileGrant, canonicalize_workflow_grants, sha256_hex, validate_workflow_grants,
 };
 use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ SELECT attempt_id, repo, issue, attempt_num, state, route, account,
        pid, start_time_ns, thread_id, workspace_path, port_base,
        capability_id, pr_number, exit_cause, started_at, ended_at, retirement,
        spawn_attempted, skill, role_harness, role_model, role_effort,
-       token_sha256, token_exp_unix
+       token_sha256, token_exp_unix, workflow_grants_json
 FROM lanes";
 
 /// How a `retired` lane ended (`lanes.retirement`).
@@ -118,6 +119,8 @@ pub struct LaneRecord {
     pub retirement: Option<LaneRetirement>,
     /// `false` only while `foremand` has provably not begun creating the lane's process.
     pub spawn_attempted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_grants: Vec<WorkflowFileGrant>,
 }
 
 impl LaneRecord {
@@ -154,6 +157,7 @@ impl LaneRecord {
             ended_at: row.get(16)?,
             retirement: row.get_opt_enum(17)?,
             spawn_attempted: row.get_bool(18, "lanes.spawn_attempted")?,
+            workflow_grants: workflow_grants_from_sql(row.get(25)?)?,
         })
     }
 
@@ -419,18 +423,19 @@ impl Store {
             let issue = u64_to_sql(lane.issue, "lanes.issue")?;
             let pr_number = opt_u64_to_sql(lane.pr_number, "lanes.pr_number")?;
             let role = lane.role_selection.as_ref();
+            let (_, workflow_grants_json) = workflow_grants_to_sql(lane.workflow_grants)?;
             tx.execute(
                 "INSERT INTO lanes (
                      attempt_id, repo, issue, attempt_num, state, route, account,
                      pid, start_time_ns, thread_id, workspace_path, port_base,
                      capability_id, pr_number, exit_cause, started_at, ended_at, retirement,
                      spawn_attempted, skill, role_harness, role_model, role_effort,
-                     token_sha256, token_exp_unix
+                     token_sha256, token_exp_unix, workflow_grants_json
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                      ?8, ?9, ?10, ?11, ?12,
                      ?13, ?14, ?15, ?16, ?17, ?18,
-                     ?19, ?20, ?21, ?22, ?23, ?24, ?25
+                     ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
                  )",
                 params![
                     lane.attempt_id,
@@ -458,6 +463,7 @@ impl Store {
                     role.and_then(|role| role.effort.as_deref()),
                     lane.token_sha256,
                     lane.token_exp_unix,
+                    workflow_grants_json,
                 ],
             )?;
             Ok(())
@@ -1419,17 +1425,19 @@ fn insert_reserved_lane(
     )?;
     let attempt_num = sql_to_u32(max_attempt.saturating_add(1), "lanes.attempt_num")?;
     let selection = item.role_selection.as_ref();
+    let (workflow_grants, workflow_grants_json) = workflow_grants_to_sql(item.workflow_grants)?;
     tx.execute(
         "INSERT INTO lanes (
              attempt_id, repo, issue, attempt_num, state, route, account,
              pid, start_time_ns, thread_id, workspace_path, port_base,
              capability_id, pr_number, exit_cause, started_at, ended_at,
-             spawn_attempted, skill, role_harness, role_model, role_effort, role
+             spawn_attempted, skill, role_harness, role_model, role_effort, role,
+             workflow_grants_json
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5, ?6, ?7,
              NULL, NULL, NULL, ?8, NULL,
              ?9, NULL, NULL, ?10, NULL,
-             0, ?11, ?12, ?13, ?14, ?15
+             0, ?11, ?12, ?13, ?14, ?15, ?16
          )",
         params![
             &item.attempt_id,
@@ -1447,6 +1455,7 @@ fn insert_reserved_lane(
             selection.and_then(|choice| choice.model.as_deref()),
             selection.and_then(|choice| choice.effort.as_deref()),
             item.role.map(GenerationRole::as_str),
+            workflow_grants_json,
         ],
     )?;
     Ok(LaneRecord {
@@ -1473,7 +1482,37 @@ fn insert_reserved_lane(
         ended_at: None,
         retirement: None,
         spawn_attempted: false,
+        workflow_grants,
     })
+}
+
+fn invalid_workflow_grants(error: impl std::fmt::Display) -> StoreError {
+    StoreError::InvalidValue {
+        field: "lanes.workflow_grants_json",
+        detail: error.to_string(),
+    }
+}
+
+fn workflow_grants_from_sql(json: Option<String>) -> StoreResult<Vec<WorkflowFileGrant>> {
+    let Some(json) = json else {
+        return Ok(Vec::new());
+    };
+    let grants: Vec<WorkflowFileGrant> =
+        serde_json::from_str(&json).map_err(invalid_workflow_grants)?;
+    validate_workflow_grants(&grants).map_err(invalid_workflow_grants)?;
+    Ok(grants)
+}
+
+fn workflow_grants_to_sql(
+    grants: Vec<WorkflowFileGrant>,
+) -> StoreResult<(Vec<WorkflowFileGrant>, Option<String>)> {
+    let grants = canonicalize_workflow_grants(grants).map_err(invalid_workflow_grants)?;
+    let json = if grants.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&grants)?)
+    };
+    Ok((grants, json))
 }
 
 fn capability_columns(
@@ -1685,6 +1724,7 @@ pub struct LaneReservation {
     pub workspace_path: Option<String>,
     pub capability_id: Option<String>,
     pub started_at: i64,
+    pub workflow_grants: Vec<WorkflowFileGrant>,
 }
 
 /// Tri-state field update distinguishing preserve (`Keep`), replace (`Set`), and null (`Clear`).

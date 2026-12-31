@@ -177,6 +177,7 @@ impl BrokerClient for RecordingBroker {
                 attempt_id: r.attempt_id,
                 account: r.account,
                 exp_unix: 1_800_000_000,
+                workflow_grants: Vec::new(),
             };
             let token = match &self.signing_secret {
                 Some(secret) => sign_capability(secret, &claims).unwrap(),
@@ -220,6 +221,7 @@ impl BrokerClient for RecordingBroker {
                     status: "ok".to_owned(),
                     generation: BrokerPingGeneration::Number(1.into()),
                     role: "founder".to_owned(),
+                    workflow_claims_supported: true,
                 },
                 telemetry: Default::default(),
             })

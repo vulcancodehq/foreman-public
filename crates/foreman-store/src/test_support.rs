@@ -152,6 +152,7 @@ pub fn starting_lane(attempt_id: &str, repo: &str, issue: u64, attempt_num: u32)
         ended_at: None,
         retirement: None,
         spawn_attempted: false,
+        workflow_grants: Vec::new(),
     }
 }
 

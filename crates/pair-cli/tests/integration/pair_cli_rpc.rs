@@ -440,6 +440,7 @@ fn push_lane_flags_are_optional_and_a_wrong_attempt_names_the_token_binding() {
             attempt_id: bound,
             account: LaneAccount::Primary,
             exp_unix: 2_000,
+            workflow_grants: Vec::new(),
         },
     )
     .unwrap();

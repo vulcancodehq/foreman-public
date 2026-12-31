@@ -542,7 +542,8 @@ async fn the_founder_needs_no_capability_and_a_capability_opens_no_founder_opera
     let [(_, revision), ..] = lanes.calls(REPO, OWN_PR, &lanes.head);
     for role in [PeerRole::LanePrimary, PeerRole::LaneRouted, founder] {
         let peer = (QaChannel::Lane, role);
-        assert!(lanes.call(peer, "qa.ping", json!({})).await.is_ok());
+        let ping = lanes.call(peer, "qa.ping", json!({})).await;
+        assert_eq!(ping.result().unwrap()["workflow_claims_supported"], true);
         for (op, params) in [
             (
                 "qa.assess",

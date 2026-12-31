@@ -334,6 +334,7 @@ impl QadService {
             "status": "ok", "channel": channel.as_str(), "user": user,
             "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "uptime_secs": uptime,
             "restart_supported": channel == QaChannel::Founder,
+            "workflow_claims_supported": true,
             "backend": selection.as_ref().map(|selection| selection.backend),
             "model": selection.as_ref().map(|selection| &selection.model),
             "effort": selection.and_then(|selection| selection.effort),

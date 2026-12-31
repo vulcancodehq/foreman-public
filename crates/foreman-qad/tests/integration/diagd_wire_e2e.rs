@@ -531,6 +531,7 @@ impl QaBrokerClient for DummyBroker {
                 status: "ok".to_owned(),
                 generation: Uuid::new_v4(),
                 role: "qa".to_owned(),
+                workflow_claims_supported: true,
             })
         })
     }

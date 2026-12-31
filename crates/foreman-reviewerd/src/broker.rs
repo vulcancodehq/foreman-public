@@ -146,6 +146,7 @@ impl ReviewerBrokerClient for UnixReviewerBrokerClient {
                 status: wire.status,
                 generation,
                 role: wire.role,
+                workflow_claims_supported: wire.workflow_claims_supported,
             })
         })
     }

@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use foreman_protocol::observability::GenerationRole;
-use foreman_protocol::{HarnessKind, IssueRelationKind, LaneAccount, MergeableLocal};
+use foreman_protocol::{
+    HarnessKind, IssueRelationKind, LaneAccount, MergeableLocal, WorkflowFileGrant, WorkflowTier,
+};
 use foreman_store::lanes::LaneReservation;
 use foreman_store::test_support::{
     TempStore, make_issue, make_pull, make_relation, make_repo as sample_repo, starting_lane,
@@ -493,6 +495,7 @@ async fn lane_configuration_survives_schema_upgrade_and_reservation() {
                 workspace_path: None,
                 capability_id: None,
                 started_at: 101,
+                workflow_grants: Vec::new(),
             }],
         )
         .await
@@ -525,6 +528,157 @@ async fn lane_configuration_survives_schema_upgrade_and_reservation() {
         ],
     );
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lane_workflow_grants_survive_upgrade_and_reopen_and_fail_closed_when_corrupt() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("lane-grants.sqlite");
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        configure_writer_connection(&conn).unwrap();
+        let cutoff = BUILTIN_MIGRATIONS.partition_point(|migration| migration.version <= 24);
+        run_migrations(&mut conn, &BUILTIN_MIGRATIONS[..cutoff], 100).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repos (repo, default_branch) VALUES ('org/app', 'main');
+             INSERT INTO lanes (attempt_id, repo, issue, attempt_num, state, route, account, started_at)
+             VALUES ('legacy', 'org/app', 7, 1, 'exited', 'default', 'primary', 100);",
+        )
+        .unwrap();
+    }
+    let grant = |name: &str, tier| WorkflowFileGrant {
+        path: format!(".github/workflows/{name}"),
+        tier,
+    };
+    let ci = grant("ci.yml", WorkflowTier::Tier1SafeCi);
+    let tracker = grant("tracker.yaml", WorkflowTier::Tier2PrOnly);
+    let granted = vec![ci.clone(), tracker.clone()];
+    let reservation = |attempt_id: &str, issue, workflow_grants| LaneReservation {
+        attempt_id: attempt_id.to_owned(),
+        issue,
+        route: "default".to_owned(),
+        account: LaneAccount::Primary,
+        role: None,
+        skill: None,
+        role_selection: None,
+        workspace_path: None,
+        capability_id: None,
+        started_at: 101,
+        workflow_grants,
+    };
+
+    let store = Store::open(&db_path).unwrap();
+    let legacy = store.get_lane("legacy").await.unwrap().unwrap();
+    assert_eq!(legacy.workflow_grants, []);
+    let reserved = store
+        .reserve_lanes_atomic(
+            "org/app",
+            vec![
+                reservation("reserved", 8, vec![tracker, ci.clone()]),
+                reservation("ordinary", 9, Vec::new()),
+            ],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reserved[0].workflow_grants, granted);
+    let mut inserted = starting_lane("inserted", "org/app", 10, 1);
+    inserted.workflow_grants = granted.clone();
+    store.insert_lane(inserted).await.unwrap();
+    let refused = store
+        .reserve_lanes_atomic(
+            "org/app",
+            vec![reservation("duplicate", 11, vec![ci.clone(), ci])],
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::InvalidValue {
+            field: "lanes.workflow_grants_json",
+            ..
+        })
+    ));
+    assert_eq!(store.get_lane("duplicate").await.unwrap(), None);
+    store.shutdown().await.unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    for (attempt_id, expected) in [
+        ("legacy", &[][..]),
+        ("reserved", &granted),
+        ("ordinary", &[]),
+        ("inserted", &granted),
+    ] {
+        let lane = store.get_lane(attempt_id).await.unwrap().unwrap();
+        assert_eq!(lane.workflow_grants, expected, "{attempt_id}");
+        let is_null: bool = store
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT workflow_grants_json IS NULL FROM lanes WHERE attempt_id = ?1",
+                    [attempt_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(is_null, expected.is_empty(), "{attempt_id}");
+    }
+
+    for (stored, readable) in [
+        (None, true),
+        (Some("[]"), true),
+        (Some(""), false),
+        (Some(" "), false),
+        (Some("not json"), false),
+        (Some("null"), false),
+        (Some("{}"), false),
+        (
+            Some(r#"[[".github/workflows/ci.yml","tier1_safe_ci"]]"#),
+            false,
+        ),
+        (Some(r#"[{"path":".github/workflows/ci.yml"}]"#), false),
+        (
+            Some(r#"[{"path":".github/workflows/ci.yml","tier":"tier3"}]"#),
+            false,
+        ),
+        (
+            Some(r#"[{"path":".github/workflows/../ci.yml","tier":"tier1_safe_ci"}]"#),
+            false,
+        ),
+        (
+            Some(r#"[{"path":".github/workflows/ci.yml","tier":"tier1_safe_ci","extra":1}]"#),
+            false,
+        ),
+    ] {
+        store
+            .write_conn(move |conn| {
+                conn.execute(
+                    "UPDATE lanes SET workflow_grants_json = ?1 WHERE attempt_id = 'reserved'",
+                    [stored],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        match store.get_lane("reserved").await {
+            Ok(lane) => {
+                assert!(readable, "{stored:?}");
+                assert_eq!(lane.unwrap().workflow_grants, []);
+            }
+            Err(StoreError::InvalidValue { field, .. }) => {
+                assert!(!readable, "{stored:?}");
+                assert_eq!(field, "lanes.workflow_grants_json");
+            }
+            Err(error) => panic!("{stored:?}: {error:?}"),
+        }
+    }
+    store.shutdown().await.unwrap();
+
+    let mut conn = Connection::open(&db_path).unwrap();
+    let cutoff = BUILTIN_MIGRATIONS.partition_point(|migration| migration.version <= 24);
+    assert!(matches!(
+        run_migrations(&mut conn, &BUILTIN_MIGRATIONS[..cutoff], 200),
+        Err(StoreError::MigrationOrderInvalid { version: 25, .. })
+    ));
 }
 
 #[tokio::test]
@@ -620,7 +774,7 @@ async fn later_migrations_leave_new_facts_of_existing_generations_unknown() {
 
 #[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 24)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 25)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1476,7 +1630,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         foremand_versions,
         vec![
-            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24
+            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25
         ]
     );
     foremand_store.shutdown().await.unwrap();
@@ -1499,7 +1653,8 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         full_versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25
         ]
     );
 

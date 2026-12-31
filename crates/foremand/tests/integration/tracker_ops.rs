@@ -280,6 +280,7 @@ async fn seed_lane(
             ended_at: None,
             retirement: None,
             spawn_attempted: true,
+            workflow_grants: Vec::new(),
         })
         .await
         .unwrap();
@@ -4190,6 +4191,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
             ended_at: None,
             retirement: None,
             spawn_attempted: true,
+            workflow_grants: Vec::new(),
         })
         .await
         .unwrap();

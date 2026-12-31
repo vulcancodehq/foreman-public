@@ -33,6 +33,8 @@ pub enum BrokerOp {
     QaToken,
     QaEvidenceToken,
     QaEvidenceReadToken,
+    WorkflowPushToken,
+    WorkflowMergeToken,
     #[strum(serialize = "capability.mint")]
     CapabilityMint,
     #[strum(serialize = "capability.revoke")]
@@ -86,6 +88,8 @@ pub const fn is_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
             op,
             BrokerOp::Ping
                 | BrokerOp::LaneToken
+                | BrokerOp::WorkflowPushToken
+                | BrokerOp::WorkflowMergeToken
                 | BrokerOp::CapabilitySyncSecret
                 | BrokerOp::CapabilityIsRevoked
                 | BrokerOp::CapabilityRevocations
@@ -207,6 +211,21 @@ pub fn qa_evidence_write_permissions() -> BTreeMap<String, PermissionLevel> {
 /// Fixed GitHub App permissions for `broker.qa_evidence_read_token`.
 pub fn qa_evidence_read_permissions() -> BTreeMap<String, PermissionLevel> {
     BTreeMap::from([("contents".to_owned(), PermissionLevel::Read)])
+}
+
+/// Fixed GitHub App permissions for `broker.workflow_push_token`.
+pub fn workflow_push_permissions() -> BTreeMap<String, PermissionLevel> {
+    BTreeMap::from([
+        ("contents".to_owned(), PermissionLevel::Write),
+        ("workflows".to_owned(), PermissionLevel::Write),
+    ])
+}
+
+/// Fixed GitHub App permissions for `broker.workflow_merge_token`.
+pub fn workflow_merge_permissions() -> BTreeMap<String, PermissionLevel> {
+    let mut permissions = workflow_push_permissions();
+    permissions.insert("pull_requests".to_owned(), PermissionLevel::Write);
+    permissions
 }
 
 /// Validates an `owner/name` repository slug without path traversal or control characters.

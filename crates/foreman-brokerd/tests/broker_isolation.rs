@@ -10,18 +10,19 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::DateTime;
-use foreman_brokerd::config::{BrokerConfig, ControlPlaneAppConfig};
+use foreman_brokerd::config::{AppConfig, BrokerConfig, BrokerFileConfig, ControlPlaneAppConfig};
 use foreman_brokerd::peer::{Clock, UidRoleMap};
 use foreman_brokerd::policy::{
     BrokerOp, PermissionLevel, default_lane_permissions, is_op_allowed,
     qa_evidence_read_permissions, qa_evidence_write_permissions, qa_permissions,
-    reviewer_permissions,
+    reviewer_permissions, workflow_merge_permissions, workflow_push_permissions,
 };
 use foreman_brokerd::secrets::{
     BrokerSecrets, LockedCapabilitySecret, SecretBytes, load_private_secret_file,
 };
 use foreman_brokerd::server::{
-    BrokerServer, BrokerServerLimits, BrokerService, ERR_FORBIDDEN, ERR_REPO_NOT_ALLOWED,
+    BrokerServer, BrokerServerLimits, BrokerService, ERR_FORBIDDEN, ERR_INVALID_PARAMS,
+    ERR_NOT_CONFIGURED, ERR_REPO_NOT_ALLOWED,
 };
 use foreman_brokerd::test_support::{
     FakeTokenIssuer, TestBrokerHarness, test_config, test_secrets,
@@ -60,6 +61,8 @@ const QA_PEM_SENTINEL: &str =
     "-----BEGIN PRIVATE KEY-----\nQA_PEM_SECRET_ABCDE\n-----END PRIVATE KEY-----";
 const EVIDENCE_PEM_SENTINEL: &str =
     "-----BEGIN PRIVATE KEY-----\nEVIDENCE_PEM_SECRET_FGHIJ\n-----END PRIVATE KEY-----";
+const WORKFLOW_PEM_SENTINEL: &str =
+    "-----BEGIN PRIVATE KEY-----\nWORKFLOW_PEM_SECRET_KLMNO\n-----END PRIVATE KEY-----";
 const REVIEWER_OAUTH_SENTINEL: &str = "sk-ant-oat01-reviewer-secret-credential-99999";
 
 fn test_issuer(clock: Arc<AtomicClock>) -> FakeTokenIssuer {
@@ -91,6 +94,21 @@ fn control_app() -> ControlPlaneAppConfig {
     }
 }
 
+fn workflow_app() -> AppConfig {
+    AppConfig {
+        app_id: 106,
+        installation_ids: BTreeMap::from([("vulcancodehq".into(), 7001)]),
+        key_path: "/unused/workflow.pem".into(),
+    }
+}
+
+fn workflow_grants(names: &[&str]) -> Value {
+    names
+        .iter()
+        .map(|name| json!({"path": format!(".github/workflows/{name}"), "tier": "tier1_safe_ci"}))
+        .collect()
+}
+
 fn build_test_secrets() -> BrokerSecrets {
     let mut secrets = BrokerSecrets::try_generate().unwrap();
     secrets.lanes_app_pem =
@@ -100,6 +118,8 @@ fn build_test_secrets() -> BrokerSecrets {
     secrets.qa_app_pem = Some(SecretBytes::try_from_string(QA_PEM_SENTINEL.to_owned()).unwrap());
     secrets.evidence_app_pem =
         Some(SecretBytes::try_from_string(EVIDENCE_PEM_SENTINEL.to_owned()).unwrap());
+    secrets.workflow_app_pem =
+        Some(SecretBytes::try_from_string(WORKFLOW_PEM_SENTINEL.to_owned()).unwrap());
     secrets.reviewer_credential_env.insert(
         "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
         SecretBytes::try_from_string(REVIEWER_OAUTH_SENTINEL.to_owned()).unwrap(),
@@ -138,6 +158,7 @@ impl IsolationBroker {
 
         let config = BrokerConfig {
             control_plane_app: Some(control_app()),
+            workflow_app: Some(workflow_app()),
             ..build_test_config(socket_path.clone())
         }
         .validate()
@@ -188,7 +209,9 @@ fn valid_params_for(op: BrokerOp) -> Value {
         BrokerOp::ControlPlaneToken
         | BrokerOp::LaneToken
         | BrokerOp::ReviewerToken
-        | BrokerOp::QaToken => {
+        | BrokerOp::QaToken
+        | BrokerOp::WorkflowPushToken
+        | BrokerOp::WorkflowMergeToken => {
             json!({ "repo": TEST_REPO })
         }
         BrokerOp::QaEvidenceToken | BrokerOp::QaEvidenceReadToken => {
@@ -212,6 +235,8 @@ const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
         PeerRole::Relay => match op {
             BrokerOp::Ping
             | BrokerOp::LaneToken
+            | BrokerOp::WorkflowPushToken
+            | BrokerOp::WorkflowMergeToken
             | BrokerOp::CapabilitySyncSecret
             | BrokerOp::CapabilityIsRevoked
             | BrokerOp::CapabilityRevocations => true,
@@ -234,6 +259,8 @@ const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
             | BrokerOp::CapabilityIsRevoked
             | BrokerOp::CapabilityRevocations => true,
             BrokerOp::Restart
+            | BrokerOp::WorkflowPushToken
+            | BrokerOp::WorkflowMergeToken
             | BrokerOp::ControlPlaneToken
             | BrokerOp::LaneToken
             | BrokerOp::QaToken
@@ -252,6 +279,8 @@ const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
             | BrokerOp::CapabilityIsRevoked
             | BrokerOp::CapabilityRevocations => true,
             BrokerOp::Restart
+            | BrokerOp::WorkflowPushToken
+            | BrokerOp::WorkflowMergeToken
             | BrokerOp::ControlPlaneToken
             | BrokerOp::LaneToken
             | BrokerOp::ReviewerToken
@@ -263,6 +292,8 @@ const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
         PeerRole::LanePrimary | PeerRole::LaneRouted => match op {
             BrokerOp::Ping => true,
             BrokerOp::Restart
+            | BrokerOp::WorkflowPushToken
+            | BrokerOp::WorkflowMergeToken
             | BrokerOp::ControlPlaneToken
             | BrokerOp::LaneToken
             | BrokerOp::ReviewerToken
@@ -285,6 +316,8 @@ const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
             | BrokerOp::CapabilityRevoke
             | BrokerOp::RateLimitSnapshot => true,
             BrokerOp::LaneToken
+            | BrokerOp::WorkflowPushToken
+            | BrokerOp::WorkflowMergeToken
             | BrokerOp::ReviewerToken
             | BrokerOp::ReviewerCredential
             | BrokerOp::QaToken
@@ -297,6 +330,8 @@ const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
         PeerRole::Diagnostic | PeerRole::Broker => match op {
             BrokerOp::Ping
             | BrokerOp::Restart
+            | BrokerOp::WorkflowPushToken
+            | BrokerOp::WorkflowMergeToken
             | BrokerOp::ControlPlaneToken
             | BrokerOp::LaneToken
             | BrokerOp::ReviewerToken
@@ -375,6 +410,7 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
                 REVIEWER_PEM_SENTINEL,
                 QA_PEM_SENTINEL,
                 EVIDENCE_PEM_SENTINEL,
+                WORKFLOW_PEM_SENTINEL,
             ] {
                 assert!(
                     !raw_resp.contains(pem),
@@ -391,6 +427,12 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
                 );
             }
 
+            if matches!(
+                op,
+                BrokerOp::WorkflowPushToken | BrokerOp::WorkflowMergeToken
+            ) {
+                assert_eq!(resp.is_ok(), role == PeerRole::Relay, "{role} on {op:?}");
+            }
             if op == BrokerOp::ControlPlaneToken {
                 assert_eq!(expected_op_allowed(role, op), role == PeerRole::Founder);
                 assert!(!format!("{resp:?}").contains("ghs_fake_"));
@@ -860,6 +902,26 @@ fn config_rejects_forbidden_lane_permissions_and_unsafe_secret_files() {
         };
         assert!(cfg.validate().is_err());
     }
+    let with_workflow_app = |app| BrokerConfig {
+        control_plane_app: Some(control_app()),
+        workflow_app: Some(app),
+        ..build_test_config(PathBuf::new())
+    };
+    assert!(with_workflow_app(workflow_app()).validate().is_ok());
+    for app_id in [0, 101, 102, 103, 104, 105] {
+        let app = AppConfig {
+            app_id,
+            ..workflow_app()
+        };
+        assert!(with_workflow_app(app).validate().is_err(), "{app_id}");
+    }
+    for (owner, id) in [("Upper", 1), ("bad/name", 1), ("org", 0)] {
+        let app = AppConfig {
+            installation_ids: BTreeMap::from([(owner.into(), id)]),
+            ..workflow_app()
+        };
+        assert!(with_workflow_app(app).validate().is_err(), "{owner}={id}");
+    }
     let dir = TempDir::new().unwrap();
     let secret_path = dir.path().join("app.pem");
     std::fs::write(&secret_path, b"SECRET_KEY_MATERIAL").unwrap();
@@ -1209,6 +1271,7 @@ fn capability_registry_prunes_expired_entries_on_mint_and_revoke() {
                 attempt_id: Uuid::new_v4(),
                 account: LaneAccount::Primary,
                 ttl_secs: 60,
+                workflow_grants: Vec::new(),
             },
             1_000,
             |_| true,
@@ -1228,6 +1291,7 @@ fn capability_registry_prunes_expired_entries_on_mint_and_revoke() {
                 attempt_id: Uuid::new_v4(),
                 account: LaneAccount::Primary,
                 ttl_secs: 3600,
+                workflow_grants: Vec::new(),
             },
             2_000,
             |_| true,
@@ -1284,7 +1348,7 @@ async fn github_token_issuer_singleflight_caches_all_apps_and_reports_live_rate_
                     "expires_at": exp_ref,
                 }))
         })
-        .expect(10)
+        .expect(12)
         .mount(&mock_gh)
         .await;
 
@@ -1331,6 +1395,7 @@ async fn github_token_issuer_singleflight_caches_all_apps_and_reports_live_rate_
     assert!(app_json.get("organization_projects").is_none());
     let cfg = BrokerConfig {
         control_plane_app: Some(serde_json::from_value(app_json.clone()).unwrap()),
+        workflow_app: Some(workflow_app()),
         ..base.clone()
     }
     .validate()
@@ -1405,6 +1470,27 @@ async fn github_token_issuer_singleflight_caches_all_apps_and_reports_live_rate_
             EVIDENCE_REPO,
             "foreman-evidence",
             qa_evidence_read_permissions(),
+        ),
+        (
+            PeerRole::Relay,
+            "broker.workflow_push_token",
+            TEST_REPO,
+            "foreman",
+            BTreeMap::from([
+                ("contents".into(), PermissionLevel::Write),
+                ("workflows".into(), PermissionLevel::Write),
+            ]),
+        ),
+        (
+            PeerRole::Relay,
+            "broker.workflow_merge_token",
+            TEST_REPO,
+            "foreman",
+            BTreeMap::from([
+                ("contents".into(), PermissionLevel::Write),
+                ("pull_requests".into(), PermissionLevel::Write),
+                ("workflows".into(), PermissionLevel::Write),
+            ]),
         ),
     ];
 
@@ -1501,7 +1587,7 @@ async fn github_token_issuer_singleflight_caches_all_apps_and_reports_live_rate_
             .await;
         assert_eq!(resp.result().unwrap()["cached"], true);
     }
-    assert_eq!(mint_counter.load(Ordering::SeqCst), 8);
+    assert_eq!(mint_counter.load(Ordering::SeqCst), 10);
 
     let rl_resp = service
         .handle_request(
@@ -1518,7 +1604,7 @@ async fn github_token_issuer_singleflight_caches_all_apps_and_reports_live_rate_
         .find(|b| b.resource == "app_tokens")
         .expect("app_tokens bucket must be reported in live rate_limit.snapshot");
     assert_eq!(app_bucket.limit, 5000);
-    assert_eq!(app_bucket.remaining, 4992);
+    assert_eq!(app_bucket.remaining, 4990);
     assert_eq!(app_bucket.reset_unix, reset_unix);
 
     for level in ["read", "write"] {
@@ -1620,6 +1706,205 @@ async fn control_plane_app_is_optional() {
     }
 }
 
+#[test]
+fn broker_file_config_accepts_an_optional_workflow_app() {
+    let legacy = json!({
+        "founder_user": "founder",
+        "lane_user": "lane",
+        "relay_user": "relay",
+        "reviewer_user": "reviewer",
+        "repositories": [TEST_REPO],
+        "lanes_app": build_test_config(PathBuf::new()).lanes_app,
+        "reviewer_app": build_test_config(PathBuf::new()).reviewer_app,
+        "reviewer_credential_path": "/unused/reviewer.json",
+    });
+    for app in [None, Some(workflow_app())] {
+        let mut file = legacy.clone();
+        if let Some(app) = &app {
+            file["workflow_app"] = json!(app);
+        }
+        let parsed: BrokerFileConfig = serde_json::from_value(file).unwrap();
+        assert_eq!(parsed.workflow_app, app);
+    }
+}
+
+#[test]
+fn workflow_app_key_is_loaded_only_from_a_private_file() {
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str, body: &str, mode| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let key = write("app.pem", LANES_PEM_SENTINEL, 0o600);
+    let mut cfg = build_test_config(PathBuf::new());
+    cfg.lanes_app.key_path = key.clone();
+    cfg.reviewer_app.key_path = key;
+    cfg.qa_app = None;
+    cfg.evidence_app = None;
+    cfg.reviewer_credential_path = dir.path().join("absent.json");
+    let load = |cfg: &BrokerConfig| cfg.load_secrets(None, Some(dir.path()));
+
+    assert!(load(&cfg).unwrap().workflow_app_pem.is_none());
+    for (mode, loads) in [(0o600, true), (0o644, false)] {
+        cfg.workflow_app = Some(AppConfig {
+            key_path: write("workflow.pem", WORKFLOW_PEM_SENTINEL, mode),
+            ..workflow_app()
+        });
+        let pem = load(&cfg).ok().and_then(|secrets| secrets.workflow_app_pem);
+        assert_eq!(
+            pem.as_ref().map(SecretBytes::as_bytes),
+            loads.then_some(WORKFLOW_PEM_SENTINEL.as_bytes()),
+            "{mode:o}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_tokens_and_grants_require_a_ready_workflow_app() {
+    const UNMAPPED_REPO: &str = "another/product";
+    for (configured, pem_loaded) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut cfg = build_test_config(PathBuf::new());
+        cfg.repositories = vec![
+            TEST_REPO.into(),
+            UNMAPPED_REPO.into(),
+            "Vulcancodehq/API".into(),
+        ];
+        cfg.workflow_app = configured.then(workflow_app);
+        let mut secrets = build_test_secrets();
+        if !pem_loaded {
+            secrets.workflow_app_pem = None;
+        }
+        let service = BrokerService::new(
+            cfg.validate().unwrap(),
+            secrets,
+            Arc::new(test_issuer(AtomicClock::arc(123))),
+            Arc::new(InMemoryRateLimitReporter::default()),
+            AtomicClock::arc(123),
+        );
+        let call = |role, op: &str, params| {
+            service.handle_request(Some(role), RpcRequest::new(op, params))
+        };
+        let ready = configured && pem_loaded;
+
+        let ping = call(PeerRole::Founder, "broker.ping", Value::Null).await;
+        assert_eq!(
+            ping.result().unwrap()["workflow_app_repos"],
+            if ready {
+                json!(["vulcancodehq/api", TEST_REPO])
+            } else {
+                json!([])
+            }
+        );
+        for (repo, code) in [
+            (TEST_REPO, (!ready).then_some(ERR_NOT_CONFIGURED)),
+            (UNMAPPED_REPO, Some(ERR_NOT_CONFIGURED)),
+        ] {
+            let mint = |grants: Value| {
+                let mut params = valid_params_for(BrokerOp::CapabilityMint);
+                params["repo"] = json!(repo);
+                params["workflow_grants"] = grants;
+                call(PeerRole::Founder, "broker.capability.mint", params)
+            };
+            for resp in [
+                call(
+                    PeerRole::Relay,
+                    "broker.workflow_push_token",
+                    json!({"repo": repo}),
+                )
+                .await,
+                call(
+                    PeerRole::Relay,
+                    "broker.workflow_merge_token",
+                    json!({"repo": repo}),
+                )
+                .await,
+                mint(workflow_grants(&["ci.yml"])).await,
+            ] {
+                assert_eq!(
+                    resp.error().map(|err| err.code.as_str()),
+                    code,
+                    "{repo} configured={configured} pem_loaded={pem_loaded}"
+                );
+                assert!(!format!("{resp:?}").contains("WORKFLOW_PEM_SECRET"));
+            }
+            assert!(mint(json!([])).await.is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_token_params_are_strict_and_scoped_to_the_workflow_app() {
+    let harness = IsolationBroker::start();
+    for (op, kind, permissions) in [
+        (
+            "broker.workflow_push_token",
+            TokenKind::WorkflowPush,
+            workflow_push_permissions(),
+        ),
+        (
+            "broker.workflow_merge_token",
+            TokenKind::WorkflowMerge,
+            workflow_merge_permissions(),
+        ),
+    ] {
+        for (params, code) in [
+            (
+                json!({"repo": TEST_REPO, "permissions": {}}),
+                ERR_INVALID_PARAMS,
+            ),
+            (
+                json!({"repo": TEST_REPO, "rejected_token_sha256": vec![0u8; 32]}),
+                ERR_INVALID_PARAMS,
+            ),
+            (json!({"repo": "../foreman"}), ERR_INVALID_PARAMS),
+            (json!({"repo": "vulcancodehq/other"}), ERR_REPO_NOT_ALLOWED),
+        ] {
+            let before = harness.issuer.call_count();
+            let resp = harness.call_as(UID_RELAY, op, params).await;
+            assert_eq!(resp.error().unwrap().code, code);
+            assert_eq!(harness.issuer.call_count(), before);
+        }
+        let params = json!({"repo": TEST_REPO, "force_refresh": true, "rejected_token_sha256": vec![0u8; 32]});
+        assert!(harness.call_as(UID_RELAY, op, params).await.is_ok());
+        let issued = harness.issuer.last_issue().unwrap();
+        assert_eq!((issued.kind, issued.app_id), (kind, 106));
+        assert_eq!(issued.permissions, permissions);
+        assert!(issued.force_refresh);
+    }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn capability_mint_accepts_only_canonical_workflow_grants() {
+    let harness = IsolationBroker::start();
+    let many: Vec<String> = (0..17).map(|n| format!("w{n:02}.yml")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for (names, accepted) in [
+        (&["a.yml", "b.yaml"][..], true),
+        (&many[..16], true),
+        (&many[..], false),
+        (&["b.yml", "a.yml"], false),
+        (&["a.yml", "a.yml"], false),
+        (&["../a.yml"], false),
+        (&["nested/a.yml"], false),
+    ] {
+        let grants = workflow_grants(names);
+        let mut params = valid_params_for(BrokerOp::CapabilityMint);
+        params["workflow_grants"] = grants.clone();
+        let resp = harness
+            .call_as(UID_FOUNDER, "broker.capability.mint", params)
+            .await;
+        if accepted {
+            assert_eq!(resp.result().unwrap()["claims"]["workflow_grants"], grants);
+        } else {
+            assert_eq!(resp.error().unwrap().code, ERR_INVALID_PARAMS, "{names:?}");
+        }
+    }
+    harness.stop().await;
+}
+
 #[tokio::test]
 async fn broker_ping_redacts_internal_telemetry_for_untrusted_lane_roles() {
     let harness = IsolationBroker::start();
@@ -1654,6 +1939,7 @@ async fn broker_ping_redacts_internal_telemetry_for_untrusted_lane_roles() {
         assert_eq!(obj["role"], json!(role));
         assert_eq!(obj["repositories"], json!([TEST_REPO]));
         assert_eq!(obj["reviewer_app_id"], json!(102));
+        assert_eq!(obj["workflow_app_repos"], json!([TEST_REPO]));
         assert_eq!(obj["workflow_claims_supported"], json!(true));
         assert!(
             obj.contains_key("permissions")

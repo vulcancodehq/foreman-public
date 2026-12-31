@@ -95,6 +95,7 @@ impl Broker {
             qa_app: None,
             evidence_app: None,
             qa_evidence_repository: None,
+            workflow_app: None,
             reviewer_credential_path: dir.path().join("review.json"),
             uid_map: test_uid_role_map(),
             token_cache_margin_secs: 60,

@@ -40,6 +40,10 @@ pub enum TokenKind {
     QaEvidenceWrite,
     #[strum(serialize = "qa_evidence_read_token")]
     QaEvidenceRead,
+    #[strum(serialize = "workflow_push_token")]
+    WorkflowPush,
+    #[strum(serialize = "workflow_merge_token")]
+    WorkflowMerge,
 }
 
 impl TokenKind {
@@ -55,6 +59,7 @@ impl TokenKind {
             Self::Reviewer => AppRole::Reviewer,
             Self::Qa => AppRole::Qa,
             Self::QaEvidenceWrite | Self::QaEvidenceRead => AppRole::QaEvidence,
+            Self::WorkflowPush | Self::WorkflowMerge => AppRole::Workflow,
         }
     }
 }
@@ -127,8 +132,7 @@ pub trait TokenIssuer: Send + Sync {
 }
 
 /// Production [`TokenIssuer`] backed by [`foreman_github::GitHubClient`] and singleflight
-/// [`foreman_github::AppTokenCache`] for ALL Apps (`Foreman`, `Lane`, `Reviewer`, `Qa`, `QaEvidenceWrite`,
-/// `QaEvidenceRead`).
+/// [`foreman_github::AppTokenCache`] for ALL Apps.
 #[derive(Debug)]
 pub struct GitHubTokenIssuer {
     client: Arc<GitHubClient>,

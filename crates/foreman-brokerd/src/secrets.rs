@@ -447,6 +447,7 @@ pub struct BrokerSecrets {
     pub reviewer_app_pem: Option<SecretBytes>,
     pub qa_app_pem: Option<SecretBytes>,
     pub evidence_app_pem: Option<SecretBytes>,
+    pub workflow_app_pem: Option<SecretBytes>,
     pub reviewer_credential_env: BTreeMap<String, SecretBytes>,
     control_plane_app_pem: Option<SecretBytes>,
 }
@@ -460,6 +461,7 @@ impl BrokerSecrets {
             reviewer_app_pem: None,
             qa_app_pem: None,
             evidence_app_pem: None,
+            workflow_app_pem: None,
             reviewer_credential_env: BTreeMap::new(),
             control_plane_app_pem: None,
         })
@@ -479,6 +481,9 @@ impl BrokerSecrets {
             crate::traits::TokenKind::Qa => self.qa_app_pem.as_ref(),
             crate::traits::TokenKind::QaEvidenceWrite
             | crate::traits::TokenKind::QaEvidenceRead => self.evidence_app_pem.as_ref(),
+            crate::traits::TokenKind::WorkflowPush | crate::traits::TokenKind::WorkflowMerge => {
+                self.workflow_app_pem.as_ref()
+            }
         }
     }
 
@@ -511,6 +516,7 @@ impl fmt::Debug for BrokerSecrets {
             )
             .field("has_qa_app_pem", &self.qa_app_pem.is_some())
             .field("has_evidence_app_pem", &self.evidence_app_pem.is_some())
+            .field("has_workflow_app_pem", &self.workflow_app_pem.is_some())
             .field(
                 "has_reviewer_credential",
                 &!self.reviewer_credential_env.is_empty(),
@@ -538,6 +544,9 @@ mod tests {
             reviewer_app_pem: None,
             qa_app_pem: None,
             evidence_app_pem: None,
+            workflow_app_pem: Some(
+                SecretBytes::try_from_string("WORKFLOW_PEM_MATERIAL".to_owned()).unwrap(),
+            ),
             reviewer_credential_env: creds,
             control_plane_app_pem: Some(
                 SecretBytes::try_from_string("CONTROL_PEM_MATERIAL".to_owned()).unwrap(),
@@ -547,6 +556,7 @@ mod tests {
         let rendered = format!("{store:?}");
         assert!(!rendered.contains("SUPER_SECRET_PEM_MATERIAL_XYZ"));
         assert!(!rendered.contains("CONTROL_PEM_MATERIAL"));
+        assert!(!rendered.contains("WORKFLOW_PEM_MATERIAL"));
         assert!(!rendered.contains("sk-ant-oat01"));
         assert!(!rendered.contains("254")); // 0xFE
         assert!(!rendered.to_ascii_lowercase().contains("fe"));

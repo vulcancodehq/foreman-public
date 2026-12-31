@@ -11,7 +11,7 @@ use crate::peer::{PeerMapError, UidRoleMap};
 use crate::policy::{
     PermissionLevel, control_plane_permissions, qa_evidence_read_permissions,
     qa_evidence_write_permissions, qa_permissions, reviewer_permissions, validate_lane_permissions,
-    validate_repo_slug,
+    validate_repo_slug, workflow_merge_permissions, workflow_push_permissions,
 };
 use crate::secrets::{
     BrokerSecrets, SecretLoadError, load_private_secret_file, load_reviewer_credential_file,
@@ -105,6 +105,8 @@ pub struct BrokerFileConfig {
     pub evidence_app: Option<AppConfig>,
     #[serde(default)]
     pub qa_evidence_repository: Option<String>,
+    #[serde(default)]
+    pub workflow_app: Option<AppConfig>,
     pub reviewer_credential_path: PathBuf,
     #[serde(default = "default_socket_path")]
     pub socket_path: PathBuf,
@@ -146,6 +148,7 @@ pub struct BrokerConfig {
     pub qa_app: Option<AppConfig>,
     pub evidence_app: Option<AppConfig>,
     pub qa_evidence_repository: Option<String>,
+    pub workflow_app: Option<AppConfig>,
     pub reviewer_credential_path: PathBuf,
     pub uid_map: UidRoleMap,
     pub token_cache_margin_secs: i64,
@@ -185,6 +188,7 @@ impl BrokerConfig {
             qa_app: file.qa_app,
             evidence_app: file.evidence_app,
             qa_evidence_repository: file.qa_evidence_repository,
+            workflow_app: file.workflow_app,
             reviewer_credential_path: file.reviewer_credential_path,
             uid_map,
             token_cache_margin_secs: file.token_cache_margin_secs,
@@ -241,14 +245,21 @@ impl BrokerConfig {
 
         self.validate_evidence_app(&mut app_ids)?;
 
-        if let Some(app) = &self.control_plane_app {
-            if app.app_id == 0 || !app_ids.insert(app.app_id) {
-                return Err(BrokerConfigError::Invalid(
-                    "control_plane_app.app_id must be positive and distinct from all other Apps"
-                        .into(),
-                ));
+        let control_plane = self
+            .control_plane_app
+            .as_ref()
+            .map(|app| ("control_plane_app", app.app_id, &app.installation_ids));
+        let workflow = self
+            .workflow_app
+            .as_ref()
+            .map(|app| ("workflow_app", app.app_id, &app.installation_ids));
+        for (name, app_id, installation_ids) in control_plane.into_iter().chain(workflow) {
+            if app_id == 0 || !app_ids.insert(app_id) {
+                return Err(BrokerConfigError::Invalid(format!(
+                    "{name}.app_id must be positive and distinct from all other Apps"
+                )));
             }
-            if app.installation_ids.iter().any(|(owner, id)| {
+            if installation_ids.iter().any(|(owner, id)| {
                 *id == 0
                     || owner.is_empty()
                     || owner.len() > 39
@@ -259,9 +270,9 @@ impl BrokerConfig {
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             }) {
-                return Err(BrokerConfigError::Invalid(
-                    "control_plane_app requires lowercase GitHub owners and positive installation IDs".into(),
-                ));
+                return Err(BrokerConfigError::Invalid(format!(
+                    "{name} requires lowercase GitHub owners and positive installation IDs"
+                )));
             }
         }
 
@@ -307,6 +318,11 @@ impl BrokerConfig {
                 && self.qa_evidence_repository.is_some())
             .then_some(())
             .ok_or("evidence_app is not configured"),
+            TokenKind::WorkflowPush | TokenKind::WorkflowMerge => self
+                .workflow_app
+                .as_ref()
+                .map(|_| ())
+                .ok_or("workflow_app is not configured"),
         }
     }
 
@@ -401,6 +417,21 @@ impl BrokerConfig {
             TokenKind::QaEvidenceWrite | TokenKind::QaEvidenceRead => {
                 return self.resolve_evidence_app(repo, kind);
             }
+            TokenKind::WorkflowPush | TokenKind::WorkflowMerge => {
+                let app = self.workflow_app.as_ref().ok_or_else(|| {
+                    ResolveAppError::NotConfigured("workflow_app is not configured".to_owned())
+                })?;
+                (
+                    "workflow_app",
+                    app.app_id,
+                    app.installation_id_for(repo),
+                    if kind == TokenKind::WorkflowMerge {
+                        workflow_merge_permissions()
+                    } else {
+                        workflow_push_permissions()
+                    },
+                )
+            }
         };
         let target_repo = repo.to_owned();
         let installation_id = installation_id.ok_or_else(|| {
@@ -485,6 +516,13 @@ impl BrokerConfig {
                 broker_home,
             )?);
         }
+        if let Some(ref workflow) = self.workflow_app {
+            secrets.workflow_app_pem = Some(load_private_secret_file(
+                &workflow.key_path,
+                expected_uid,
+                broker_home,
+            )?);
+        }
         secrets.reviewer_credential_env = load_reviewer_credential_file(
             &self.reviewer_credential_path,
             expected_uid,
@@ -539,6 +577,7 @@ mod tests {
             qa_app: None,
             evidence_app: None,
             qa_evidence_repository: None,
+            workflow_app: None,
             reviewer_credential_path: PathBuf::from("/tmp/reviewer.json"),
             uid_map: UidRoleMap::new(),
             token_cache_margin_secs: DEFAULT_TOKEN_CACHE_MARGIN_SECS,

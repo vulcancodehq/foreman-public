@@ -193,6 +193,7 @@ pub fn test_config(
         qa_app: evidence_repo.map(|_| app(103, "/unused/qa.pem", repo)),
         evidence_app: evidence_repo.map(|slug| app(104, "/unused/evidence.pem", slug)),
         qa_evidence_repository: evidence_repo.map(str::to_owned),
+        workflow_app: None,
         reviewer_credential_path: "/unused/reviewer.json".into(),
         uid_map,
         token_cache_margin_secs: 600,
@@ -208,6 +209,7 @@ pub fn test_secrets(config: &BrokerConfig, pem: &str) -> io::Result<BrokerSecret
     secrets.reviewer_app_pem = Some(key()?);
     secrets.qa_app_pem = config.qa_app.as_ref().map(|_| key()).transpose()?;
     secrets.evidence_app_pem = config.evidence_app.as_ref().map(|_| key()).transpose()?;
+    secrets.workflow_app_pem = config.workflow_app.as_ref().map(|_| key()).transpose()?;
     Ok(secrets.with_control_plane_pem(
         config
             .control_plane_app

@@ -25,13 +25,13 @@ use crate::capability::{
     CapabilityRegistry, CapabilityRegistryError, IsRevokedParams, MintCapabilityParams,
     RevocationsPageParams, RevokeCapabilityParams,
 };
-use crate::config::{BrokerConfig, ResolveAppError};
+use crate::config::{BrokerConfig, ResolveAppError, ResolvedApp};
 use crate::peer::{Clock, SystemClock};
 use crate::policy::{
     BrokerOp, is_connection_allowed, is_op_allowed, qa_evidence_write_permissions, qa_permissions,
     reviewer_permissions, validate_repo_slug,
 };
-use crate::secrets::BrokerSecrets;
+use crate::secrets::{BrokerSecrets, SecretBytes};
 use crate::traits::{
     GitHubTokenIssuer, RateLimitReporter, TokenIssueError, TokenIssueRequest, TokenIssuer,
     TokenKind,
@@ -61,7 +61,7 @@ struct RepoTokenParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ControlPlaneTokenParams {
+struct RefreshableTokenParams {
     repo: String,
     #[serde(default)]
     force_refresh: bool,
@@ -255,6 +255,14 @@ impl BrokerService {
                 self.handle_token_request(req.id, req.params, TokenKind::QaEvidenceRead)
                     .await
             }
+            BrokerOp::WorkflowPushToken => {
+                self.handle_token_request(req.id, req.params, TokenKind::WorkflowPush)
+                    .await
+            }
+            BrokerOp::WorkflowMergeToken => {
+                self.handle_token_request(req.id, req.params, TokenKind::WorkflowMerge)
+                    .await
+            }
             BrokerOp::CapabilityMint => self.handle_capability_mint(req.id, req.params),
             BrokerOp::CapabilityRevoke => self.handle_capability_revoke(req.id, req.params),
             BrokerOp::CapabilitySyncSecret => self.handle_capability_sync_secret(req.id),
@@ -307,6 +315,7 @@ impl BrokerService {
             "control_plane_app_id": control_plane_app.map(|app| app.app_id),
             "reviewer_app_id": Some(self.config.reviewer_app.app_id).filter(|&id| id != 0),
             "repositories": self.config.repositories,
+            "workflow_app_repos": self.workflow_app_repos(),
             "permissions": {
                 "lane": self.config.lanes_app.permissions,
                 "reviewer": reviewer_permissions(),
@@ -329,11 +338,39 @@ impl BrokerService {
         RpcResponse::ok(id, status)
     }
 
+    fn ready_app(
+        &self,
+        kind: TokenKind,
+        repo: &str,
+    ) -> Result<(ResolvedApp, &SecretBytes), RpcError> {
+        let app = self.config.resolve_app(kind, repo).map_err(map_app_error)?;
+        let pem = self.secrets.pem_for(kind).ok_or_else(|| {
+            RpcError::new(
+                ERR_NOT_CONFIGURED,
+                format!("{} PEM key is not loaded", app.app_name),
+            )
+        })?;
+        Ok((app, pem))
+    }
+
+    fn workflow_app_repos(&self) -> Vec<&str> {
+        let mut repos: Vec<_> = self
+            .config
+            .repositories
+            .iter()
+            .map(String::as_str)
+            .filter(|repo| self.ready_app(TokenKind::WorkflowPush, repo).is_ok())
+            .collect();
+        repos.sort_unstable();
+        repos.dedup();
+        repos
+    }
+
     async fn handle_token_request(&self, id: Uuid, params: Value, kind: TokenKind) -> RpcResponse {
         if let Err(msg) = self.config.is_token_kind_configured(kind) {
             return RpcResponse::err(id, RpcError::new(ERR_NOT_CONFIGURED, msg));
         }
-        let ControlPlaneTokenParams {
+        let RefreshableTokenParams {
             repo,
             force_refresh,
             rejected_token_sha256,
@@ -341,18 +378,9 @@ impl BrokerService {
             Ok(parsed) => parsed,
             Err(err) => return RpcResponse::err(id, err),
         };
-        let app = match self.config.resolve_app(kind, &repo) {
-            Ok(app) => app,
-            Err(error) => return RpcResponse::err(id, map_app_error(error)),
-        };
-        let Some(pem) = self.secrets.pem_for(kind) else {
-            return RpcResponse::err(
-                id,
-                RpcError::new(
-                    ERR_NOT_CONFIGURED,
-                    format!("{} PEM key is not loaded", app.app_name),
-                ),
-            );
+        let (app, pem) = match self.ready_app(kind, &repo) {
+            Ok(ready) => ready,
+            Err(error) => return RpcResponse::err(id, error),
         };
         let issued = self
             .token_issuer
@@ -395,6 +423,12 @@ impl BrokerService {
                 );
             }
         };
+
+        if !parsed.workflow_grants.is_empty()
+            && let Err(error) = self.ready_app(TokenKind::WorkflowPush, &parsed.repo)
+        {
+            return RpcResponse::err(id, error);
+        }
 
         let secret = match self.secrets.capability_secret.to_capability_secret() {
             Ok(secret) => secret,
@@ -569,10 +603,13 @@ fn token_response(
     let token = match issued {
         Ok(token) => token,
         Err(error) => {
-            let message = if kind == TokenKind::ControlPlane {
-                "control-plane token minting failed".to_owned()
-            } else {
-                error.to_string()
+            let message = match (kind, &error) {
+                (TokenKind::ControlPlane, _) => "control-plane token minting failed".to_owned(),
+                (
+                    TokenKind::WorkflowPush | TokenKind::WorkflowMerge,
+                    TokenIssueError::Upstream { status, .. },
+                ) => format!("workflow token minting failed (status {status:?})"),
+                _ => error.to_string(),
             };
             if is_qa_repo_inaccessible(kind, &error) {
                 log_qa_repo_inaccessible(repo, &message);
@@ -632,8 +669,11 @@ fn serialize_result(id: Uuid, value: impl Serialize) -> RpcResponse {
     }
 }
 
-fn parse_repo_param(kind: TokenKind, params: Value) -> Result<ControlPlaneTokenParams, RpcError> {
-    let mut request = if kind == TokenKind::ControlPlane {
+fn parse_repo_param(kind: TokenKind, params: Value) -> Result<RefreshableTokenParams, RpcError> {
+    let mut request = if matches!(
+        kind,
+        TokenKind::ControlPlane | TokenKind::WorkflowPush | TokenKind::WorkflowMerge
+    ) {
         if params
             .get("rejected_token_sha256")
             .is_some_and(Value::is_null)
@@ -643,9 +683,9 @@ fn parse_repo_param(kind: TokenKind, params: Value) -> Result<ControlPlaneTokenP
                 "null rejected token digest",
             ));
         }
-        serde_json::from_value::<ControlPlaneTokenParams>(params)
+        serde_json::from_value::<RefreshableTokenParams>(params)
     } else {
-        serde_json::from_value::<RepoTokenParams>(params).map(|p| ControlPlaneTokenParams {
+        serde_json::from_value::<RepoTokenParams>(params).map(|p| RefreshableTokenParams {
             repo: p.repo,
             force_refresh: false,
             rejected_token_sha256: None,
@@ -911,6 +951,8 @@ mod tests {
             (TokenKind::Lane, 422, NOT_IN_INSTALLATION, Level::ERROR),
             (TokenKind::ControlPlane, 422, NOT_ACCESSIBLE, Level::ERROR),
             (TokenKind::QaEvidenceRead, 422, NOT_ACCESSIBLE, Level::ERROR),
+            (TokenKind::WorkflowPush, 422, NOT_GRANTED, Level::ERROR),
+            (TokenKind::WorkflowMerge, 500, NOT_ACCESSIBLE, Level::ERROR),
         ] {
             let issued = Err(TokenIssueError::Upstream {
                 status: Some(status),
@@ -926,12 +968,14 @@ mod tests {
                 token_response(Uuid::nil(), kind, "acme/widgets", 1, issued)
             });
 
-            let message = if kind == TokenKind::ControlPlane {
-                "control-plane token minting failed".to_owned()
-            } else {
-                format!(
+            let message = match kind {
+                TokenKind::ControlPlane => "control-plane token minting failed".to_owned(),
+                TokenKind::WorkflowPush | TokenKind::WorkflowMerge => {
+                    format!("workflow token minting failed (status Some({status}))")
+                }
+                _ => format!(
                     "upstream GitHub token minting failed (status Some({status})): GitHub API error (HTTP {status}): {reason}"
-                )
+                ),
             };
             assert_eq!(
                 response.error(),

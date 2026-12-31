@@ -300,7 +300,12 @@ async fn all_app_roles_including_foreman_qa_and_qa_evidence_are_cached() {
     let server = MockServer::start().await;
     let clock = ManualClock::at(1_800_000_000);
 
-    for (inst_id, prefix) in [(9001_u64, "foreman"), (9002, "qa"), (9003, "qa_evidence")] {
+    for (inst_id, prefix) in [
+        (9001_u64, "foreman"),
+        (9002, "qa"),
+        (9003, "qa_evidence"),
+        (9004, "workflow"),
+    ] {
         let expires = (clock.current() + chrono::Duration::hours(1)).to_rfc3339();
         Mock::given(method("POST"))
             .and(path(format!("/app/installations/{inst_id}/access_tokens")))
@@ -326,6 +331,7 @@ async fn all_app_roles_including_foreman_qa_and_qa_evidence_are_cached() {
         (AppRole::Foreman, 201, 9001, "ghs_foreman_1"),
         (AppRole::Qa, 202, 9002, "ghs_qa_1"),
         (AppRole::QaEvidence, 203, 9003, "ghs_qa_evidence_1"),
+        (AppRole::Workflow, 204, 9004, "ghs_workflow_1"),
     ] {
         let creds = AppCredentials::new(role, app_id, kp.private_pem.clone());
         let scope = InstallationTokenScope::default();
@@ -341,7 +347,7 @@ async fn all_app_roles_including_foreman_qa_and_qa_evidence_are_cached() {
         assert_eq!(second.token.expose_secret(), expected);
         assert!(second.expires_at > DateTime::from_timestamp(1_800_000_000, 0).unwrap());
     }
-    assert_eq!(cache.cached_len(), 3);
+    assert_eq!(cache.cached_len(), 4);
 }
 
 #[tokio::test]

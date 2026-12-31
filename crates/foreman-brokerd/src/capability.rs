@@ -7,7 +7,8 @@ use std::sync::RwLock;
 
 pub use foreman_protocol::MAX_CAPABILITY_TTL_SECS;
 use foreman_protocol::{
-    CapClaims, CapabilityAudience, CapabilityError, CapabilitySecret, LaneAccount, sign_capability,
+    CapClaims, CapabilityAudience, CapabilityError, CapabilitySecret, LaneAccount,
+    WorkflowFileGrant, sign_capability, validate_workflow_grants,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -34,6 +35,8 @@ pub struct MintCapabilityParams {
     pub account: LaneAccount,
     #[serde(default = "default_ttl_secs")]
     pub ttl_secs: i64,
+    #[serde(default)]
+    pub workflow_grants: Vec<WorkflowFileGrant>,
 }
 
 const fn default_relay_audience() -> CapabilityAudience {
@@ -177,6 +180,9 @@ impl CapabilityRegistry {
             )));
         }
 
+        validate_workflow_grants(&params.workflow_grants)
+            .map_err(|err| CapabilityRegistryError::InvalidParams(err.to_string()))?;
+
         let exp_unix = now_unix.checked_add(params.ttl_secs).ok_or_else(|| {
             CapabilityRegistryError::InvalidParams("exp_unix overflow".to_owned())
         })?;
@@ -189,7 +195,7 @@ impl CapabilityRegistry {
             attempt_id: params.attempt_id,
             account: params.account,
             exp_unix,
-            workflow_grants: Vec::new(),
+            workflow_grants: params.workflow_grants,
         };
         let minted = MintedCapability {
             token: sign_capability(secret, &claims)?,

@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: 56f55689801392ae7f6aec87dc8d3a4c213e86b4
+sync_commit: 8e9efbf4ca25dd7c0e56fe693e5a4139e275f590
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -60,7 +60,7 @@ covered_files:
   crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "19bdaca81d9655caf8a7d157dc706cd817fb3f36"
   crates/foremand/src/rpc/lane.rs: "e807da76acac19adfc8b9c2ae7ebd8a2214c16c7"
   crates/foremand/src/core/auth.rs: "4693bc3f39ed593d3e3af3086b81397804113ebc"
-  crates/foreman-brokerd/src/capability.rs: "fab199a20f6441a0f7baf66377c4ab3fac262032"
+  crates/foreman-brokerd/src/capability.rs: "0450855389d248c4cd64469a7593a34278010b31"
 ---
 
 Run `pnpm verify:formal --model verify-lane-lifecycle` from the repository root with Java on PATH. Pass `--no-download` to use the SHA-256-verified TLC v1.7.4 JAR offline. The baseline must pass and each mutation must fail on the property named here. TLC 2.19 omits the name from its temporal violation, so the runner verifies that the mutation config lists exactly that property.

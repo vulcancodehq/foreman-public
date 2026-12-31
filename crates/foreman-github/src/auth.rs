@@ -43,6 +43,7 @@ pub enum AppRole {
     Reviewer,
     Qa,
     QaEvidence,
+    Workflow,
     Custom(String),
 }
 

@@ -28,6 +28,18 @@ pub struct BrokerPingResult {
     pub telemetry: Map<String, Value>,
 }
 
+impl BrokerPingResult {
+    /// Repositories for which the broker can issue workflow tokens. Empty when the broker
+    /// predates `workflow_app` or reports a malformed list.
+    pub fn workflow_app_repos(&self) -> Vec<&str> {
+        self.telemetry
+            .get("workflow_app_repos")
+            .and_then(Value::as_array)
+            .and_then(|repos| repos.iter().map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::de::IgnoredAny;
@@ -73,6 +85,27 @@ mod tests {
             let result: BrokerPingResult = serde_json::from_value(wire).unwrap();
             assert_eq!(result.ping.workflow_claims_supported, expected);
             assert!(result.telemetry.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_broker_ping_lists_workflow_repos_only_when_well_formed() {
+        for (reported, expected) in [
+            (None, vec![]),
+            (Some(json!([])), vec![]),
+            (
+                Some(json!(["acme/api", "acme/app"])),
+                vec!["acme/api", "acme/app"],
+            ),
+            (Some(json!(["acme/api", 7])), vec![]),
+            (Some(json!("acme/api")), vec![]),
+        ] {
+            let mut wire = json!({"status": "ok", "generation": 1, "role": "founder"});
+            if let Some(reported) = reported {
+                wire["workflow_app_repos"] = reported;
+            }
+            let result: BrokerPingResult = serde_json::from_value(wire).unwrap();
+            assert_eq!(result.workflow_app_repos(), expected);
         }
     }
 }

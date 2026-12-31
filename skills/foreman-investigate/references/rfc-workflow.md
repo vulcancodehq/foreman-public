@@ -1,19 +1,25 @@
 # RFC workflow
 
-Turn the topic into a private RFC draft grounded in pinned source. This workflow writes only inside its run directory. It leaves the checkout's files, branches and index, GitHub and Foreman authority unchanged, and ends with an unverified draft for the founder.
+Turn the topic into a private RFC grounded in pinned source, then have other models verify it. This workflow writes only inside its run directory. It leaves the checkout's files, branches and index, GitHub and Foreman authority unchanged, and ends with a private plan for the founder, or with an unverified draft when the founder chooses that.
 
 ## Settle the setup
 
-Settle these values from the request. Ask once, in a single message, only when the topic is missing or two readings of it would produce different RFCs.
+Settle these values from the request. Ask once, in a single message, only when the topic is missing, two readings of it would produce different RFCs, or the verifiers or runtime need a choice from the founder.
 
 - **Target**: the resolved repo, checkout and topic.
 - **Posture**: `balanced` by default; `strict` or `light` when the founder asks. Posture weighs the trade-offs between proposals: `strict` favours safety gates, `light` favours the smallest change. Every grounding check applies in all three.
-- **Limits**: at most five data requests to the founder, for decision-changing facts that the repository and tracker cannot supply. Record two verification rounds as the default maximum, or one for `light`, for a later independent verification; this workflow runs none.
-- **Run directory**: a fresh private directory outside Git.
+- **Limits**: at most five data requests to the founder, for decision-changing facts that the repository and tracker cannot supply. At most two verification rounds, or one for `light`, unless the founder sets another limit.
+- **Verifiers**: [choose them](rfc-verify.md#choose-the-verifiers) and [check the runtime](rfc-verify.md#check-the-runtime) now, so that a missing verifier or `hc` session surfaces before the research.
+- **Run directory**: a fresh private directory outside Git. When the request names a run directory left by this workflow that contains a draft, reuse it instead: keep the SHA in its draft, confirm that the commit is readable locally, and start verification afresh at round 1 of [Independent verification](rfc-verify.md#independent-verification) after the summary. Reports and plans from the interrupted run count for nothing.
 
-Create the run directory as `foreman-investigate/<date>-<slug>` under `$XDG_STATE_HOME` when that is an absolute path, otherwise under `$HOME/.local/state`. Before creating any directory, find the nearest existing ancestor of that location and run `git -C <ancestor> rev-parse --show-toplevel`. Continue only if it fails because the ancestor is outside any repository; otherwise stop and report the location with nothing created. Then create the missing parents, followed by the directory itself with `mkdir -m 700 <run-dir>`. If it already exists, append `-2`, `-3` and so on until creation succeeds, leaving previous runs intact. After creation, confirm the same for the result with `git -C <run-dir> rev-parse --show-toplevel`; if it is inside a repository, stop and report the location. With neither variable usable, ask for a directory outside Git.
+Create a fresh run directory as `foreman-investigate/<date>-<slug>` under `$XDG_STATE_HOME` when that is an absolute path, otherwise under `$HOME/.local/state`. Before creating any directory, find the nearest existing ancestor of that location and run `git -C <ancestor> rev-parse --show-toplevel`. Continue only if it fails because the ancestor is outside any repository; otherwise stop and report the location with nothing created. Then create the missing parents, followed by the directory itself with `mkdir -m 700 <run-dir>`. If it already exists, append `-2`, `-3` and so on until creation succeeds, leaving previous runs intact. After creation, confirm the same for the result with `git -C <run-dir> rev-parse --show-toplevel`; if it is inside a repository, stop and report the location. With neither variable usable, ask for a directory outside Git.
 
-Print a four-line summary of target, posture, limits and run directory, then continue.
+Print a four-line summary, then continue:
+
+1. target;
+2. posture and limits;
+3. run directory;
+4. each verifier's CLI, model and effort, and how it is kept read-only: sandboxed writes for Codex; skipped permission prompts with brief-enforced discipline for Claude and Antigravity. State the fallback instead when the founder chose one.
 
 ## Pin the revision
 
@@ -49,9 +55,11 @@ Write `<run-dir>/draft.md` from the [RFC template](rfc-template.md#rfc-template)
 
 If later evidence contradicts the draft, repeat the affected grounding checks and correct every section that relied on the old claim.
 
+Continue with [Independent verification](rfc-verify.md#independent-verification), or with [Stop with the draft](rfc-workflow.md#stop-with-the-draft) when the founder chose unverified research.
+
 ## Stop with the draft
 
-Tell the founder, in the session only:
+Use this ending only when the founder chose to keep the research unverified; otherwise [Independent verification](rfc-verify.md#independent-verification) ends the run with its own handoff. Tell the founder, in the session only:
 
 - the draft's path, the pinned SHA and the status `Research-only (unverified)`;
 - the recommended first change and the decisions the founder must make, with options and a recommendation for each;

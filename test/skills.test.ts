@@ -114,11 +114,15 @@ for (const host of ["claude", "codex", "agy"] as const)
     for (const [file, text] of rendered) {
       assert.deepEqual(fencesWithBackticks(text), [], file);
       assert.doesNotThrow(() => validateForemanCommands(text), file);
-    }
-
-    for (const file of ["SKILL.md", "references/rfc-workflow.md"]) {
-      const text = rendered.get(file);
-      assert.ok(text, `missing rendered file: ${file}`);
       assert.deepEqual(disallowedGithubCommands(text), [], file);
     }
+
+    for (const file of [
+      "SKILL.md",
+      "references/rfc-workflow.md",
+      "references/rfc-template.md",
+      "references/rfc-verify.md",
+      "references/rfc-briefs.md",
+    ])
+      assert.ok(rendered.has(file), `missing rendered file: ${file}`);
   });

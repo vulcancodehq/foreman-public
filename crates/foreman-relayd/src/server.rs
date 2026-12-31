@@ -2,7 +2,7 @@
 //!
 //! Lane peers may invoke allowlisted GraphQL and GitHub CLI operations, and commit granted workflow
 //! files, with valid capabilities.
-//! The founder peer may invoke only `relay.ping`, `relay.policy` and `relay.restart`.
+//! The founder peer may invoke only the operations that [`crate::peer`] lists.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -23,9 +23,9 @@ use foreman_ipc::{
     RevocationPolicy,
 };
 use foreman_protocol::relay::{
-    GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RELAY_POLICY_OP,
-    RELAY_WORKFLOW_COMMIT_OP, RelayGhResult, RelayPolicy, RelayWorkflowCommitParams,
-    RelayWorkflowCommitResult,
+    GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RELAY_CLASSIFY_WORKFLOW_PR_OP,
+    RELAY_POLICY_OP, RELAY_WORKFLOW_COMMIT_OP, RELAY_WORKFLOW_LAND_OP, RelayGhResult, RelayPolicy,
+    RelayWorkflowCommitParams, RelayWorkflowCommitResult,
 };
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ExpectedBinding, LaneAccount,
@@ -46,7 +46,7 @@ use crate::gh_allowlist;
 use crate::gh_exec::{GhRunError, GhRunner, ProcessGhRunner};
 use crate::peer::{Clock, SystemClock, is_connection_allowed, lane_account_for_role};
 use crate::proxy::{GraphqlCall, ProxyError, ScrubbedResponse, UpstreamProxy, scrub_bytes};
-use crate::workflow_commit::{COMMIT_MUTATION, WorkflowCommit, is_missing_base_file};
+use crate::workflow_commit::{COMMIT_MUTATION, WorkflowCommit, is_missing_file};
 
 pub use foreman_protocol::{
     ERR_BROKER_ERROR, ERR_CAPABILITY_REVOKED, ERR_FORBIDDEN, ERR_INVALID_PARAMS,
@@ -160,22 +160,25 @@ impl fmt::Debug for GraphqlParams {
     }
 }
 
-fn parse_rpc_params<T: DeserializeOwned>(params: Value, label: &str) -> Result<T, RpcError> {
+pub(crate) fn parse_rpc_params<T: DeserializeOwned>(
+    params: Value,
+    label: &str,
+) -> Result<T, RpcError> {
     serde_json::from_value(params)
         .map_err(|err| RpcError::new(ERR_INVALID_PARAMS, format!("invalid {label} params: {err}")))
 }
 
 /// Core stateful service serving `foreman-relayd` RPC requests.
 pub struct RelayService {
-    config: RelayConfig,
+    pub(crate) config: RelayConfig,
     limits: RelayServerLimits,
     capabilities: CapabilityVerifier,
-    broker_client: Arc<dyn BrokerTokenClient>,
-    proxy: UpstreamProxy,
+    pub(crate) broker_client: Arc<dyn BrokerTokenClient>,
+    pub(crate) proxy: UpstreamProxy,
     repo_ids: Mutex<HashMap<String, Arc<OnceCell<String>>>>,
     gh_runner: Arc<dyn GhRunner>,
     clock: Arc<dyn Clock>,
-    policy: RelayPolicy,
+    pub(crate) policy: RelayPolicy,
 }
 
 impl RelayService {
@@ -328,6 +331,19 @@ impl RelayService {
             };
         }
 
+        if matches!(
+            op_name.as_str(),
+            RELAY_CLASSIFY_WORKFLOW_PR_OP | RELAY_WORKFLOW_LAND_OP
+        ) {
+            let result = self
+                .execute_founder_workflow_op(role, &op_name, req.params)
+                .await;
+            return result.map_or_else(
+                |err| RpcResponse::err(req.id, err),
+                |result| RpcResponse::ok(req.id, result),
+            );
+        }
+
         let Some(account) = lane_account_for_role(Some(role)) else {
             return RpcResponse::err(
                 req.id,
@@ -388,7 +404,7 @@ impl RelayService {
         }
     }
 
-    async fn fetch_lane_token(&self, repo: &str) -> Result<BrokerLaneToken, RpcError> {
+    pub(crate) async fn fetch_lane_token(&self, repo: &str) -> Result<BrokerLaneToken, RpcError> {
         self.broker_client
             .fetch_lane_token(repo)
             .await
@@ -650,7 +666,7 @@ impl RelayService {
                     is_mutation: false,
                 },
                 &lane_token,
-                is_missing_base_file,
+                is_missing_file,
             )
             .await?;
         let tier = commit
@@ -696,7 +712,7 @@ impl RelayService {
 
     /// Returns `data` of a relay-authored GraphQL call. Fails on any HTTP error and on any GraphQL
     /// error that `expected` does not accept.
-    async fn graphql_data(
+    pub(crate) async fn graphql_data(
         &self,
         call: GraphqlCall<'_>,
         token: &BrokerLaneToken,
@@ -793,7 +809,7 @@ fn map_gh_run_error(error: GhRunError) -> RpcError {
     RpcError::new(code, error.to_string())
 }
 
-fn map_proxy_error(err: ProxyError) -> RpcError {
+pub(crate) fn map_proxy_error(err: ProxyError) -> RpcError {
     match err {
         ProxyError::ResponseTooLarge { .. } => {
             RpcError::new(ERR_PAYLOAD_TOO_LARGE, err.to_string())

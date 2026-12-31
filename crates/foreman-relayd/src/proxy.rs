@@ -107,7 +107,7 @@ impl UpstreamProxy {
     pub async fn forward_graphql(
         &self,
         call: GraphqlCall<'_>,
-        (token, installation_id): (&SecretString, Option<u64>),
+        auth: (&SecretString, Option<u64>),
         max_response_bytes: usize,
     ) -> Result<ScrubbedResponse, ProxyError> {
         let GraphqlCall {
@@ -116,16 +116,6 @@ impl UpstreamProxy {
             operation_name,
             is_mutation,
         } = call;
-        let quota_scope = installation_id
-            .map(AuthScope::from_installation_id)
-            .unwrap_or_else(|| AuthScope::from_token(token));
-        let bucket = RateLimitBucket::Graphql;
-        let permit = self
-            .governor
-            .acquire(&quota_scope, bucket, Priority::Normal, is_mutation)
-            .await
-            .map_err(|err| ProxyError::RateLimited(err.to_string()))?;
-
         let url = join_base_url(&self.api_base_url, "/graphql")?;
         let mut payload = serde_json::Map::new();
         payload.insert("query".to_owned(), Value::String(query.to_owned()));
@@ -139,21 +129,50 @@ impl UpstreamProxy {
             );
         }
 
+        let builder = self.client.post(url).json(&Value::Object(payload));
+        let traffic = (RateLimitBucket::Graphql, is_mutation);
+        self.send(builder, auth, traffic, max_response_bytes).await
+    }
+
+    /// Reads a relay-authored REST path below `api_base_url`.
+    pub(crate) async fn get(
+        &self,
+        path_and_query: &str,
+        auth: (&SecretString, Option<u64>),
+        max_response_bytes: usize,
+    ) -> Result<ScrubbedResponse, ProxyError> {
+        let url = join_base_url(&self.api_base_url, path_and_query)?;
+        let traffic = (RateLimitBucket::Core, false);
+        self.send(self.client.get(url), auth, traffic, max_response_bytes)
+            .await
+    }
+
+    async fn send(
+        &self,
+        builder: reqwest::RequestBuilder,
+        (token, installation_id): (&SecretString, Option<u64>),
+        (bucket, is_mutation): (RateLimitBucket, bool),
+        max_response_bytes: usize,
+    ) -> Result<ScrubbedResponse, ProxyError> {
+        let quota_scope = installation_id
+            .map(AuthScope::from_installation_id)
+            .unwrap_or_else(|| AuthScope::from_token(token));
+        let permit = self
+            .governor
+            .acquire(&quota_scope, bucket, Priority::Normal, is_mutation)
+            .await
+            .map_err(|err| ProxyError::RateLimited(err.to_string()))?;
         let auth_header = Zeroizing::new(format!("Bearer {}", token.expose_secret()));
-        let builder = self
-            .client
-            .post(url)
+        let builder = builder
             .header("accept", "application/vnd.github+json")
-            .header("content-type", "application/json")
-            .header("authorization", auth_header.as_str())
-            .json(&Value::Object(payload));
+            .header("authorization", auth_header.as_str());
         drop(auth_header);
 
         execute_and_scrub(
             builder,
             token,
             max_response_bytes,
-            (&self.governor, &quota_scope, permit),
+            (&self.governor, &quota_scope, bucket, permit),
         )
         .await
     }
@@ -210,7 +229,12 @@ async fn execute_and_scrub(
     builder: reqwest::RequestBuilder,
     token: &SecretString,
     max_response_bytes: usize,
-    (governor, quota_scope, permit): (&RateLimitGovernor, &AuthScope, foreman_github::PermitGuard),
+    (governor, quota_scope, bucket, permit): (
+        &RateLimitGovernor,
+        &AuthScope,
+        RateLimitBucket,
+        foreman_github::PermitGuard,
+    ),
 ) -> Result<ScrubbedResponse, ProxyError> {
     let limit = max_response_bytes.max(1);
     let redactor = TokenRedactor::new(token);
@@ -250,7 +274,7 @@ async fn execute_and_scrub(
     if status == 429
         || (status == 403 && (retry_after.is_some() || is_secondary_rate_limit_text(&body)))
     {
-        governor.record_secondary_limit(quota_scope, RateLimitBucket::Graphql, retry_after);
+        governor.record_secondary_limit(quota_scope, bucket, retry_after);
     }
 
     Ok(ScrubbedResponse {

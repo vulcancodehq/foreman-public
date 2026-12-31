@@ -16,6 +16,10 @@ pub const RELAY_POLICY_VERSION: u32 = 1;
 
 /// Lane operation that commits granted workflow files to the lane's issue branch.
 pub const RELAY_WORKFLOW_COMMIT_OP: &str = "relay.workflow_commit";
+/// Founder-only operation that classifies a pull request's workflow changes.
+pub const RELAY_CLASSIFY_WORKFLOW_PR_OP: &str = "relay.classify_workflow_pr";
+/// Founder-only operation that merges, or arms auto-merge on, a Tier 1 workflow pull request.
+pub const RELAY_WORKFLOW_LAND_OP: &str = "relay.workflow_land";
 /// The request passed every check, but its branch does not exist yet.
 pub const ERR_BRANCH_NOT_FOUND: &str = "branch_not_found";
 pub const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
@@ -77,6 +81,65 @@ pub struct RelayWorkflowCommitResult {
     pub oid: String,
     pub url: Option<String>,
     pub tier: WorkflowTier,
+}
+
+/// Whether automation may land a pull request at one exact head commit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RelayWorkflowPrVerdict {
+    NoWorkflowChanges {},
+    Tier1Eligible {},
+    FounderHold {
+        reason: String,
+    },
+    /// The file list, a file or the head commit could not be verified.
+    Unknown {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayClassifyWorkflowPrParams {
+    pub repo: String,
+    pub pr_number: u64,
+    pub expected_head_oid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayClassifyWorkflowPrResult {
+    pub verdict: RelayWorkflowPrVerdict,
+    /// The live head, which differs from the expected one when the request was stale.
+    pub head_oid: String,
+    pub default_branch: Option<String>,
+    pub workflow_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayWorkflowLandMode {
+    EnableAutoMerge,
+    MergeNow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayWorkflowLandParams {
+    pub repo: String,
+    pub pr_number: u64,
+    pub expected_head_oid: String,
+    pub mode: RelayWorkflowLandMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayWorkflowLandResult {
+    pub mode: RelayWorkflowLandMode,
+    pub head_oid: String,
+    pub pr_node_id: String,
+    pub merged: bool,
+    pub auto_merge_enabled: bool,
 }
 
 /// Splits a commit message into its headline and optional body. Returns `None` for a message that
@@ -155,4 +218,26 @@ pub fn split_gh_flag(arg: &str) -> (&str, Option<&str>) {
     }
     arg.split_once('=')
         .map_or((arg, None), |(flag, value)| (flag, Some(value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::RelayWorkflowPrVerdict;
+
+    #[test]
+    fn workflow_pr_verdicts_round_trip_and_reject_unknown_fields() {
+        for mut wire in [
+            json!({ "verdict": "no_workflow_changes" }),
+            json!({ "verdict": "tier1_eligible" }),
+            json!({ "verdict": "founder_hold", "reason": "r" }),
+            json!({ "verdict": "unknown", "reason": "r" }),
+        ] {
+            let verdict: RelayWorkflowPrVerdict = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(json!(verdict), wire);
+            wire["extra"] = json!(1);
+            assert!(serde_json::from_value::<RelayWorkflowPrVerdict>(wire).is_err());
+        }
+    }
 }

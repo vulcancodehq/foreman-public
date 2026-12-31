@@ -14,7 +14,8 @@ use base64::{
 use foreman_github::{GovernorConfig, RateLimitGovernor};
 use foreman_ipc::{CapabilityBroker, IpcError};
 use foreman_protocol::relay::{
-    ERR_BRANCH_NOT_FOUND, RELAY_POLICY_OP, RELAY_POLICY_VERSION, RELAY_WORKFLOW_COMMIT_OP,
+    ERR_BRANCH_NOT_FOUND, RELAY_CLASSIFY_WORKFLOW_PR_OP, RELAY_POLICY_OP, RELAY_POLICY_VERSION,
+    RELAY_WORKFLOW_COMMIT_OP, RELAY_WORKFLOW_LAND_OP,
 };
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION,
@@ -137,6 +138,7 @@ impl BrokerTokenClient for FakeBrokerClient {
         &'a self,
         _repo: &'a str,
     ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+        self.workflow_token_fetches.fetch_add(1, Ordering::SeqCst);
         installation_token(WORKFLOW_TOKEN, 7002)
     }
 }
@@ -2732,4 +2734,225 @@ async fn workflow_commit_publishes_accepted_files_with_only_the_workflow_token()
         assert!(!error.message.contains(WORKFLOW_TOKEN), "{}", error.message);
         harness.stop().await;
     }
+}
+
+const MOVED_TIP: &str = "4444444444444444444444444444444444444444";
+const TIER1_PR: u64 = 1;
+
+fn landing_upstream(request: &wiremock::Request) -> ResponseTemplate {
+    let reply = |body: Value| ResponseTemplate::new(200).set_body_json(body);
+    let authorization = &request.headers["authorization"];
+    let sources = |count: usize| vec![json!({ "filename": "src/lib.rs" }); count];
+    if request.method.as_str() == "GET" {
+        assert_eq!(authorization, &format!("Bearer {UPSTREAM_TOKEN}"));
+        let number = request.url.path().split('/').nth(5).unwrap();
+        let first = request.url.query().unwrap().ends_with("&page=1");
+        return reply(match (number, first) {
+            ("2" | "5" | "9", true) => json!(sources(100)),
+            ("2", false) | ("4", _) => json!(sources(1)),
+            ("5", false) => json!([{
+                "filename": "moved.txt", "previous_filename": workflow_path("ci"),
+            }]),
+            ("8", _) => (0..17)
+                .map(|index| json!({ "filename": workflow_path(&index.to_string()) }))
+                .collect(),
+            ("9", false) => json!({ "message": "unavailable" }),
+            _ => json!([{ "filename": workflow_path("ci") }]),
+        });
+    }
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    let variables = &body["variables"];
+    if body["operationName"] == "RelayWorkflowLand" {
+        assert_eq!(authorization, &format!("Bearer {WORKFLOW_TOKEN}"));
+        if variables["input"]["pullRequestId"] == "PR_3" {
+            let denied = json!([{ "message": format!("denied for {WORKFLOW_TOKEN}") }]);
+            return reply(json!({ "errors": denied }));
+        }
+        let armed = json!({ "merged": false, "autoMergeRequest": { "enabledAt": "now" } });
+        let merged = json!({ "merged": true, "autoMergeRequest": null });
+        return reply(json!({ "data": {
+            "enablePullRequestAutoMerge": { "pullRequest": armed },
+            "mergePullRequest": { "pullRequest": merged },
+        } }));
+    }
+    assert_eq!(authorization, &format!("Bearer {UPSTREAM_TOKEN}"));
+    let number = variables["number"].as_u64().unwrap();
+    let reads_files = !variables["head"].is_null();
+    let file = |text: &str| {
+        let object = json!({ "text": text, "isTruncated": false, "byteSize": text.len() });
+        json!({ "mode": 0o100_644, "object": object })
+    };
+    let command = ["ls", "echo ${{ secrets.A }}"][usize::from(number == 11)];
+    let changed = CI_BASE.replace("run: true", &format!("run: {command}"));
+    let (mut head, mut errors) = (json!({ "oid": LANE_TIP, "f0": file(&changed) }), json!([]));
+    let missing = |path: &[&str]| json!([{ "type": "NOT_FOUND", "path": path }]);
+    if reads_files && number == 5 {
+        head["f0"] = Value::Null;
+        errors = missing(&["repository", "headCommit", "f0"]);
+    } else if reads_files && number == 10 {
+        head = Value::Null;
+        errors = missing(&["repository", "headCommit"]);
+    }
+    let changed_files = match number {
+        2 | 5 | 9 => 101,
+        4 => 2,
+        8 => 17,
+        _ => 1,
+    };
+    let tip = |mover: u64, oid| match reads_files && number == mover {
+        true => MOVED_TIP,
+        false => oid,
+    };
+    reply(json!({ "errors": errors, "data": { "repository": {
+        "pullRequest": {
+            "id": format!("PR_{number}"), "headRefOid": tip(6, LANE_TIP),
+            "baseRefName": if number == 7 { "release" } else { "main" },
+            "baseRefOid": tip(12, WORKFLOW_COMMIT),
+            "changedFiles": changed_files,
+        },
+        "defaultBranchRef": {
+            "name": "main", "target": { "oid": tip(13, DEFAULT_TIP), "f0": file(CI_BASE) },
+        },
+        "headCommit": head,
+    } } }))
+}
+
+async fn landing_harness(enabled: bool, pr_only: bool) -> TestRelayHarness {
+    let (harness, _) = workflow_harness(enabled, pr_only).await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(landing_upstream)
+        .with_priority(1)
+        .mount(&harness.mock_github)
+        .await;
+    harness
+}
+
+fn landing_params(op: &str, number: u64, mode: &str) -> Value {
+    let mut params =
+        json!({ "repo": BOUND_REPO, "pr_number": number, "expected_head_oid": LANE_TIP });
+    if op == RELAY_WORKFLOW_LAND_OP {
+        params["mode"] = json!(mode);
+    }
+    params
+}
+
+#[tokio::test]
+async fn founder_classifies_every_workflow_pull_request_that_is_not_proven_safe_as_held_or_unknown()
+{
+    for (enabled, number, verdict) in [
+        (true, TIER1_PR, "tier1_eligible"),
+        (true, 2, "no_workflow_changes"),
+        (true, 4, "unknown"),
+        (true, 5, "founder_hold"),
+        (true, 6, "unknown"),
+        (true, 7, "founder_hold"),
+        (true, 8, "founder_hold"),
+        (true, 9, "unknown"),
+        (true, 10, "unknown"),
+        (true, 11, "founder_hold"),
+        (true, 12, "unknown"),
+        (true, 13, "unknown"),
+        (false, TIER1_PR, "founder_hold"),
+        (false, 2, "no_workflow_changes"),
+    ] {
+        let harness = landing_harness(enabled, false).await;
+        let [classify, land] = [RELAY_CLASSIFY_WORKFLOW_PR_OP, RELAY_WORKFLOW_LAND_OP]
+            .map(|op| (op, landing_params(op, number, "merge_now")));
+        let response = harness.call_as(UID_FOUNDER, classify.0, classify.1).await;
+        let result = response.result().unwrap();
+        assert_eq!(result["verdict"]["verdict"], verdict, "{number}: {result}");
+        assert_eq!(result["head_oid"], LANE_TIP);
+        assert_eq!(result["default_branch"], "main");
+        if number == TIER1_PR {
+            assert_eq!(result["workflow_paths"], json!([workflow_path("ci")]));
+        }
+        if verdict != "tier1_eligible" {
+            let refused = harness.call_as(UID_FOUNDER, land.0, land.1).await;
+            assert_eq!(refused.error().unwrap().code, ERR_DISALLOWED_OPERATION);
+        }
+        let fetches = harness.broker.workflow_token_fetches.load(Ordering::SeqCst);
+        assert_eq!(fetches, 0);
+        harness.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn founder_landing_is_pinned_to_the_classified_head_and_uses_only_the_workflow_token() {
+    let harness = landing_harness(true, false).await;
+    let land = async |number: u64, mode: &str| {
+        let op = RELAY_WORKFLOW_LAND_OP;
+        harness
+            .call_as(UID_FOUNDER, op, landing_params(op, number, mode))
+            .await
+    };
+    for (mode, merged, field) in [
+        ("enable_auto_merge", false, "{ enablePullRequestAutoMerge("),
+        ("merge_now", true, "{ mergePullRequest("),
+    ] {
+        let response = land(TIER1_PR, mode).await;
+        assert_eq!(
+            response.result().unwrap(),
+            &json!({
+                "mode": mode, "head_oid": LANE_TIP, "pr_node_id": "PR_1",
+                "merged": merged, "auto_merge_enabled": !merged,
+            })
+        );
+        let requests = harness.mock_github.received_requests().await.unwrap();
+        let mutation: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        assert!(mutation["query"].as_str().unwrap().contains(field));
+        assert_eq!(
+            mutation["variables"]["input"],
+            json!({ "pullRequestId": "PR_1", "mergeMethod": "SQUASH", "expectedHeadOid": LANE_TIP })
+        );
+        let error = land(3, mode).await.error().unwrap().clone();
+        assert_eq!(error.code, ERR_UPSTREAM_ERROR);
+        assert!(!error.message.contains(WORKFLOW_TOKEN), "{}", error.message);
+    }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn founder_workflow_operations_refuse_lanes_invalid_targets_stale_heads_and_pr_only_hosts() {
+    let harness = landing_harness(true, false).await;
+    for op in [RELAY_CLASSIFY_WORKFLOW_PR_OP, RELAY_WORKFLOW_LAND_OP] {
+        let valid = landing_params(op, TIER1_PR, "merge_now");
+        for uid in [UID_LANE_PRIMARY, UID_LANE_ROUTED] {
+            let refused = harness.call_as(uid, op, valid.clone()).await;
+            assert_eq!(refused.error().unwrap().code, ERR_FORBIDDEN);
+        }
+        for (field, value) in [
+            ("repo", json!("foreman")),
+            ("pr_number", json!(0)),
+            ("expected_head_oid", json!("abc123")),
+            ("force", json!(true)),
+        ] {
+            let mut params = valid.clone();
+            params[field] = value;
+            let refused = harness.call_as(UID_FOUNDER, op, params).await;
+            assert_eq!(refused.error().unwrap().code, ERR_INVALID_PARAMS, "{field}");
+        }
+    }
+    assert_eq!(harness.broker.token_fetch_count(), 0);
+
+    let mut stale = landing_params(RELAY_CLASSIFY_WORKFLOW_PR_OP, TIER1_PR, "");
+    stale["expected_head_oid"] = json!(DEFAULT_TIP);
+    let classified = harness
+        .call_as(UID_FOUNDER, RELAY_CLASSIFY_WORKFLOW_PR_OP, stale.clone())
+        .await;
+    let result = classified.result().unwrap();
+    assert_eq!(result["verdict"]["verdict"], "unknown");
+    assert_eq!(result["head_oid"], LANE_TIP);
+    stale["mode"] = json!("enable_auto_merge");
+    let pr_only = landing_harness(true, true).await;
+    let current = landing_params(RELAY_WORKFLOW_LAND_OP, TIER1_PR, "enable_auto_merge");
+    for (relay, params) in [(&harness, stale), (&pr_only, current)] {
+        let refused = relay
+            .call_as(UID_FOUNDER, RELAY_WORKFLOW_LAND_OP, params)
+            .await;
+        assert_eq!(refused.error().unwrap().code, ERR_DISALLOWED_OPERATION);
+        let fetches = relay.broker.workflow_token_fetches.load(Ordering::SeqCst);
+        assert_eq!(fetches, 0);
+    }
+    harness.stop().await;
+    pr_only.stop().await;
 }

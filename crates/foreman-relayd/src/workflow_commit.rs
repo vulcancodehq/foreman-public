@@ -126,15 +126,10 @@ impl WorkflowCommit {
                 json!(format!("refs/heads/{}", self.branch)),
             ),
         ]);
-        let (mut declared, mut files) = (String::new(), String::new());
         for (index, addition) in self.additions.iter().enumerate() {
             variables.insert(format!("p{index}"), json!(addition.path));
-            let _ = write!(declared, ", $p{index}: String!");
-            let _ = write!(
-                files,
-                " f{index}: file(path: $p{index}) {{ mode object {{ ... on Blob {{ text isTruncated byteSize }} }} }}"
-            );
         }
+        let (declared, files) = file_selections(self.additions.len());
         let query = format!(
             "query RelayWorkflowSnapshot($owner: String!, $name: String!, $branch: String!{declared}) {{ \
              repository(owner: $owner, name: $name) {{ \
@@ -173,7 +168,7 @@ impl WorkflowCommit {
             .enumerate()
             .map(|(index, addition)| WorkflowFileDiff {
                 path: &addition.path,
-                base: base_blob(target.get(format!("f{index}"))),
+                base: file_blob(target, index),
                 head: WorkflowBlob::Bytes(&addition.contents),
             })
             .collect();
@@ -222,16 +217,36 @@ impl WorkflowCommit {
     }
 }
 
-/// GitHub answers a missing `file(path:)` with `null` and a `NOT_FOUND` error for its alias.
-pub(crate) fn is_missing_base_file(error: &Value) -> bool {
-    let path = error["path"].as_array().map(Vec::as_slice);
-    error["type"] == "NOT_FOUND"
-        && matches!(path, Some([repository, default, target, _])
-            if repository == "repository" && default == "defaultBranchRef" && target == "target")
+/// Declares `$p<index>` variables and selects those files of a commit for [`file_blob`].
+pub(crate) fn file_selections(count: usize) -> (String, String) {
+    let (mut declared, mut files) = (String::new(), String::new());
+    for index in 0..count {
+        let _ = write!(declared, ", $p{index}: String!");
+        let _ = write!(
+            files,
+            " f{index}: file(path: $p{index}) {{ mode object {{ ... on Blob {{ text isTruncated byteSize }} }} }}"
+        );
+    }
+    (declared, files)
 }
 
-fn base_blob(entry: Option<&Value>) -> WorkflowBlob<'_> {
-    let Some(entry) = entry else {
+/// GitHub answers a missing `file(path:)` with `null` and a `NOT_FOUND` error for its alias.
+pub(crate) fn is_missing_file(error: &Value) -> bool {
+    let path: Option<Vec<_>> = error["path"]
+        .as_array()
+        .and_then(|path| path.iter().map(Value::as_str).collect());
+    let alias = match path.as_deref() {
+        Some(
+            ["repository", "defaultBranchRef", "target", alias]
+            | ["repository", "headCommit", alias],
+        ) => alias.strip_prefix('f'),
+        _ => None,
+    };
+    error["type"] == "NOT_FOUND" && alias.is_some_and(|index| index.parse::<usize>().is_ok())
+}
+
+pub(crate) fn file_blob(commit: &Value, index: usize) -> WorkflowBlob<'_> {
+    let Some(entry) = commit.get(format!("f{index}")) else {
         return WorkflowBlob::Unreadable;
     };
     if entry.is_null() {

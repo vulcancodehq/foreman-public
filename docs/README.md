@@ -25,3 +25,4 @@ Checked-in canonical specifications for Epics live under `docs/rfcs/` (immutable
 
 - [RFC 2026-12-30: Pane bridge logos and issue-centric naming](rfcs/2026-12-30-pane-bridge-logos-and-names.md): Epic #2281 canonical plan for dynamic OSC 7501 harness/model logos and clean pane naming.
 - [RFC 2026-12-30: Pair review hill-climb plan](rfcs/2026-12-30-pair-review-hill-climb.md): Epic #2286 canonical plan for non-blocking low advisories, boundary-audit removal and 2-concern split review.
+- [RFC 2026-12-31: Foreman investigate RFC mode](rfcs/2026-12-31-foreman-investigate-rfc-mode.md): canonical specification for grounded RFC drafting, independent cross-model verification, post-approval PR check-in, and Epic filing handoff.

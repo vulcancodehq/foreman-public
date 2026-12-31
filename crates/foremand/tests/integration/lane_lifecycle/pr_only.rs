@@ -357,6 +357,7 @@ async fn the_real_relay_satisfies_the_policy_check_only_with_pr_only() {
             uid_map,
             protected_branches: default_protected_branches(),
             verify_revocation_with_broker: true,
+            workflows: Default::default(),
         };
         let broker = Arc::new(RelayBroker::with_options(
             &config.broker_socket_path,

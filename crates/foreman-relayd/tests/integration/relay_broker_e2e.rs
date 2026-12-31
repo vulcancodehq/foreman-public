@@ -145,6 +145,7 @@ async fn real_relayd_and_brokerd_e2e_lifecycle_and_restart_rollover() {
         uid_map: relay_uid_map,
         protected_branches: default_protected_branches(),
         verify_revocation_with_broker: true,
+        workflows: Default::default(),
     }
     .validate()
     .unwrap();

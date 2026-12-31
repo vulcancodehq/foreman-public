@@ -23,7 +23,7 @@ use foreman_relayd::broker_client::{
     BoxFuture, BrokerClientError, BrokerLaneToken, BrokerTokenClient, CapabilitySyncState,
     RevocationCheck, UnixBrokerClient,
 };
-use foreman_relayd::config::{RelayConfig, default_protected_branches};
+use foreman_relayd::config::{RelayConfig, RelayWorkflowsConfig, default_protected_branches};
 use foreman_relayd::gh_exec::{GhOutput, GhRunError, GhRunner};
 use foreman_relayd::peer::{Clock, UidRoleMap};
 use foreman_relayd::server::{
@@ -50,6 +50,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const BOUND_REPO: &str = "vulcancodehq/foreman";
 const REPO_QUERY: &str = r#"query { repository(owner: "vulcancodehq", name: "foreman") { id } }"#;
 const UPSTREAM_TOKEN: &str = "ghs_SuperSecretLaneInstallToken0123456789ABCDEF";
+const WORKFLOW_TOKEN: &str = "ghs_SyntheticWorkflowPushToken0123456789ABCD";
 const GH_TEST_TOKEN: &str = "synthetic-installation-exact-token";
 const CREATE_REF_QUERY: &str =
     "mutation CreateBranch($input: CreateRefInput!) { createRef(input: $input) { ref { name } } }";
@@ -99,20 +100,38 @@ impl FakeBrokerClient {
     }
 }
 
+fn installation_token<'a>(
+    token: &str,
+    installation_id: u64,
+) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+    Box::pin(std::future::ready(Ok(BrokerLaneToken {
+        token: SecretString::from(token),
+        expires_at: "2026-12-31T23:59:59Z".to_owned(),
+        installation_id: Some(installation_id),
+    })))
+}
+
 impl BrokerTokenClient for FakeBrokerClient {
     fn fetch_lane_token<'a>(
         &'a self,
         _repo: &'a str,
     ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
         self.token_fetches.fetch_add(1, Ordering::SeqCst);
-        let tok = self.token.clone();
-        Box::pin(async move {
-            Ok(BrokerLaneToken {
-                token: SecretString::from(tok),
-                expires_at: "2026-12-31T23:59:59Z".to_owned(),
-                installation_id: Some(7001),
-            })
-        })
+        installation_token(&self.token, 7001)
+    }
+
+    fn fetch_workflow_push_token<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+        installation_token(WORKFLOW_TOKEN, 7002)
+    }
+
+    fn fetch_workflow_merge_token<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+        installation_token(WORKFLOW_TOKEN, 7002)
     }
 }
 
@@ -190,6 +209,14 @@ impl TestRelayHarness {
         verify_revocation: bool,
         configure: impl FnOnce(RelayService) -> RelayService,
     ) -> Self {
+        Self::start_configured((limits, verify_revocation), Default::default(), configure).await
+    }
+
+    async fn start_configured(
+        (limits, verify_revocation): (RelayServerLimits, bool),
+        workflows: RelayWorkflowsConfig,
+        configure: impl FnOnce(RelayService) -> RelayService,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let socket_path = dir.path().join("relay.sock");
         let mock_github = MockServer::start().await;
@@ -214,6 +241,7 @@ impl TestRelayHarness {
             uid_map: build_uid_map(),
             protected_branches: default_protected_branches(),
             verify_revocation_with_broker: verify_revocation,
+            workflows,
         }
         .validate()
         .unwrap();
@@ -973,6 +1001,10 @@ fn spawn_mock_broker_unix(
                                     Some("broker.lane_token") => RpcResponse::ok(req.id, json!({
                                         "token": UPSTREAM_TOKEN, "expires_at": "2026-12-31T23:59:59Z",
                                     })),
+                                    Some(op @ ("broker.workflow_push_token" | "broker.workflow_merge_token")) => {
+                                        assert_eq!(req.params, json!({ "repo": BOUND_REPO }));
+                                        RpcResponse::ok(req.id, json!({ "token": op }))
+                                    }
                                     _ => RpcResponse::err(req.id, foreman_protocol::RpcError::new("unknown_op", "unknown")),
                                 }
                             };
@@ -1010,6 +1042,15 @@ async fn unix_broker_client_syncs_secret_and_enforces_live_revocation() {
         MAX_CONTROL_FRAME_BYTES,
     );
 
+    let client = UnixBrokerClient::new(&broker_sock);
+    let push = client.fetch_workflow_push_token(BOUND_REPO).await.unwrap();
+    let merge = client.fetch_workflow_merge_token(BOUND_REPO).await.unwrap();
+    let tokens = [push, merge].map(|issued| issued.token.expose_secret().to_owned());
+    assert_eq!(
+        tokens,
+        ["broker.workflow_push_token", "broker.workflow_merge_token"]
+    );
+
     let mock_github = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/graphql"))
@@ -1032,6 +1073,7 @@ async fn unix_broker_client_syncs_secret_and_enforces_live_revocation() {
         uid_map: build_uid_map(),
         protected_branches: default_protected_branches(),
         verify_revocation_with_broker: true,
+        workflows: Default::default(),
     }
     .validate()
     .unwrap();
@@ -1163,6 +1205,7 @@ async fn validates_protocol_version_and_os_peer_authenticator() {
         uid_map,
         protected_branches: default_protected_branches(),
         verify_revocation_with_broker: false,
+        workflows: Default::default(),
     }
     .validate()
     .unwrap();
@@ -1430,6 +1473,7 @@ exit 37
         uid_map: build_uid_map(),
         protected_branches: default_protected_branches(),
         verify_revocation_with_broker: false,
+        workflows: Default::default(),
     }
     .validate()
     .unwrap();
@@ -1656,6 +1700,7 @@ async fn syncs_7500_active_revocations_across_paginated_256kib_broker_frames() {
         uid_map: build_uid_map(),
         protected_branches: default_protected_branches(),
         verify_revocation_with_broker: false,
+        workflows: Default::default(),
     }
     .validate()
     .unwrap();
@@ -2309,6 +2354,37 @@ async fn graphql_secondary_rate_limit_redacts_token_and_updates_governor() {
         snapshot.buckets[&foreman_github::RateLimitBucket::Graphql]
             .secondary_retry_until
             .is_some()
+    );
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn relay_policy_reports_enabled_workflow_paths_beside_pr_only() {
+    let file = json!({ "enabled": true, "repos": { BOUND_REPO: {
+        "allow_tier1": [".github/workflows/ci.yml"],
+        "allow_tier2": [".github/workflows/release.yml"],
+        "allowed_hosted_runners": ["ubuntu-24.04"],
+    } } });
+    let workflows =
+        RelayWorkflowsConfig::from_file_config(serde_json::from_value(file).unwrap()).unwrap();
+    let limits = (RelayServerLimits::default(), true);
+    let harness =
+        TestRelayHarness::start_configured(limits, workflows, |service| service.with_pr_only(true))
+            .await;
+    let policy = harness
+        .call_as(UID_FOUNDER, RELAY_POLICY_OP, Value::Null)
+        .await;
+    assert_eq!(
+        policy.result().unwrap(),
+        &json!({
+            "policy_version": RELAY_POLICY_VERSION,
+            "pr_only": true,
+            "workflows": { BOUND_REPO: {
+                "allow_tier1": [".github/workflows/ci.yml"],
+                "allow_tier2": [".github/workflows/release.yml"],
+                "deny": [],
+            } },
+        })
     );
     harness.stop().await;
 }

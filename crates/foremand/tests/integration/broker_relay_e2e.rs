@@ -146,6 +146,7 @@ async fn full_foremand_brokerd_relayd_capability_chain_lane_socket_and_conflict_
         uid_map: relay_uids,
         protected_branches: default_protected_branches(),
         verify_revocation_with_broker: true,
+        workflows: Default::default(),
     }
     .validate()
     .unwrap();

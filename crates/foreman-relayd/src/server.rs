@@ -213,6 +213,8 @@ impl RelayService {
         if let Some((secret, generation)) = capability {
             capabilities = capabilities.with_key(secret, generation);
         }
+        let mut relay_policy = RelayPolicy::new(false);
+        relay_policy.workflows = config.workflows.summary();
         Ok(Self {
             config,
             limits,
@@ -222,7 +224,7 @@ impl RelayService {
             repo_ids: Mutex::default(),
             gh_runner,
             clock,
-            policy: RelayPolicy::new(false),
+            policy: relay_policy,
         })
     }
 
@@ -250,7 +252,7 @@ impl RelayService {
 
     /// Whether to refuse every lane request that merges a pull request or arms auto-merge.
     pub fn with_pr_only(mut self, pr_only: bool) -> Self {
-        self.policy = RelayPolicy::new(pr_only);
+        self.policy.pr_only = pr_only;
         self
     }
 

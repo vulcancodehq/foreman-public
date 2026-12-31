@@ -1,15 +1,21 @@
 //! Configuration schema and fail-closed validation for `foreman-relayd`.
 
-use std::io;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::{fmt, io};
 
+use foreman_contract::workflow_gate::WorkflowHostRepoPolicy;
 use foreman_ipc::peer::{SidecarPeerUidError, resolve_configured_sidecar_expected_peer_uid};
 use foreman_ipc::{
     HttpUrlError, TrustedFilePolicy, build_uid_role_map, current_euid, map_trusted_file_error,
     parse_http_url, read_trusted_json,
 };
-use foreman_protocol::{BROKER_SOCKET, PeerRole, RELAY_SOCKET, SocketEndpoint};
-use serde::{Deserialize, Serialize};
+use foreman_protocol::relay::RelayWorkflowRepoPolicy;
+use foreman_protocol::{
+    BROKER_SOCKET, PeerRole, RELAY_SOCKET, RepoSlug, SocketEndpoint, is_workflow_grant_path,
+};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use url::Url;
 
@@ -55,6 +61,132 @@ pub struct RelayFileConfig {
     pub protected_branches: Vec<String>,
     #[serde(default = "default_true")]
     pub verify_revocation_with_broker: bool,
+    #[serde(default)]
+    pub workflows: RelayWorkflowsFileConfig,
+}
+
+/// Host policy for publishing workflow files, disabled by default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayWorkflowsFileConfig {
+    pub enabled: bool,
+    #[serde(deserialize_with = "unique_repos")]
+    pub repos: BTreeMap<String, RelayWorkflowRepoFileConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayWorkflowRepoFileConfig {
+    pub allow_tier1: Vec<String>,
+    pub allow_tier2: Vec<String>,
+    pub deny: Vec<String>,
+    pub allowed_hosted_runners: Vec<String>,
+}
+
+fn unique_repos<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, RelayWorkflowRepoFileConfig>, D::Error> {
+    struct UniqueRepos;
+
+    impl<'de> Visitor<'de> for UniqueRepos {
+        type Value = BTreeMap<String, RelayWorkflowRepoFileConfig>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of unique repositories")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut repos = BTreeMap::new();
+            while let Some((repo, entry)) = map.next_entry()? {
+                if repos.insert(repo, entry).is_some() {
+                    return Err(A::Error::custom("a workflows repository is repeated"));
+                }
+            }
+            Ok(repos)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueRepos)
+}
+
+/// Validated workflow policies by repository. Empty when workflow publication is disabled.
+#[derive(Debug, Clone, Default)]
+pub struct RelayWorkflowsConfig(BTreeMap<String, WorkflowHostRepoPolicy>);
+
+impl RelayWorkflowsConfig {
+    pub fn from_file_config(file: RelayWorkflowsFileConfig) -> Result<Self, RelayConfigError> {
+        if !file.enabled {
+            return Ok(Self::default());
+        }
+        let invalid = |reason: String| Err(RelayConfigError::Invalid(reason));
+        if file.repos.is_empty() {
+            return invalid("workflows is enabled without any repository".to_owned());
+        }
+        let mut seen = HashSet::new();
+        let mut repos = BTreeMap::new();
+        for (repo, entry) in file.repos {
+            if RepoSlug::parse(&repo).is_err() || !seen.insert(repo.to_ascii_lowercase()) {
+                return invalid(format!(
+                    "workflows repository {repo:?} is repeated or is not an owner/repo slug"
+                ));
+            }
+            if entry.allow_tier1.is_empty() && entry.allow_tier2.is_empty() {
+                return invalid(format!("workflows for {repo} allows no path"));
+            }
+            for paths in [&entry.allow_tier1, &entry.allow_tier2, &entry.deny] {
+                let mut seen = HashSet::new();
+                if let Some(path) = paths.iter().find(|path| {
+                    !is_workflow_grant_path(path)
+                        || path.contains(['*', '?', '[', ']', '{', '}'])
+                        || !seen.insert(*path)
+                }) {
+                    return invalid(format!(
+                        "workflows path {path:?} for {repo} is repeated or is not \
+                         an exact .github/workflows/<file>.yml or .yaml"
+                    ));
+                }
+            }
+            let runners = &entry.allowed_hosted_runners;
+            if (runners.is_empty() && !entry.allow_tier1.is_empty())
+                || runners.iter().any(|name| {
+                    name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control())
+                })
+            {
+                return invalid(format!(
+                    "workflows for {repo} needs valid allowed_hosted_runners names"
+                ));
+            }
+            repos.insert(
+                repo,
+                WorkflowHostRepoPolicy {
+                    allow_tier1: entry.allow_tier1,
+                    allow_tier2: entry.allow_tier2,
+                    deny: entry.deny,
+                    allowed_hosted_runners: entry.allowed_hosted_runners,
+                },
+            );
+        }
+        Ok(Self(repos))
+    }
+
+    pub fn repo(&self, repo: &str) -> Option<&WorkflowHostRepoPolicy> {
+        let mut repos = self.0.iter();
+        repos
+            .find(|(name, _)| name.eq_ignore_ascii_case(repo))
+            .map(|(_, policy)| policy)
+    }
+
+    pub fn summary(&self) -> BTreeMap<String, RelayWorkflowRepoPolicy> {
+        let summarize = |policy: &WorkflowHostRepoPolicy| RelayWorkflowRepoPolicy {
+            allow_tier1: policy.allow_tier1.clone(),
+            allow_tier2: policy.allow_tier2.clone(),
+            deny: policy.deny.clone(),
+        };
+        let repos = self.0.iter();
+        repos
+            .map(|(repo, policy)| (repo.clone(), summarize(policy)))
+            .collect()
+    }
 }
 
 fn default_relay_socket() -> PathBuf {
@@ -114,6 +246,7 @@ pub struct RelayConfig {
     pub uid_map: UidRoleMap,
     pub protected_branches: Vec<String>,
     pub verify_revocation_with_broker: bool,
+    pub workflows: RelayWorkflowsConfig,
 }
 
 impl RelayFileConfig {
@@ -171,6 +304,7 @@ impl RelayConfig {
             uid_map,
             protected_branches: file.protected_branches,
             verify_revocation_with_broker: file.verify_revocation_with_broker,
+            workflows: RelayWorkflowsConfig::from_file_config(file.workflows)?,
         };
         cfg.validate()
     }
@@ -240,6 +374,101 @@ mod tests {
     }
 
     #[test]
+    fn workflow_policy_is_off_by_default_and_fails_closed() {
+        const CI: &str = ".github/workflows/ci.yml";
+        let load_raw = |workflows: &str| {
+            let file = format!(r#"{{ "lane_user": "root", "workflows": {workflows} }}"#);
+            let file = serde_json::from_str::<RelayFileConfig>(&file).ok()?;
+            RelayConfig::from_file_config(file).ok()
+        };
+        let load = |workflows: serde_json::Value| load_raw(&workflows.to_string());
+        let valid = serde_json::json!({
+            "allow_tier1": [CI], "deny": [CI], "allowed_hosted_runners": ["ubuntu-24.04"]
+        });
+        let repos = |name: &str, field: &str, value: serde_json::Value| {
+            let mut entry = valid.clone();
+            entry[field] = value;
+            serde_json::json!({ "enabled": true, "repos": { name: entry } })
+        };
+        for disabled in [
+            serde_json::json!({}),
+            serde_json::json!({ "enabled": false, "repos": { "*": {} } }),
+        ] {
+            assert!(load(disabled).unwrap().workflows.summary().is_empty());
+        }
+        let config = load(repos("Acme/App", "allow_tier2", serde_json::json!([]))).unwrap();
+        assert!(config.workflows.repo("acme/app").is_some());
+        assert!(config.workflows.repo("acme/other").is_none());
+        let denies = format!(r#""deny": ["{CI}"]"#);
+        let allows = format!(r#""allow_tier2": ["{CI}"]"#);
+        for (entries, accepted) in [
+            (format!(r#""a/b": {{ {allows}, {denies} }}"#), true),
+            (
+                format!(r#""a/b": {{ {allows}, {denies} }}, "a/b": {{ {allows} }}"#),
+                false,
+            ),
+            (
+                format!(r#""a/b": {{ {allows}, {denies} }}, "A/b": {{ {allows} }}"#),
+                false,
+            ),
+            (
+                format!(r#""a/b": {{ {allows}, {denies}, "deny": [] }}"#),
+                false,
+            ),
+        ] {
+            let workflows = format!(r#"{{ "enabled": true, "repos": {{ {entries} }} }}"#);
+            assert_eq!(load_raw(&workflows).is_some(), accepted, "{entries}");
+        }
+        for (names, accepted) in [(["A/B", "c/d"], true), (["A/B", "a/b"], false)] {
+            let entry = RelayWorkflowRepoFileConfig {
+                allow_tier2: vec![CI.to_owned()],
+                ..Default::default()
+            };
+            let file = RelayWorkflowsFileConfig {
+                enabled: true,
+                repos: names.map(|name| (name.to_owned(), entry.clone())).into(),
+            };
+            let config = RelayWorkflowsConfig::from_file_config(file);
+            assert_eq!(config.is_ok(), accepted, "{names:?}");
+        }
+        for (field, name) in ["allow_tier1", "allow_tier2", "deny"]
+            .into_iter()
+            .flat_map(|field| ["*", "c?", "[c]i", "{ci,cd}"].map(|name| (field, name)))
+        {
+            let path = format!(".github/workflows/{name}.yml");
+            let policy = repos("acme/app", field, serde_json::json!([path]));
+            assert!(load(policy).is_none(), "{field} {path}");
+        }
+        for refused in [
+            serde_json::json!({ "enabled": true }),
+            serde_json::json!({ "enabled": true, "wildcard": true }),
+            serde_json::json!({ "enabled": true, "repos": { "acme/app": {} } }),
+            repos("*", "deny", serde_json::json!([])),
+            repos("acme/*", "deny", serde_json::json!([])),
+            repos("acme/app", "allow", serde_json::json!([CI])),
+            repos("acme/app", "allow_tier1", serde_json::json!([CI, CI])),
+            repos(
+                "acme/app",
+                "allow_tier2",
+                serde_json::json!([".GITHUB/WORKFLOWS/ci.yml"]),
+            ),
+            repos(
+                "acme/app",
+                "deny",
+                serde_json::json!([".github/workflows/../ci.yml"]),
+            ),
+            repos("acme/app", "allowed_hosted_runners", serde_json::json!([])),
+            repos(
+                "acme/app",
+                "allowed_hosted_runners",
+                serde_json::json!([""]),
+            ),
+        ] {
+            assert!(load(refused.clone()).is_none(), "{refused}");
+        }
+    }
+
+    #[test]
     fn cli_overrides_and_default_config_path() {
         let mk = |socket_path: &str, broker_socket_path: &str| RelayConfig {
             socket_path: PathBuf::from(socket_path),
@@ -250,6 +479,7 @@ mod tests {
             uid_map: UidRoleMap::new(),
             protected_branches: default_protected_branches(),
             verify_revocation_with_broker: true,
+            workflows: RelayWorkflowsConfig::default(),
         };
         for (init_s, init_b, ov_s, ov_b, exp_s, exp_b) in [
             (

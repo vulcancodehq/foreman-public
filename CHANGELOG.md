@@ -1,5 +1,399 @@
 # Changelog
 
+## 0.341.0 — 2026-12-31
+
+### feat(reviewerd): make low review findings non-blocking advisories
+
+#### What changed
+
+A Pair review without `medium` or more severe findings approves the pull request. `low` findings stay in `findings[]`, and the posted review lists them under `Advisories (non-blocking)` instead of inline. They are never open, so closing the last blocking finding approves the pull request, and `pair discuss` refuses them. `pair respond` still accepts a note on one.
+
+#### Why
+
+Reviews with only `low` findings withheld the approval, which cost extra pushes, review rounds and discussions over minor notes.
+
+#### Decisions
+
+- `low` findings keep their place, IDs and order in the stored payload, so no schema or migration changes. Stored `comment` verdicts still approve nothing.
+- The advisory section is limited to about 8,000 bytes.
+
+### feat(reviewerd): keep follow-up reviews incremental
+
+#### What changed
+
+A follow-up review inspects the changes since the last round, what they break and the callers they affect, and no longer reopens other accepted code when findings recur or the PR grows. A follow-up on an unchanged head only settles the open findings. When the changes since the last round cannot be shown, and in a continued full review, the reviewer still reviews the whole diff.
+
+#### Why
+
+The automatic boundary audit asked for a review of the whole PR whenever two heads in a row had blocking findings in one file, which kept converging review loops going for more rounds.
+
+#### Decisions
+
+The audit is deleted instead of getting a narrower trigger. The `oscillation` and `bloat` hand-backs still stop a loop that does not converge.
+
+### feat(reviewerd): run split reviews with two concerns and refuse empty non-approving answers
+
+#### What changed
+
+A split review runs a correctness reviewer, which now also covers security, credential and isolation invariants, and a compatibility reviewer. The verifier still checks their candidates, and must show for each `medium` finding it keeps that production can reach the state and that the consequence lasts.
+
+A single review or a concern reviewer that returns no findings and no resolutions without approving fails the job with `incomplete_review`. Under `review_mode: auto`, a `new-loop` review runs single.
+
+#### Why
+
+The separate security reviewer refused most split reviews, and the daemon ignored the refused verdict, so unreviewed code could be approved.
+
+#### Decisions
+
+A forced `review_mode: split` gets a new policy revision, because the revision covers the concerns that an approval requires. `auto` and `single` keep theirs. Stored `security.*` candidate IDs stay readable.
+
+### feat(pair): calibrate medium review findings by reachability and harm
+
+#### What changed
+
+The review rubric asks every blocking `medium` defect to show that a real producer or caller can reach it and that the harm is material or lasting. Rare gaps in fail-closed best-effort heuristics and transients that heal by the next poll are `low` advisories or no finding.
+
+#### Why
+
+Reviewers blocked merges over states that no producer emits and glitches that the next poll repairs.
+
+#### Decisions
+
+The `blocker`, `high`, intent and `divergence` rules keep their force. Repeated wording elsewhere in the rubric is shortened because the embedded prompt had 217 bytes of headroom.
+
+### refactor: remove retired v1 host and CLI shims
+
+#### What changed
+
+- The lane `gh` wrapper step manages only `~/.local/bin/gh`. It no longer looks for or removes `~/.local/bin/git-remote-foreman-relay`.
+- `foreman-relayd` refuses a `relayd.json` that contains `git_base_url`, like any other unknown key.
+- `foreman` and `pair` no longer read `FOREMAN_DAEMON_SOCKET`. Use `--socket` (`--foremand-socket` in `pair`) or `FOREMAN_SOCKET`.
+- The Pair config keys `harness`, `model`, `effort` and `single_verify` are refused as unknown config keys, without a separate retirement message.
+
+#### Why
+
+These branches supported the v1 stack. Foreman v2 no longer produces or uses them.
+
+#### Decisions
+
+- Before rolling out, confirm that no active host has `git_base_url` in `relayd.json`, a `~/.local/bin/git-remote-foreman-relay` file, or a launchd plist or shell profile that sets only `FOREMAN_DAEMON_SOCKET`.
+
+### refactor(contract): remove dead v1 ledger schema and stale docs
+
+#### What changed
+
+Removed the seven unreferenced JSON-ledger definitions from `command-results.schema.json` and the custom `timestamp` format validator that only they used. The contract and docs no longer mention `lane.json`, `foreman migrate`, `project-sync --config`, the `@vulcancodehq/foreman` package, the JavaScript `decisions()` API or the retired eval harness.
+
+#### Why
+
+Visual QA runs live in SQLite, so the JSON-ledger schema and its timestamp parser had no callers. The stale prose described behaviour that v2 does not have.
+
+#### Decisions
+
+Output format stays at version 2: the removed definitions described local v1 storage, never CLI output.
+
+### refactor(distribution): remove format-1 and npm tarball receipts from the installer
+
+#### What changed
+
+`install.mjs verify` and `plan --previous` now reject `format: 1` receipts and receipts that name a `components.foreman.package` npm tarball. The source-ownership guide no longer describes either cutover.
+
+#### Why
+
+Those branches existed only to move hosts off agent-plugins releases and the retired npm package.
+
+#### Decisions
+
+Previous format-2 releases keep the relaxed asset checks and the `agy plugin uninstall pair` rollback that `foreman upgrade` uses.
+
+### refactor(contract): remove the contract 1 migration diagnostic
+
+#### What changed
+
+`contract: 1` now fails with the generic unsupported-contract error instead of a dedicated migration message. The contract no longer carries version 1 migration guidance, and the macOS end-to-end fixtures no longer emit the deprecated `min_credits_usd` key.
+
+#### Why
+
+Contract version 1 is unsupported, so its migration branch and prose only added maintenance.
+
+#### Decisions
+
+Keep the negative `contract: 1` fixture, and keep accepting the deprecated contract 2 keys so existing files stay valid and Visual QA policy digests do not change.
+
+### docs(rfcs): add RFC for foreman-investigate RFC mode
+
+#### What changed
+
+Added the verified canonical RFC `docs/rfcs/2026-12-31-foreman-investigate-rfc-mode.md` and indexed it under `## RFCs` in `docs/README.md`.
+
+#### Why
+
+Checking the verified RFC into `docs/rfcs/` gives the upcoming implementation Epic and its leaves a durable specification on `main` for `foreman lint` and `foreman refine` RFC grounding.
+
+#### Decisions
+
+- Extend `skills/foreman-investigate/` with a leading `--rfc` flag and progressively loaded `references/rfc-*.md` files rather than adding a 13th sibling skill.
+- Use interactive `hc` terminals for cross-model verification with explicit fallbacks, keeping `foreman-cli` zero-Tokio and avoiding overlap with concurrent Epics.
+- Include user-facing workflow documentation updates in `README.md`, `docs/skills.md`, and `docs/architecture.md` as part of delivery, and withhold auto-merge on doc-only RFC PRs.
+
+### feat(investigate): add grounded private RFC drafting with --rfc
+
+#### What changed
+
+- `foreman-investigate` accepts a leading `--rfc` flag. It pins `origin/<default>`, completes six grounding checks and writes a private `Research-only (unverified)` draft outside Git.
+- `--rfc` is refused with `--issue`, `--question` or `--commit`. Without it, the skill answers questions as before and opens no RFC reference.
+- Documentation tests reject local paths and credentials anywhere in `docs/rfcs/`.
+- Skill tests check the investigate skill's commands in every file and on every host.
+
+#### Why
+
+Founders need a repository investigation that checks blast radius, parity and production gates before it proposes a design. Checked-in RFCs reach the public mirror, so local paths and credentials must be caught before merge.
+
+#### Decisions
+
+- The skill, not `foreman context`, parses `--rfc`; context still returns the raw arguments unchanged.
+- The workflow ends at the private draft. Independent verification and RFC check-in are separate changes.
+
+### feat(investigate): verify RFC drafts with other models in hc
+
+#### What changed
+
+- `foreman-investigate --rfc` continues from its private draft into independent verification by models from other families, run in interactive `hc` terminals.
+- Verifier defaults come from `foreman roles show --json`. The request can override models and efforts.
+- Each verifier works in its own directory against the pinned commit. Findings are reconciled in up to two rounds by default, and the run ends with a private plan and a four-part Founder Handoff.
+- Without `hc`, the session asks before it keeps the draft unverified or uses a same-family subagent.
+
+#### Why
+
+A model that checks its own proposals and citations shares its own blind spots.
+
+#### Decisions
+
+- Verification reuses `hc` terminals and adds no Foreman command or daemon call.
+- Only Codex verifiers are sandboxed. Claude and Antigravity verifiers skip permission prompts and are kept read-only by their brief, which the setup summary discloses.
+- The run stays read-only on the repository and GitHub. RFC check-in is a separate change.
+
+### feat(investigate): check in approved RFCs and route them to filing
+
+#### What changed
+
+- After a verified RFC settles, the founder can approve its check-in in a later message. `foreman-investigate` then opens a documentation-only PR from its own worktree and leaves the merge to the founder.
+- An unverified RFC is not checked in without another verification pass or an explicit founder exception.
+- `/foreman` routes RFC requests to `investigate` with a leading `--rfc`, and `foreman routes` reports what each mode writes.
+- `/foreman-file` cites the RFC in the Epic, warns when it is not on the default branch yet and handles `epic-rfc-missing`.
+- `README.md`, `docs/skills.md` and `docs/architecture.md` describe the path from a question to a filed Epic.
+
+#### Why
+
+A verified RFC had no safe route from a private file to a reviewed specification and an Epic that cites it.
+
+#### Decisions
+
+- The Founder Handoff shows the plan's SHA-256 digest, so a check-in can prove that it uses the approved text. A formatter change needs approval too.
+- RFC PRs are a standing exception to auto-merge in `AGENTS.md`.
+
+### docs(rfcs): add RFC for Foreman v1 remnants removal
+
+#### What changed
+
+Added the verified canonical RFC `docs/rfcs/2026-12-31-foreman-v1-remnants-removal.md` and indexed it under `## RFCs` in `docs/README.md`.
+
+#### Why
+
+Checking the verified RFC into `docs/rfcs/` gives Epic #2309 and its leaves (#2310–#2313) a durable specification on `main` for `foreman lint` and `foreman refine` RFC grounding.
+
+#### Decisions
+
+- Scope Foreman v1 removal to four non-breaking leaves (#2311, #2312, #2310, #2313) covering dead JSON-ledger schemas and stale docs, format-1/npm installer cutover branches, retired host/CLI shims, and the `contract: 1` migration diagnostic.
+- Retain deprecated contract-2 keys (preserving Visual QA `policy_digest` and contract §10) and recent v2 Pair/sidecar shims (`IGNORED_KEYS`, `leftover_role_keys`) out of this v1 cleanup wave.
+- Withhold auto-merge on this doc-only RFC PR for founder review.
+
+### fix(investigate): forward valid model and effort selectors to same-family verifiers
+
+#### What changed
+
+The same-family fallback in `foreman-investigate` now forwards `effort` to Claude's `Agent` and `reasoning_effort` to Codex's `spawn_agent`. On Antigravity it builds the `<Name> (<Effort>)` selector that `invoke_subagent` accepts. Every host omits a selector its tool rejects.
+
+#### Why
+
+Antigravity was told to pass the raw catalogue identifier, which its subagent tool rejects. Claude and Codex dropped the configured effort and had no instruction for a rejected parameter.
+
+#### Decisions
+
+The mapping lives in the skill reference and mirrors `subagent_model` in `crates/foreman-host-config`, so the `foreman roles show --json` schema is unchanged.
+
+### refactor(contract): remove epic-verification-missing lint rule and closure-review production human-verification gate
+
+#### What changed
+
+- Removed the `epic-verification-missing` filed-spec lint rule from `contract/CONTRACT.md`, `contract/schema/command-results.schema.json`, `crates/foreman-contract`, `contract/fixtures/epic-verification-missing.yml`, `skills/foreman-file/SKILL.md`, and `docs/skills.md`.
+- Removed the closure-review `production:` human-verification sub-issue gate in `crates/foreman-contract/src/closure.rs`, `crates/foremand/src/tracker_ops/close.rs`, coordinator closure playbooks, `enforcers.md`, and `docs/commands.md`.
+
+#### Why
+
+Unit, integration, and end-to-end tests, isolated Pair review, and independent closure review already verify delivered functionality. Requiring phrase-triggered `needs: human` verification sub-issues forced coordinators and `/foreman-file` to create redundant manual verification tasks under active Epics, blocking automatic Epic closure.
+
+#### Decisions
+
+- Retained `production:` parsing as non-gating (like `foreman:`) and kept the `production_items` telemetry column (`0` when a review omits `production:` notes, still counting accepted historical-format notes) so historical Epic closure records remain valid without a SQLite migration or telemetry schema break.
+- Kept `foreman measure open-verification` unchanged as the explicit opt-in path for issues declaring performance confirmations, and kept `lane-production-step` unchanged so lanes never run ad-hoc production reads/writes.
+
+### fix(contract): define v2 authority/status schema fields and fix loopback arming race
+
+#### What changed
+
+- `v2-status` declares the optional fields that a restricted host already reports: `disable_auto_merge`, `relay_policy_error`, `disable_visual_qa` and `visual_qa_required_by`.
+- The new `v2-authority-show` definition describes `foreman authority show --json`, and the macOS E2E schema guard checks that command. `bootstrap-startup` shares its role and grant shapes, and still refuses `repo` in `authority`.
+- The loopback GitHub changes an existing pull request and emits the matching event in one synchronous step.
+- The telemetry check of the macOS E2E suite knows the `closure_review` and `closure_followup` records, and orders them by `created_at_ms`.
+
+#### Why
+
+A host with `disable_auto_merge` or `disable_visual_qa` set returned a `status` that its own schema refused, and `authority show` had no v2 schema.
+
+The loopback GitHub ran `git merge-tree` between setting `autoMerge` and emitting `auto_merge_enabled`. A poll could see the armed pull request before its event, so the check that foremand armed once after the genuine review failed intermittently.
+
+`foreman telemetry export` gained the closure records in #2305, and the suite would have refused an export that holds one.
+
+#### Decisions
+
+- A new pull request stays visible before its `opened` event, because the loopback steps already wait for the request that opens it.
+- The schema additions are optional fields and a new definition, so they stay in output format 2.
+
+### fix(pane-bridge): avoid re-sending StateUpdate to connected follower on successor open
+
+#### What changed
+
+Opening a successor pane no longer re-sends the current state to the follower that is still connected. A new primary follower and a promoted successor still get the latest state before any queued lines.
+
+#### Why
+
+The hub thread handles an open request asynchronously, while lines are queued at once. The connected follower could therefore get a duplicate state either before or after a new line, which made a hub test fail intermittently on Linux CI.
+
+### docs(design): add 0005 autonomous workflow publication record and contract update
+
+#### What changed
+
+Design record 0005 specifies how an opted-in host can publish and land workflow-file changes without founder action. Design record 0003, the isolation guide and the contract's `workflow-founder-push` note now point to it. The default is unchanged: lanes cannot push `.github/workflows/*`.
+
+#### Why
+
+Autonomous sessions stop whenever a lane must edit a workflow file. The contract and design must change before the implementation.
+
+#### Decisions
+
+- Workflow tokens come from a separate, optional `workflow_app` and are issued only to the relay.
+- Workflow policy lives only in root-owned host configuration, not in `.github/foreman.yml`.
+- Five live sandbox checks gate production activation, not the default-off implementation.
+- The contract version and lint rules do not change.
+
+### refactor(packaging): derive binary release inventory from cargo metadata
+
+#### What changed
+
+`scripts/packaging/binary-inventory.ts` derives the release packages and executables from locked `cargo metadata`. Bundle staging, third-party notices and both native build workflows use it. The workflows call its `build` and `smoke` commands instead of listing packages and binaries. Root helpers and unreleased test crates stay explicit.
+
+#### Why
+
+Each new binary crate needed the same edits in `build-binaries.yml`, `release-binaries.yml` and several packaging scripts.
+
+#### Decisions
+
+The derived inventory is committed as `scripts/packaging/binary-inventory.json`, so tests and the publish job can read it without Cargo. `build`, `smoke` and `third-party-notices.ts check` compare it with live metadata and refuse any difference. Each command uses the snapshot of its `--repo-root`. `third-party-notices.ts update-inventory` refreshes it.
+
+### feat(protocol): add inert workflow capability grants, lanes migration, and sidecar ping flags
+
+#### What changed
+
+Lane capability claims and lane records can carry a list of workflow file grants, each with an exact `.github/workflows/` path and a tier. The list holds at most 16 unique, sorted paths. Migration `0025_lane_workflow_grants` adds a nullable column for it to `lanes`.
+
+`broker.ping`, `relay.ping`, `reviewer.ping` and `qa.ping` report `workflow_claims_supported: true`. No lane receives a grant yet.
+
+#### Why
+
+Every daemon must be able to read the new claims before the broker issues any workflow grant. Shipping the readers first lets hosts upgrade without interrupting running lanes.
+
+#### Decisions
+
+- Empty grants are left out of the token, so ordinary tokens keep their exact v1 bytes and older daemons still accept them.
+- A lane row with corrupt or invalid grants fails to load instead of being read as having no grants or wider ones.
+- `broker.ping` keeps its minimal reply for lane accounts and reports the flag only to the other roles.
+- After migration 0025 is applied, this release is the oldest one that can open the database. Earlier releases refuse it with `MigrationOrderInvalid`.
+
+### feat(broker): add Relay-only workflow_app token issuance and capability grant validation
+
+#### What changed
+
+`brokerd.json` accepts an optional `workflow_app`. Its App ID must differ from every other App, and its key is loaded into the same locked memory as the other keys.
+
+The broker serves two new operations, `broker.workflow_push_token` and `broker.workflow_merge_token`, to the relay account only. The push token has write access to contents and workflows. The merge token adds pull requests.
+
+`broker.capability.mint` accepts `workflow_grants`. `broker.ping` lists the repositories that are ready for workflow tokens in `workflow_app_repos`, except in replies to lane accounts.
+
+#### Why
+
+Publishing workflow files needs a GitHub permission that the lanes and control-plane Apps must never hold. A separate App that only the relay can use keeps that permission away from lanes and `foremand`.
+
+#### Decisions
+
+- Without `workflow_app`, the broker refuses workflow tokens and non-empty grants, and everything else behaves as before.
+- A repository is ready only when it is allowlisted, its owner has a `workflow_app` installation and the key is loaded. Token requests, `broker.ping` and grant minting share this check.
+- Unsorted, duplicate, invalid or excess grants are rejected, not repaired.
+- Failed workflow token requests report the HTTP status but not GitHub's message.
+- `foremand` does not send grants yet.
+
+### feat(contract): add zero-Tokio workflow YAML subset, trigger validator, and Tier 2 gate
+
+#### What changed
+
+`foreman_contract::workflow_gate` decides whether a lane may commit a workflow file under a Tier 2 grant on a PR-only host. It accepts a strict YAML subset and only triggers that cannot run the file before merge. Tier 1 grants are refused for now, and nothing calls the gate yet.
+
+#### Why
+
+Autonomous sessions need to publish workflow edits for founder review without running lane-authored definitions first. The rules come from [design record 0005](../docs/design/0005-autonomous-workflow-publication.md).
+
+#### Decisions
+
+- Anchors, aliases and tags are found by parsing the file again with `&`, `*` and `!` masked. The two results match only when those characters are ordinary text, so shell scripts pass without a second YAML scanner.
+- Unknown job and step keys are refused. Outside a mapping, `on` may name only `workflow_dispatch`.
+
+### feat(contract): add Tier 1 workflow diff classifier, PR landing verdicts, and historical fixtures
+
+#### What changed
+
+`foreman_contract::workflow_gate` now accepts Tier 1 workflow commits after comparing each file with its live default-branch version. `classify_workflow_pr` says whether a PR that changes workflows may land unattended: `NoWorkflowChanges`, `Tier1Eligible`, `FounderHold` or `Unknown`. Nothing calls either function yet.
+
+#### Why
+
+Autonomous sessions need to publish and land routine CI edits without gaining secrets, write tokens or new runners. The rules come from [design record 0005](../docs/design/0005-autonomous-workflow-publication.md).
+
+#### Decisions
+
+- An existing call to a reusable workflow must keep its `uses`, `with` and `strategy`, because the called file can take its runner from an input.
+- A `runs-on` that reads `needs` is refused, because an unlocked job could then choose the runner.
+- An existing unpinned action may stay in its job, but a second use of it counts as added and must be pinned.
+- `Unknown` takes precedence over `FounderHold`, and repeated entries for one path are `Unknown`.
+
+### feat(reviewerd): add workflow security checklist and comparison-level workflow panel
+
+#### What changed
+
+- A review of a PR that changes `.github/workflows/` or `.github/foreman.yml` now carries a workflow security checklist. Every reviewer of a split review and its verifier get it too. Other prompts are unchanged.
+- The root-owned `/etc/pair/reviewerd.json` accepts an optional `workflow_panel`. For a comparison that changes those files, it replaces `panel`, and the primary reviewer plus every entry must approve before `Pair review` succeeds.
+- `reviewer.ping` reports `workflow_panel_tracks`, and `foreman-coordinatord` refuses to start when `pr_job_allowance` is below it.
+
+#### Why
+
+A workflow file runs with repository credentials, so a change to one needs a stricter review than ordinary code.
+
+#### Decisions
+
+- One function decides the policy of a comparison from its head, merge base and full list of changed files. Reviews, discussions, publication, restarts and merge plans all use it.
+- With a `workflow_panel`, an incomplete list of changed files leaves the comparison undecided: no review starts and no success is published. Without one, the reviewers are the same either way, so such a PR only gets the checklist.
+- The policy revision of a workflow change covers the checklist text. A workflow change approved before this release needs another review. Other approvals stay valid.
+- A reviewer listed in both panels must have the same profile in both. A request for a reviewer that the comparison does not require is refused before it spends any allowance.
+- A merge plan judges the comparison it was asked about and lists only verdicts on that comparison. An approval from before panels were recorded counts only for an ordinary change with one required reviewer.
+
 ## 0.340.0 — 2026-12-31
 
 ### feat(pane-bridge): carry harness, model, skill and issue metadata

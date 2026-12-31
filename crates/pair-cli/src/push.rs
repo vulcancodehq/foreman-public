@@ -3,8 +3,12 @@ use std::path::Path;
 
 use clap::Args;
 use foreman_ipc::{TrustedFileError, read_regular_file_bounded_nofollow};
+use foreman_protocol::relay::{
+    ERR_BRANCH_NOT_FOUND, RELAY_WORKFLOW_COMMIT_OP, RelayWorkflowCommitAddition,
+    RelayWorkflowCommitParams, RelayWorkflowCommitResult, split_commit_message,
+};
 use foreman_protocol::{
-    CapClaims, FOREMAN_LANE_CAP_ENV, RepoSlug, is_issue_branch, is_safe_git_ref,
+    CapClaims, FOREMAN_LANE_CAP_ENV, RepoSlug, WorkflowFileGrant, is_issue_branch, is_safe_git_ref,
     validate_commit_sha,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -13,11 +17,10 @@ use uuid::Uuid;
 
 use crate::rpc_client::{SocketKind, scrub_secret, trim_secret};
 use crate::{
-    CliError, GlobalRpcConfig, JsonView, emit_json_or, validate_git_ref, validate_inline_text,
-    validate_repo_slug, validate_sha40,
+    CliError, GlobalRpcConfig, JsonView, emit_json_or, validate_git_ref, validate_repo_slug,
+    validate_sha40,
 };
 
-const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_PUSH_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PUSH_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const EXIT_STALE_WORKFLOW_BASE: i32 = 3;
@@ -90,7 +93,17 @@ struct StagedAddition {
     contents_b64: String,
 }
 
-fn validate_repo_file_path(raw: &str, flag: &str) -> Result<String, CliError> {
+impl StagedAddition {
+    fn summary(&self) -> Value {
+        json!({"path": self.repo_path, "bytes": self.byte_len})
+    }
+}
+
+fn validate_repo_file_path(
+    raw: &str,
+    flag: &str,
+    grants: &[WorkflowFileGrant],
+) -> Result<String, CliError> {
     if !foreman_protocol::is_clean_relative_path(raw)
         || raw.split('/').any(|s| s.eq_ignore_ascii_case(".git"))
     {
@@ -99,9 +112,11 @@ fn validate_repo_file_path(raw: &str, flag: &str) -> Result<String, CliError> {
         )));
     }
     let lower = raw.to_ascii_lowercase();
-    if lower == ".github/workflows" || lower.starts_with(".github/workflows/") {
+    if (lower == ".github/workflows" || lower.starts_with(".github/workflows/"))
+        && !grants.iter().any(|grant| grant.path == raw)
+    {
         return Err(CliError::usage(format!(
-            "{flag} cannot modify .github/workflows ({raw:?})"
+            "{flag} cannot modify .github/workflows ({raw:?}): a lane may only add workflow files granted to it, on its issue branch"
         )));
     }
     Ok(raw.to_owned())
@@ -110,6 +125,7 @@ fn validate_repo_file_path(raw: &str, flag: &str) -> Result<String, CliError> {
 fn stage_push_changes(
     add_specs: &[String],
     delete_specs: &[String],
+    grants: &[WorkflowFileGrant],
 ) -> Result<(Vec<StagedAddition>, Vec<String>), CliError> {
     let mut seen = HashSet::new();
     let mut total_bytes = 0usize;
@@ -125,7 +141,7 @@ fn stage_push_changes(
                 "--add local path empty ({spec:?})"
             )));
         }
-        let repo_path = validate_repo_file_path(raw_repo, "--add")?;
+        let repo_path = validate_repo_file_path(raw_repo, "--add", grants)?;
         if !seen.insert(repo_path.clone()) {
             return Err(CliError::usage(format!(
                 "duplicate staged path {repo_path:?}"
@@ -146,7 +162,7 @@ fn stage_push_changes(
     }
     let mut deletions = Vec::with_capacity(delete_specs.len());
     for raw in delete_specs {
-        let repo_path = validate_repo_file_path(raw, "--delete")?;
+        let repo_path = validate_repo_file_path(raw, "--delete", &[])?;
         if !seen.insert(repo_path.clone()) {
             return Err(CliError::usage(format!(
                 "duplicate staged path {repo_path:?}"
@@ -173,69 +189,46 @@ fn read_push_file(path: &Path) -> Result<Vec<u8>, CliError> {
     })
 }
 
-fn split_commit_message(message: &str) -> Result<(String, Option<String>), CliError> {
-    validate_inline_text("--message", message, MAX_COMMIT_MESSAGE_BYTES)?;
-    let mut lines = message.splitn(2, '\n');
-    let headline = lines.next().unwrap_or("").trim();
-    if headline.is_empty() {
-        return Err(CliError::usage("--message must have a non-empty headline"));
-    }
-    let body = lines
-        .next()
-        .map(|r| r.trim_start_matches(['\r', '\n']))
-        .filter(|b| !b.is_empty())
-        .map(ToOwned::to_owned);
-    Ok((headline.to_owned(), body))
-}
-
 pub fn run_push(cfg: &GlobalRpcConfig<'_>, args: &PushArgs) -> Result<i32, CliError> {
     let repo = validate_repo_slug(&args.repo)?;
     validate_git_ref("--branch", &args.branch)?;
     let expected_head = validate_sha40("--expected-head", &args.expected_head)?;
-    let (headline, body) = split_commit_message(&args.message)?;
+    let (headline, body) = split_commit_message(&args.message).ok_or_else(|| {
+        CliError::usage("--message must have a headline, no NUL and at most 65536 bytes")
+    })?;
 
     let lane = push_lane(args)?;
-    if let Some(issue) = lane.map(|(issue, _)| issue).or_else(capability_issue) {
+    let claims = capability_claims();
+    let issue = lane.map(|(issue, _)| issue);
+    if let Some(issue) = issue.or(claims.as_ref().map(|claims| claims.issue)) {
         check_lane_branch(&args.branch, issue)?;
     }
+    let branch = branch_name(&args.branch);
+    let grants = claims.as_ref().filter(|_| branch != SCREENSHOT_BRANCH);
+    let grants = grants.map_or(&[][..], |claims| &claims.workflow_grants);
 
-    let (additions, deletions) = stage_push_changes(&args.add, &args.delete)?;
+    let (additions, deletions) = stage_push_changes(&args.add, &args.delete, grants)?;
+    let (workflows, additions): (Vec<_>, Vec<_>) = additions
+        .into_iter()
+        .partition(|file| grants.iter().any(|grant| grant.path == file.repo_path));
+    let workflow_only = !workflows.is_empty() && additions.is_empty() && deletions.is_empty();
     if args.dry_run {
         let summary = json!({
             "dry_run": true,
-            "op": "relay.graphql",
+            "op": if workflow_only { RELAY_WORKFLOW_COMMIT_OP } else { "relay.graphql" },
             "mutation": "createCommitOnBranch",
             "repo": args.repo,
             "branch": args.branch,
             "expected_head": expected_head,
             "headline": headline,
             "has_body": body.is_some(),
-            "additions": additions.iter().map(|a| json!({"path": a.repo_path, "bytes": a.byte_len})).collect::<Vec<_>>(),
             "deletions": deletions,
         });
-        return emit_json_or(cfg.json, &summary, || {
-            format!(
-                "dry-run createCommitOnBranch {}@{} (+{} -{})",
-                args.repo,
-                args.branch,
-                additions.len(),
-                deletions.len()
-            )
-        });
+        return emit_dry_run(cfg.json, summary, &additions, &workflows);
     }
 
     let cap = required_secret_env(FOREMAN_LANE_CAP_ENV)?;
-    let message = commit_message(headline, body);
-    let file_changes = commit_file_changes(additions, deletions);
-    let mut binding = Map::from_iter([
-        ("capability".into(), json!(cap.expose_secret())),
-        ("repo".into(), json!(args.repo)),
-    ]);
-    if let Some((issue, attempt)) = lane {
-        binding.insert("issue".into(), json!(issue));
-        binding.insert("attempt_id".into(), json!(attempt));
-    }
-
+    let binding = lane_binding(&args.repo, lane, &cap);
     let call = |query: &str, operation: &str, variables: Value| {
         let mut rpc = binding.clone();
         rpc.insert("query".into(), json!(query));
@@ -248,28 +241,131 @@ pub fn run_push(cfg: &GlobalRpcConfig<'_>, args: &PushArgs) -> Result<i32, CliEr
             Some(&cap),
         )
     };
-    let commit_variables = json!({"input": {
-        "branch": {"repositoryNameWithOwner": args.repo, "branchName": args.branch},
-        "message": message,
-        "expectedHeadOid": expected_head,
-        "fileChanges": file_changes,
-    }});
-    let mut raw_resp = call(
-        CREATE_COMMIT_MUTATION,
-        "CreateCommit",
-        commit_variables.clone(),
-    )?;
-    let body = graphql_body(&raw_resp, &cap)?;
+    let create_branch = || create_push_branch(&call, &repo, &args.branch, &expected_head, &cap);
+    let push_workflows =
+        |parent: &str| push_workflows(cfg, args, (&cap, claims.as_ref()), parent, &workflows);
+    let pushed = if workflow_only {
+        match push_workflows(&expected_head) {
+            Err(CliError::Runtime {
+                code: Some(code), ..
+            }) if code == ERR_BRANCH_NOT_FOUND => {
+                create_branch()?;
+                push_workflows(&expected_head)?
+            }
+            pushed => pushed?,
+        }
+    } else {
+        let variables = json!({"input": {
+            "branch": {"repositoryNameWithOwner": args.repo, "branchName": args.branch},
+            "message": commit_message(headline, body),
+            "expectedHeadOid": expected_head,
+            "fileChanges": commit_file_changes(additions, deletions),
+        }});
+        let code = push_code(&call, create_branch, &variables, &cap)?;
+        if workflows.is_empty() {
+            code
+        } else {
+            push_workflows(&code.0).map_err(|error| after_code_commit(error, branch, &code.0))?
+        }
+    };
+    emit_push_result(cfg.json, args, &pushed)
+}
+
+fn lane_binding(repo: &str, lane: Option<(u64, Uuid)>, cap: &SecretString) -> Map<String, Value> {
+    let mut binding = Map::from_iter([
+        ("capability".into(), json!(cap.expose_secret())),
+        ("repo".into(), json!(repo)),
+    ]);
+    if let Some((issue, attempt)) = lane {
+        binding.insert("issue".into(), json!(issue));
+        binding.insert("attempt_id".into(), json!(attempt));
+    }
+    binding
+}
+
+fn emit_dry_run(
+    json_mode: bool,
+    mut summary: Value,
+    additions: &[StagedAddition],
+    workflows: &[StagedAddition],
+) -> Result<i32, CliError> {
+    summary["additions"] = additions.iter().map(StagedAddition::summary).collect();
+    if !workflows.is_empty() {
+        summary["workflow_additions"] = workflows.iter().map(StagedAddition::summary).collect();
+    }
+    let view = JsonView(&summary);
+    emit_json_or(json_mode, &summary, || {
+        format!(
+            "dry-run createCommitOnBranch {}@{} (+{} -{})",
+            view.str("repo", ""),
+            view.str("branch", ""),
+            additions.len() + workflows.len(),
+            summary["deletions"].as_array().map_or(0, Vec::len)
+        )
+    })
+}
+
+fn push_code(
+    call: &impl Fn(&str, &str, Value) -> Result<Value, CliError>,
+    create_branch: impl FnOnce() -> Result<(), CliError>,
+    variables: &Value,
+    cap: &SecretString,
+) -> Result<PushedCommit, CliError> {
+    let commit = || call(CREATE_COMMIT_MUTATION, "CreateCommit", variables.clone());
+    let response = commit()?;
+    let body = graphql_body(&response, cap)?;
     if body
         .pointer("/data/createCommitOnBranch/commit")
         .is_none_or(Value::is_null)
         && matching_graphql_errors(body, is_missing_branch_error)
     {
-        create_push_branch(&call, &repo, &args.branch, &expected_head, &cap)?;
-        raw_resp = call(CREATE_COMMIT_MUTATION, "CreateCommit", commit_variables)?;
+        create_branch()?;
+        return created_commit(cap, &commit()?);
     }
+    created_commit(cap, &response)
+}
 
-    emit_push_result(cfg.json, args, &cap, &raw_resp)
+fn after_code_commit(mut error: CliError, branch: &str, code_oid: &str) -> CliError {
+    if let CliError::Runtime { message, .. } = &mut error {
+        message.push_str(&format!(
+            ". The other files are on {branch} as commit {code_oid}, but the workflow commit is not confirmed. \
+             Check the branch tip, then push only the workflow files with it as --expected-head"
+        ));
+    }
+    error
+}
+
+fn push_workflows(
+    cfg: &GlobalRpcConfig<'_>,
+    args: &PushArgs,
+    (cap, claims): (&SecretString, Option<&CapClaims>),
+    expected_head: &str,
+    files: &[StagedAddition],
+) -> Result<PushedCommit, CliError> {
+    let claims = claims.ok_or_else(|| CliError::runtime("unreadable capability token"))?;
+    let additions = files.iter().map(|file| RelayWorkflowCommitAddition {
+        path: file.repo_path.clone(),
+        contents_b64: file.contents_b64.clone(),
+    });
+    let params = RelayWorkflowCommitParams {
+        capability: cap.expose_secret().to_owned(),
+        repo: args.repo.clone(),
+        issue: args.issue.unwrap_or(claims.issue),
+        attempt_id: push_lane(args)?.map_or(claims.attempt_id, |(_, attempt)| attempt),
+        branch: branch_name(&args.branch).to_owned(),
+        expected_head_oid: expected_head.to_owned(),
+        message: args.message.clone(),
+        additions: additions.collect(),
+    };
+    let result = cfg.call_secret(
+        SocketKind::Relay,
+        RELAY_WORKFLOW_COMMIT_OP,
+        json!(params),
+        Some(cap),
+    )?;
+    let RelayWorkflowCommitResult { oid, url, .. } = serde_json::from_value(result)
+        .map_err(|_| CliError::runtime("relay returned an invalid workflow commit result"))?;
+    Ok((oid, url))
 }
 
 fn create_push_branch(
@@ -291,7 +387,7 @@ fn create_push_branch(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| CliError::runtime("relay response missing repository.id"))?;
-    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let branch = branch_name(branch);
     let created = call(
         CREATE_REF_MUTATION,
         "CreateBranch",
@@ -392,17 +488,20 @@ fn push_lane(args: &PushArgs) -> Result<Option<(u64, Uuid)>, CliError> {
     }
 }
 
-/// The issue that the lane's capability names. The relay verifies the signature; this unverified read
+/// The claims in the lane's capability. The relay verifies the signature; this unverified read
 /// only lets a push that the relay would refuse fail before any network call.
-fn capability_issue() -> Option<u64> {
+fn capability_claims() -> Option<CapClaims> {
     let token = trim_secret(std::env::var(FOREMAN_LANE_CAP_ENV).ok()?)?;
     let payload = decode_base64_url(token.expose_secret().split('.').nth(1)?)?;
-    let claims: CapClaims = serde_json::from_slice(&payload).ok()?;
-    Some(claims.issue)
+    serde_json::from_slice(&payload).ok()
+}
+
+fn branch_name(branch: &str) -> &str {
+    branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
 fn check_lane_branch(branch: &str, issue: u64) -> Result<(), CliError> {
-    let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let name = branch_name(branch);
     if name == SCREENSHOT_BRANCH || is_issue_branch(name, issue) {
         return Ok(());
     }
@@ -411,7 +510,7 @@ fn check_lane_branch(branch: &str, issue: u64) -> Result<(), CliError> {
     )))
 }
 
-fn commit_message(headline: String, body: Option<String>) -> Value {
+fn commit_message(headline: &str, body: Option<&str>) -> Value {
     let mut message = Map::from_iter([("headline".into(), json!(headline))]);
     if let Some(body) = body {
         message.insert("body".into(), json!(body));
@@ -517,12 +616,10 @@ fn is_missing_branch_error(error: &Value) -> bool {
                 }))
 }
 
-fn emit_push_result(
-    json_mode: bool,
-    args: &PushArgs,
-    cap: &SecretString,
-    raw_resp: &Value,
-) -> Result<i32, CliError> {
+/// The `oid` and optional URL of a commit.
+type PushedCommit = (String, Option<String>);
+
+fn created_commit(cap: &SecretString, raw_resp: &Value) -> Result<PushedCommit, CliError> {
     let gql = graphql_body(raw_resp, cap)?;
     check_graphql_errors(gql, "createCommitOnBranch", cap)?;
     let commit = gql
@@ -533,7 +630,14 @@ fn emit_push_result(
         .and_then(Value::as_str)
         .ok_or_else(|| CliError::runtime("createCommitOnBranch response missing commit.oid"))?;
     let url = commit.get("url").and_then(Value::as_str);
+    Ok((oid.to_owned(), url.map(str::to_owned)))
+}
 
+fn emit_push_result(
+    json_mode: bool,
+    args: &PushArgs,
+    (oid, url): &PushedCommit,
+) -> Result<i32, CliError> {
     let out = json!({"repo": args.repo, "branch": args.branch, "oid": oid, "url": url});
     emit_json_or(json_mode, &out, || match url {
         Some(u) => format!("pushed {oid} ({u})"),
@@ -625,7 +729,10 @@ mod tests {
             "sub/.git/HEAD",
             "../escape",
         ] {
-            assert!(validate_repo_file_path(bad, "--add").is_err(), "bad={bad}");
+            assert!(
+                validate_repo_file_path(bad, "--add", &[]).is_err(),
+                "bad={bad}"
+            );
         }
     }
 }

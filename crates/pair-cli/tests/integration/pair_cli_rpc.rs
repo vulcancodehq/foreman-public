@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ERR_UNAUTHORIZED_CAPABILITY, EXIT_OK,
     EXIT_USAGE_OR_ERROR, ExpectedBinding, FOREMAN_LANE_CAP_ENV, LaneAccount, RpcError,
-    sign_capability, verify_capability,
+    WorkflowFileGrant, WorkflowTier, sign_capability, verify_capability,
 };
 use foreman_test_support::{MockUnixRpcServer as MockRpcServer, create_fifo};
 use serde_json::{Value, json};
@@ -764,5 +764,155 @@ fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
                 "repositoryId": "R_acme_app", "name": "refs/heads/feat/123-relay", "oid": head,
             })
         );
+    }
+}
+
+#[test]
+fn push_routes_granted_workflows_through_a_chained_workflow_commit() {
+    const CI: &str = ".github/workflows/ci.yml";
+    let attempt = Uuid::from_u128(1);
+    let claims = CapClaims {
+        cap_id: Uuid::from_u128(3),
+        aud: CapabilityAudience::Relay,
+        repo: "acme/app".to_owned(),
+        issue: 123,
+        attempt_id: attempt,
+        account: LaneAccount::Primary,
+        exp_unix: 2_000,
+        workflow_grants: vec![WorkflowFileGrant {
+            path: CI.to_owned(),
+            tier: WorkflowTier::Tier1SafeCi,
+        }],
+    };
+    let token = sign_capability(&CapabilitySecret::new([0x42; 32]), &claims).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let local = tmp.path().join("file");
+    fs::write(&local, "hello").unwrap();
+    let add = |path: &str| format!("--add {path}={}", local.display());
+    let (workflow, code) = (add(CI), add("src/a.rs"));
+    let [head, code_oid, workflow_oid] = ["a", "b", "c"].map(|digit| digit.repeat(40));
+    let graphql = |data: Value| Ok(json!({ "status": 200, "body": { "data": data } }));
+    let code_commit = (
+        "relay.graphql",
+        graphql(json!({ "createCommitOnBranch": { "commit": { "oid": code_oid } } })),
+    );
+    let workflow_commit = (
+        "relay.workflow_commit",
+        Ok(json!({ "oid": workflow_oid, "url": null, "tier": "tier1_safe_ci" })),
+    );
+    let failure = |code: &str| {
+        let error = RpcError::new(code, format!("refused {token}"));
+        ("relay.workflow_commit", Err(error))
+    };
+    let repository = (
+        "relay.graphql",
+        graphql(json!({ "repository": { "id": "R_1" } })),
+    );
+    let created = (
+        "relay.graphql",
+        graphql(json!({ "createRef": { "ref": { "name": "x" } } })),
+    );
+    let ungranted = add(".github/workflows/other.yml");
+    let recased = add(".GITHUB/workflows/ci.yml");
+    let deletion = format!("--delete {CI}");
+    let dry_run = format!("{workflow} --dry-run");
+    let mixed = format!("{workflow} {code}");
+    let mixed_ungranted = format!("{mixed} {ungranted}");
+    for (branch, flags, replies, parent, expected) in [
+        ("feat/123-x", &ungranted, vec![], None, Err(None)),
+        ("feat/123-x", &recased, vec![], None, Err(None)),
+        ("feat/123-x", &mixed_ungranted, vec![], None, Err(None)),
+        ("feat/123-x", &deletion, vec![], None, Err(None)),
+        ("pr-pictures", &workflow, vec![], None, Err(None)),
+        ("refs/heads/pr-pictures", &workflow, vec![], None, Err(None)),
+        ("feat/123-x", &dry_run, vec![], None, Ok(None)),
+        (
+            "refs/heads/feat/123-x",
+            &workflow,
+            vec![workflow_commit.clone()],
+            Some(&head),
+            Ok(Some(&workflow_oid)),
+        ),
+        (
+            "feat/123-x",
+            &code,
+            vec![code_commit.clone()],
+            None,
+            Ok(Some(&code_oid)),
+        ),
+        (
+            "feat/123-x",
+            &mixed,
+            vec![code_commit.clone(), workflow_commit.clone()],
+            Some(&code_oid),
+            Ok(Some(&workflow_oid)),
+        ),
+        (
+            "feat/123-x",
+            &mixed,
+            vec![code_commit, failure("disallowed_operation")],
+            Some(&code_oid),
+            Err(Some(&code_oid)),
+        ),
+        (
+            "feat/123-x",
+            &workflow,
+            vec![
+                failure("branch_not_found"),
+                repository,
+                created,
+                workflow_commit,
+            ],
+            Some(&head),
+            Ok(Some(&workflow_oid)),
+        ),
+    ] {
+        let calls = AtomicUsize::new(0);
+        let expected_ops: Vec<_> = replies.iter().map(|(op, _)| *op).collect();
+        let relay = MockRpcServer::start("relay.sock", move |_, _| {
+            replies[calls.fetch_add(1, Ordering::SeqCst)].1.clone()
+        });
+        let out = run_pair(
+            &format!(
+                "--json push --repo acme/app --branch {branch} --expected-head {head} {flags}"
+            ),
+            &["--message", "ci: change"],
+            &[
+                ("FOREMAN_RELAY_SOCKET", relay.socket_path.to_str().unwrap()),
+                (FOREMAN_LANE_CAP_ENV, &token),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(&token), "{stderr}");
+        match expected {
+            Err(landed) => {
+                assert_eq!(out.status.code(), Some(EXIT_USAGE_OR_ERROR), "{flags}");
+                if let Some(oid) = landed {
+                    assert!(stderr.contains(oid), "{flags}: {stderr}");
+                }
+            }
+            Ok(oid) => {
+                assert_eq!(out.status.code(), Some(EXIT_OK), "{flags}: {stderr}");
+                let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(shown["oid"].as_str(), oid.map(String::as_str));
+                if oid.is_none() {
+                    assert_eq!(shown["workflow_additions"][0]["path"], CI);
+                }
+            }
+        }
+        let sent = relay.captured.lock().unwrap();
+        let ops: Vec<_> = sent.iter().map(|(op, _)| op.as_str()).collect();
+        assert_eq!(ops, expected_ops, "{flags}: {stderr}");
+        if let Some(parent) = parent {
+            assert_eq!(
+                sent.last().unwrap().1,
+                json!({
+                    "capability": token, "repo": "acme/app", "issue": 123,
+                    "attempt_id": attempt, "branch": "feat/123-x",
+                    "expected_head_oid": parent, "message": "ci: change",
+                    "additions": [{ "path": CI, "contents_b64": "aGVsbG8=" }],
+                })
+            );
+        }
     }
 }

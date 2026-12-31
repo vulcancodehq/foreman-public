@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 foreman-protocol = { workspace = true, features = ["async-io"] }
 foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-contract.workspace = true
 foreman-github.workspace = true
 foreman-runtime.workspace = true
 tokio = { workspace = true, features = ["net", "process", "sync"] }

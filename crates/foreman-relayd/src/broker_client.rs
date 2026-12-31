@@ -16,7 +16,7 @@ use uuid::Uuid;
 /// Default per-RPC timeout when talking to `foreman-brokerd`.
 pub const DEFAULT_BROKER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Installation token fetched from `foreman-brokerd` (`broker.lane_token`).
+/// Installation token fetched from `foreman-brokerd`.
 #[derive(Debug)]
 pub struct BrokerLaneToken {
     pub token: SecretString,
@@ -69,6 +69,18 @@ pub trait BrokerTokenClient: CapabilityBroker {
         &'a self,
         repo: &'a str,
     ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>>;
+
+    /// Fetches the token that may write workflow files.
+    fn fetch_workflow_push_token<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>>;
+
+    /// Fetches the token that may merge a pull request that changes workflow files.
+    fn fetch_workflow_merge_token<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>>;
 }
 
 /// Production pooled Unix-socket RPC client backed by [`foreman_ipc::UnixRpcPool`].
@@ -97,6 +109,28 @@ impl UnixBrokerClient {
         let wire = self.rpc.ping_as::<Uuid, Option<IgnoredAny>>().await?;
         Ok(wire.generation)
     }
+
+    async fn fetch_token(
+        &self,
+        op: &str,
+        repo: &str,
+    ) -> Result<BrokerLaneToken, BrokerClientError> {
+        let wire: WireLaneToken = self
+            .rpc
+            .call_typed_idempotent(op, json!({ "repo": repo }))
+            .await?;
+        let raw = wire.token.expose_secret();
+        if raw.is_empty() || raw.contains(['\r', '\n', '\0']) {
+            return Err(BrokerClientError::MalformedResponse(format!(
+                "{op} response missing valid token"
+            )));
+        }
+        Ok(BrokerLaneToken {
+            token: wire.token,
+            expires_at: wire.expires_at,
+            installation_id: wire.installation_id,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -113,23 +147,21 @@ impl BrokerTokenClient for UnixBrokerClient {
         &'a self,
         repo: &'a str,
     ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
-        Box::pin(async move {
-            let wire: WireLaneToken = self
-                .rpc
-                .call_typed_idempotent("broker.lane_token", json!({ "repo": repo }))
-                .await?;
-            let raw = wire.token.expose_secret();
-            if raw.is_empty() || raw.contains(['\r', '\n', '\0']) {
-                return Err(BrokerClientError::MalformedResponse(
-                    "broker.lane_token response missing valid token".to_owned(),
-                ));
-            }
-            Ok(BrokerLaneToken {
-                token: wire.token,
-                expires_at: wire.expires_at,
-                installation_id: wire.installation_id,
-            })
-        })
+        Box::pin(self.fetch_token("broker.lane_token", repo))
+    }
+
+    fn fetch_workflow_push_token<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+        Box::pin(self.fetch_token("broker.workflow_push_token", repo))
+    }
+
+    fn fetch_workflow_merge_token<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<BrokerLaneToken, BrokerClientError>> {
+        Box::pin(self.fetch_token("broker.workflow_merge_token", repo))
     }
 }
 

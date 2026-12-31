@@ -152,6 +152,7 @@ fn start_e2e_stack(rt: &Runtime, dir: &Path) -> E2eStack {
             uid_map: relay_uids,
             protected_branches: default_protected_branches(),
             verify_revocation_with_broker: true,
+            workflows: Default::default(),
         }
         .validate()
         .unwrap();

@@ -16,7 +16,8 @@ import {
   type MirrorEvent,
   type MirrorRuntime,
 } from "./mirror-ci-lib.ts";
-import { downloadBuild, type ExpectedBuild } from "./mirror-ci-download.ts";
+import { ciReporter, downloadBuild } from "./mirror-ci-download.ts";
+import type { ExpectedBuild } from "./mirror-ci-download.ts";
 import {
   mirrorBuildTitle,
   verifyMirrorRun,
@@ -26,6 +27,7 @@ import { GIT_SHA_RE } from "./packaging/github-api.ts";
 import { RELEASE_TARGETS } from "./packaging/homebrew.ts";
 
 const DEFAULT_REPO = "vulcancodehq/foreman-public";
+const CI_JOBS = ["check", "macos-e2e-summary"];
 const repoOption = { "mirror-repo": { type: "string" } } as const;
 const tagOption = { tag: { type: "string" } } as const;
 const buildOptions = {
@@ -149,6 +151,7 @@ async function syncCi(
       ...waitOptions,
       "source-sha": { type: "string" },
       event: { type: "string" },
+      "report-dir": { type: "string" },
     },
   });
   const event = eventName(values.event ?? env.EVENT_NAME);
@@ -188,10 +191,12 @@ async function syncCi(
 
     return { sha, event: changed ? event : "workflow_dispatch" } as const;
   });
+  const dir = values["report-dir"];
+  const observe = dir ? ciReporter(mirror, { dir, source, env }) : undefined;
   await verifyMirrorRun(
     mirror,
     { workflow: "ci.yml", ...synced },
-    { ...wait, ref: "main", jobs: ["check", "macos-e2e-summary"] },
+    { ...wait, ref: "main", jobs: CI_JOBS, observe },
   );
 }
 

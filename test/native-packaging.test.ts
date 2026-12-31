@@ -323,7 +323,7 @@ test("main CI uses hosted public runners and an opt-in private fallback", () => 
         "timeout-minutes": 65,
         steps: [
           {
-            run: "node scripts/mirror-ci.ts sync-ci",
+            run: 'node scripts/mirror-ci.ts sync-ci --report-dir "$RUNNER_TEMP/mirror-ci-report"',
             env: {
               MIRROR_PUSH_TOKEN: "${{ secrets.MIRROR_PUSH_TOKEN }}",
               SOURCE_SHA: "${{ github.sha }}",

@@ -9,6 +9,7 @@ import {
 } from "./mirror-ci-lib.ts";
 import { GIT_SHA_RE } from "./packaging/github-api.ts";
 import { matching, positiveInteger } from "./packaging/json-fields.ts";
+import type { Fields } from "./packaging/json-fields.ts";
 
 /** The `run-name` that build-binaries.yml gives the build of one tag. */
 export const mirrorBuildTitle = (tag: string) => `Build Native Binaries ${tag}`;
@@ -37,10 +38,14 @@ export interface PollOptions {
   maxConsecutiveErrors?: number;
 }
 
+/** Receives a completed run and its jobs before the verdict. It must not throw. */
+export type RunObserver = (run: Fields, jobs: Fields[]) => void;
+
 type RunOptions = PollOptions & {
   ref: string;
   fields?: string[];
   jobs: string[];
+  observe?: RunObserver | undefined;
 };
 
 export function apiList(
@@ -216,6 +221,7 @@ async function verifyJobs(
     mirror.runtime.log(
       `Job ${logText(job.name)}: ${logText(job.status)} / ${logText(job.conclusion)}`,
     );
+  options.observe?.(run, jobs);
   const missing = options.jobs.filter(
     (name) =>
       !jobs.some(

@@ -11,13 +11,16 @@ import { isRecord, jsonRecord } from "./distribution/json.ts";
 import {
   api,
   downloadApi,
+  redact,
   type Mirror,
   type MirrorEvent,
 } from "./mirror-ci-lib.ts";
 import { apiList, mirrorBuildTitle } from "./mirror-ci-poll.ts";
+import type { RunObserver } from "./mirror-ci-poll.ts";
 import { readZip } from "./packaging/artifact-zip.ts";
-import { peeledTagCommit } from "./packaging/github-api.ts";
+import { GIT_SHA_RE, peeledTagCommit } from "./packaging/github-api.ts";
 import { RELEASE_TARGETS } from "./packaging/homebrew.ts";
+import { matching, positiveInteger } from "./packaging/json-fields.ts";
 import {
   MIRROR_BUILD_PATH,
   parseBuildProvenance,
@@ -66,7 +69,11 @@ function verifyRun(mirror: Mirror, build: ResolvedBuild): void {
       throw new Error(`Mirror run ${id} does not have ${field} ${value}`);
 }
 
-function listArtifacts(mirror: Mirror, { id, runSha }: ResolvedBuild) {
+function listArtifacts(
+  mirror: Mirror,
+  { id, runSha }: Pick<ResolvedBuild, "id" | "runSha">,
+  names = RELEASE_TARGETS.map((target) => `native-${target}`),
+): BuildArtifact[] {
   const listing = apiList(
     mirror,
     `actions/runs/${id}/artifacts?per_page=100`,
@@ -74,8 +81,7 @@ function listArtifacts(mirror: Mirror, { id, runSha }: ResolvedBuild) {
   );
   if (listing.length === 100) throw new Error(`Run ${id} has extra artifacts`);
 
-  return RELEASE_TARGETS.map((target) => {
-    const name = `native-${target}`;
+  return names.map((name) => {
     const [artifact, ...others] = listing.filter((item) => item.name === name);
     if (artifact?.expired !== false || others.length)
       throw new Error(`Mirror run ${id} needs one unexpired ${name} artifact`);
@@ -83,7 +89,11 @@ function listArtifacts(mirror: Mirror, { id, runSha }: ResolvedBuild) {
     if (!isRecord(run) || run.id !== id || run.head_sha !== runSha)
       throw new Error(`Artifact ${name} belongs to another workflow run`);
 
-    return { name, id: artifact.id, digest: artifact.digest };
+    return {
+      name,
+      id: positiveInteger(artifact, "id"),
+      digest: matching(artifact, "digest", /^sha256:[0-9a-f]{64}$/),
+    };
   });
 }
 
@@ -142,3 +152,71 @@ export function downloadBuild(
     rmSync(temp, { recursive: true, force: true });
   }
 }
+
+const SUMMARY_ARTIFACT = "macos-e2e-summary-shard-1";
+const SUMMARY_FILE = "foreman-e2e-summary.json";
+const REPORTED_JOBS = ["check", "macos-e2e", "macos-e2e-summary"];
+
+type CiReport = { dir: string; source: string; env: NodeJS.ProcessEnv };
+
+function writeCiReport(
+  mirror: Mirror,
+  { dir, source, env }: CiReport,
+  [run, jobs]: Parameters<RunObserver>,
+): void {
+  const id = positiveInteger(run, "id");
+  const runSha = matching(run, "head_sha", GIT_SHA_RE);
+  const reported = REPORTED_JOBS.map((name) => {
+    const job = jobs.find((item) => item.name === name);
+    const { status = null, conclusion = null } = job ?? {};
+
+    return [name, { status, conclusion }] as const;
+  });
+  const result = {
+    run_id: id,
+    run_attempt: run.run_attempt,
+    head_sha: runSha,
+    source_sha: source,
+    source_run: `${env.GITHUB_RUN_ID}:${env.GITHUB_RUN_ATTEMPT}`,
+    html_url: run.html_url,
+    conclusion: run.conclusion,
+    jobs: Object.fromEntries(reported),
+  };
+
+  const save = (value: object) =>
+    writeFileSync(join(dir, "mirror-ci-result.json"), JSON.stringify(value));
+
+  mkdirSync(dir, { recursive: true });
+  save(result);
+  const [, ...e2e] = reported;
+  if (e2e.every(([, { conclusion }]) => conclusion === "success")) return;
+  if (run.run_attempt !== 1)
+    throw new Error(`Mirror run ${id} was re-run; its artifacts are ambiguous`);
+  const path = `actions/runs/${id}/artifacts?per_page=100`;
+  const uploaded = apiList(mirror, path, "artifacts");
+  if (!uploaded.some(({ name }) => name === SUMMARY_ARTIFACT))
+    return save({ ...result, summary_artifact_missing: true });
+  const artifacts = listArtifacts(mirror, { id, runSha }, [SUMMARY_ARTIFACT]);
+  const temp = mkdtempSync(join(tmpdir(), "foreman-mirror-summary-"));
+  try {
+    for (const artifact of artifacts) {
+      const zip = downloadArtifact(mirror, artifact, temp);
+      for (const [name, bytes] of readZip(zip, [SUMMARY_FILE]))
+        writeFileSync(join(dir, name), bytes);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+/** Saves what the reporter workflow reads. A failure to save it never changes the CI verdict. */
+export const ciReporter =
+  (mirror: Mirror, report: CiReport): RunObserver =>
+  (...observed) => {
+    try {
+      writeCiReport(mirror, report, observed);
+    } catch (error) {
+      const message = redact(mirror, String(error));
+      mirror.runtime.warn(`Incomplete mirror CI report: ${message}`);
+    }
+  };

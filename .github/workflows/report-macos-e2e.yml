@@ -1,0 +1,50 @@
+name: Report macOS E2E
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+concurrency: report-macos-e2e
+
+jobs:
+  report-macos-e2e:
+    if: ${{ github.repository == 'vulcancodehq/foreman' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion != 'cancelled' && vars.VULCAN_REPORTER_APP_CLIENT_ID != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: mirror-ci-macos-e2e
+          path: ${{ runner.temp }}/mirror-ci-report
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: app-token
+        with:
+          client-id: ${{ vars.VULCAN_REPORTER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.VULCAN_REPORTER_APP_PRIVATE_KEY }}
+          owner: vulcancodehq
+          repositories: foreman
+          permission-issues: write
+      - run: node scripts/report-macos-e2e.ts
+        env:
+          REPORT_DIR: ${{ runner.temp }}/mirror-ci-report
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}

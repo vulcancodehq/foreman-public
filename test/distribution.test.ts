@@ -31,6 +31,21 @@ import { isolateDistributionGitDiscovery } from "./support/distribution-env.ts";
 import { readDistributionReceipt } from "./support/distribution-receipt.ts";
 const root = resolve(import.meta.dirname, "..");
 const gitCeiling = isolateDistributionGitDiscovery();
+type Installer = {
+  installationPlan(host: string, directory: string, previous?: string): unknown;
+  verifyRelease(directory: string): unknown;
+};
+
+function assertInstaller(value: unknown): asserts value is Installer {
+  const { installationPlan, verifyRelease } = jsonRecord(value);
+  assert.equal(typeof installationPlan, "function");
+  assert.equal(typeof verifyRelease, "function");
+}
+
+const installer: unknown = await import(
+  join(root, "scripts/distribution/install.mjs")
+);
+assertInstaller(installer);
 const lab = realpathSync(
   mkdtempSync(join(tmpdir(), "foreman-distribution-test-")),
 );
@@ -355,7 +370,7 @@ function writeLegacyPairBin(dir: string, hosts: readonly string[]) {
   writeFileSync(manifestPath, JSON.stringify(raw));
 }
 
-function writeLegacyForemanPackage(dir: string) {
+function writeForemanPackage(dir: string, distribution?: string) {
   const manifestPath = join(dir, "release.json");
   const raw = readJsonRecord(manifestPath);
   const components = jsonRecord(raw.components);
@@ -367,7 +382,7 @@ function writeLegacyForemanPackage(dir: string) {
   const tgzBody = Buffer.from("legacy npm package");
   mkdirSync(dirname(join(dir, tgzName)), { recursive: true });
   writeFileSync(join(dir, tgzName), tgzBody, { mode: 0o644 });
-  delete foreman.distribution;
+  foreman.distribution = distribution;
   foreman.package = tgzName;
   const updated = {
     ...raw,
@@ -468,7 +483,7 @@ function mutateRelease(
   return dir;
 }
 
-test("plans preserve exact user-scope install and rollback commands including legacy cutover", () => {
+test("plans preserve exact user-scope install and rollback commands across format-2 previous releases", () => {
   const previous = join(lab, "previous");
   cpSync(release, previous, { recursive: true });
   const old = structuredClone(receipt);
@@ -500,22 +515,6 @@ test("plans preserve exact user-scope install and rollback commands including le
   );
   writeLegacyPairBin(historical, ["claude", "codex"]);
   assert.equal(cli(historical, ["verify"]).status, 1);
-  const legacyPkg = join(lab, "legacy-pkg");
-  cpSync(previous, legacyPkg, { recursive: true });
-  writeLegacyForemanPackage(legacyPkg);
-  assert.equal(cli(legacyPkg, ["verify"]).status, 1);
-  const legacy = join(lab, "legacy");
-  cpSync(previous, legacy, { recursive: true });
-  const legacyReceipt = structuredClone(old);
-  stripAgyFiles(legacy, legacyReceipt);
-  writeFileSync(
-    join(legacy, "release.json"),
-    JSON.stringify({
-      format: 1,
-      commit: "b".repeat(40),
-      files: legacyReceipt.files,
-    }),
-  );
   const sameCommit = join(lab, "same-commit");
   cpSync(release, sameCommit, { recursive: true });
   for (const host of ["claude", "codex", "agy"]) {
@@ -615,22 +614,14 @@ test("plans preserve exact user-scope install and rollback commands including le
       install: first,
       rollback: [],
     });
-    for (const prev of [
-      previous,
-      legacy,
-      legacyPkg,
-      historical,
-      release,
-      sameCommit,
-    ]) {
+    for (const prev of [previous, historical, release, sameCommit]) {
       const result = cli(release, ["plan", host, "--previous", prev, "--json"]);
       assert.equal(result.status, 0, result.stderr);
       const plan = jsonRecord(JSON.parse(result.stdout));
-      const preAgyPrev = prev === legacy || prev === historical;
       assert.deepEqual(plan.install, expectedInstall(release, true));
       assert.deepEqual(
         plan.rollback,
-        host === "agy" && preAgyPrev
+        host === "agy" && prev === historical
           ? [["agy", "plugin", "uninstall", "pair"]]
           : expectedInstall(prev, true),
       );
@@ -663,7 +654,7 @@ function makePreAgyRelease(name: string): { dir: string; rec: Receipt } {
   return { dir, rec };
 }
 
-test("agy previous-release cutover rolls back by uninstalling and fails closed on partial or legacy agy state", () => {
+test("agy previous-release cutover rolls back by uninstalling and fails closed on partial or invalid agy state", () => {
   const { dir: preAgy, rec: preReceipt } = makePreAgyRelease("pre-agy");
   assert.equal(cli(preAgy, ["verify"]).status, 1);
   const planRes = cli(release, ["plan", "agy", "--previous", preAgy, "--json"]);
@@ -689,19 +680,6 @@ test("agy previous-release cutover rolls back by uninstalling and fails closed o
       (dir) => updateReceiptFile(dir, "agy/stray.txt", "stray\n"),
     ],
     [
-      "format-1-with-agy",
-      release,
-      (dir) =>
-        writeFileSync(
-          join(dir, "release.json"),
-          JSON.stringify({
-            format: 1,
-            commit: "e".repeat(40),
-            files: receipt.files,
-          }),
-        ),
-    ],
-    [
       "previous-with-agy-legacy-bin",
       release,
       (dir) => writeLegacyPairBin(dir, ["agy"]),
@@ -718,6 +696,36 @@ test("agy previous-release cutover rolls back by uninstalling and fails closed o
     assert.equal(
       cli(release, ["plan", "agy", "--previous", prev]).status,
       1,
+      name,
+    );
+  }
+});
+
+test("verify and plan --previous reject format-1 and npm-package receipts", () => {
+  const { dir: preAgy, rec: preAgyReceipt } =
+    makePreAgyRelease("pre-agy-retired");
+
+  const writeFormat1 = (dir: string, files: Receipt["files"]) =>
+    writeFileSync(
+      join(dir, "release.json"),
+      JSON.stringify({ format: 1, commit: "e".repeat(40), files }),
+    );
+
+  const cases: Array<[string, string, (dir: string) => void]> = [
+    ["format-1", preAgy, (dir) => writeFormat1(dir, preAgyReceipt.files)],
+    ["format-1-with-agy", release, (dir) => writeFormat1(dir, receipt.files)],
+    ["npm-package", release, (dir) => writeForemanPackage(dir)],
+    [
+      "native-with-npm-package",
+      release,
+      (dir) => writeForemanPackage(dir, "native"),
+    ],
+  ];
+  for (const [name, base, fn] of cases) {
+    const dir = mutateRelease(name, base, fn);
+    assert.throws(() => installer.verifyRelease(dir), name);
+    assert.throws(
+      () => installer.installationPlan("claude", release, dir),
       name,
     );
   }

@@ -39,7 +39,6 @@ type AgyReleases = {
   lab: string;
   first: string;
   second: string;
-  legacy: string;
   preAgy: string;
 };
 
@@ -246,24 +245,22 @@ function verifyAgyRollbacks(
   run(home, "agy", ["plugin", "enable", "pair"], env);
   verifyAgyInstalled(home, env, { release: releases.first, enabled: true });
 
-  for (const previous of [releases.legacy, releases.preAgy]) {
-    const cutoverPlan = planFor(home, env, {
-      host: "agy",
-      release: releases.second,
-      previous,
-    });
-    assert.deepEqual(cutoverPlan.install, [
-      ["agy", "plugin", "install", join(releases.second, "agy/plugins/pair")],
-    ]);
-    assert.deepEqual(cutoverPlan.rollback, [
-      ["agy", "plugin", "uninstall", "pair"],
-    ]);
-    runCommands(home, cutoverPlan.install, env);
-    verifyAgyInstalled(home, env, { release: releases.second, enabled: true });
-    runCommands(home, cutoverPlan.rollback, env);
-    assert.deepEqual(listAgyPlugins(home, env), []);
-    assert.equal(existsSync(installed), false);
-  }
+  const preAgyPlan = planFor(home, env, {
+    host: "agy",
+    release: releases.second,
+    previous: releases.preAgy,
+  });
+  assert.deepEqual(preAgyPlan.install, [
+    ["agy", "plugin", "install", join(releases.second, "agy/plugins/pair")],
+  ]);
+  assert.deepEqual(preAgyPlan.rollback, [
+    ["agy", "plugin", "uninstall", "pair"],
+  ]);
+  runCommands(home, preAgyPlan.install, env);
+  verifyAgyInstalled(home, env, { release: releases.second, enabled: true });
+  runCommands(home, preAgyPlan.rollback, env);
+  assert.deepEqual(listAgyPlugins(home, env), []);
+  assert.equal(existsSync(installed), false);
 }
 
 function runAgyInstallLifecycle(releases: AgyReleases): void {
@@ -342,29 +339,17 @@ function runAgyInstallLifecycle(releases: AgyReleases): void {
   verifyAgyRollbacks(home, env, releases);
 }
 
-function buildPreAgyReleases(
+function buildPreAgyRelease(
   lab: string,
   first: string,
-): { legacy: string; preAgy: string; pairVersion: string } {
+): { preAgy: string; pairVersion: string } {
   const original = readJsonRecord(join(first, "release.json"));
-  assert.ok(isRecord(original.source));
   assert.ok(isRecord(original.components));
   assert.ok(isRecord(original.components.pair));
   assert.ok(isRecord(original.components.pair.hosts));
   assert.ok(isRecord(original.files));
-  const legacyFiles = Object.fromEntries(
+  const preAgyFiles = Object.fromEntries(
     Object.entries(original.files).filter(([p]) => !p.startsWith("agy/")),
-  );
-  const legacy = join(lab, "legacy");
-  cpSync(first, legacy, { recursive: true });
-  rmSync(join(legacy, "agy"), { recursive: true, force: true });
-  writeFileSync(
-    join(legacy, "release.json"),
-    JSON.stringify({
-      format: 1,
-      commit: original.source.commit,
-      files: legacyFiles,
-    }),
   );
   const preAgy = join(lab, "pre-agy");
   cpSync(first, preAgy, { recursive: true });
@@ -382,18 +367,17 @@ function buildPreAgyReleases(
         ...original.components,
         pair: { ...original.components.pair, hosts: preAgyHosts },
       },
-      files: legacyFiles,
+      files: preAgyFiles,
     }),
   );
 
   return {
-    legacy,
     preAgy,
     pairVersion: String(original.components.pair.version),
   };
 }
 
-function legacyCutoverCommands(
+function preAgyInstallCommands(
   host: "claude" | "codex",
   { rollback }: Plan,
 ): Plan {
@@ -413,7 +397,7 @@ function legacyCutoverCommands(
   return { install: rollback.slice(2), rollback };
 }
 
-test("pinned hosts install, replace, repair cached content, roll back, and cut over legacy releases in disposable homes", (t) => {
+test("pinned hosts install, replace, repair cached content, roll back, and upgrade from pre-agy releases in disposable homes", (t) => {
   const f = createRepoFixture(root);
   try {
     const first = generateDistribution({
@@ -425,7 +409,7 @@ test("pinned hosts install, replace, repair cached content, roll back, and cut o
       source: f.source,
       destination: join(f.lab, "B"),
     });
-    const { legacy, preAgy, pairVersion } = buildPreAgyReleases(f.lab, first);
+    const { preAgy, pairVersion } = buildPreAgyRelease(f.lab, first);
 
     for (const host of ["claude", "codex"] as const)
       for (const cutover of [false, true]) {
@@ -434,12 +418,12 @@ test("pinned hosts install, replace, repair cached content, roll back, and cut o
         const env = disposableHostEnv(home);
         run(home, host, ["--version"], env);
         const sequence = cutover
-          ? [legacy, second, second, second, legacy]
+          ? [preAgy, second, second, second, preAgy]
           : [first, second, second, second, first];
-        const legacyPlan = cutover
-          ? legacyCutoverCommands(
+        const preAgyPlan = cutover
+          ? preAgyInstallCommands(
               host,
-              planFor(home, env, { host, release: second, previous: legacy }),
+              planFor(home, env, { host, release: second, previous: preAgy }),
             )
           : null;
         let installed = "";
@@ -455,9 +439,9 @@ test("pinned hosts install, replace, repair cached content, roll back, and cut o
             appendFileSync(cached, "\n<!-- stale cached Pair -->\n");
           }
           let commands: string[][];
-          if (index === 0 && legacyPlan) commands = legacyPlan.install;
-          else if (index === sequence.length - 1 && legacyPlan)
-            commands = legacyPlan.rollback;
+          if (index === 0 && preAgyPlan) commands = preAgyPlan.install;
+          else if (index === sequence.length - 1 && preAgyPlan)
+            commands = preAgyPlan.rollback;
           else {
             const plan = planFor(home, env, {
               host,
@@ -518,7 +502,7 @@ test("pinned hosts install, replace, repair cached content, roll back, and cut o
       }
 
     if (hasExecutable("agy")) {
-      runAgyInstallLifecycle({ lab: f.lab, first, second, legacy, preAgy });
+      runAgyInstallLifecycle({ lab: f.lab, first, second, preAgy });
     } else {
       t.diagnostic("agy not found on PATH; skipping real agy install checks");
     }

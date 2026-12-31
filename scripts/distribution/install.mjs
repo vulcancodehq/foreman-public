@@ -99,11 +99,11 @@ export function inventory(directory, prefix = "") {
 }
 
 function verifyPairAssets(ctx, host) {
-  const { receipt, expected, allowLegacy } = ctx;
-  const allowLegacyAssets = allowLegacy && host !== "agy";
+  const { receipt, expected, isPrevious } = ctx;
+  const relaxAssets = isPrevious && host !== "agy";
   assert.equal(receipt.components.pair.hosts[host], `${host}/plugins/pair`);
   assert.ok(
-    allowLegacyAssets ||
+    relaxAssets ||
       !expected.some((p) => p.startsWith(`${host}/plugins/pair/bin/`)),
     `Unexpected legacy Pair bin asset in ${host}/plugins/pair/bin/`,
   );
@@ -114,7 +114,7 @@ function verifyPairAssets(ctx, host) {
     "config.schema.json",
     "launcher.schema.json",
     "LICENSE",
-    ...(allowLegacyAssets
+    ...(relaxAssets
       ? []
       : [
           "skills/coding-principles.md",
@@ -144,7 +144,7 @@ function verifyHostPackageAndAssets(ctx, host, manifest) {
 }
 
 function verifyHostCatalog(ctx, host, path) {
-  const { directory, receipt, legacy } = ctx;
+  const { directory, receipt } = ctx;
   assert.ok(receipt.files[path], `Missing catalog: ${path}`);
   const catalog = json(join(directory, path));
   assert.equal(catalog.name, "vulcancode-local");
@@ -167,13 +167,11 @@ function verifyHostCatalog(ctx, host, path) {
   const manifest = json(join(directory, pluginPath));
   assert.equal(manifest.name, plugin.name);
   if (host === "claude") assert.equal(plugin.version, manifest.version);
-  if (legacy) return;
   verifyHostPackageAndAssets(ctx, host, manifest);
 }
 
 function verifyAgyPlugin(ctx) {
-  const { directory, receipt, legacy } = ctx;
-  assert.ok(!legacy, "Legacy format-1 release cannot ship an agy plugin");
+  const { directory, receipt } = ctx;
   const pluginPath = "agy/plugins/pair/plugin.json";
   assert.ok(
     receipt.files[pluginPath],
@@ -192,27 +190,17 @@ function verifyAgyPlugin(ctx) {
   }
 }
 
-function verifyReleaseComponents(receipt, allowLegacy = false) {
+function verifyReleaseComponents(receipt) {
   assert.equal(receipt.source.repository, "vulcancodehq/foreman");
   assert.equal(receipt.components.pair.marketplace, "vulcancode-local");
   assert.match(receipt.components.pair.version, /^\d+\.\d+\.\d+/);
   assert.match(receipt.components.foreman.version, /^\d+\.\d+\.\d+/);
-  if (receipt.components.foreman.package !== undefined) {
-    assert.ok(
-      allowLegacy,
-      "Legacy Foreman npm package is only permitted for rollback receipts",
-    );
-    assert.equal(
-      receipt.components.foreman.package,
-      `foreman/vulcancodehq-foreman-${receipt.components.foreman.version}.tgz`,
-    );
-    assert.ok(
-      receipt.files[receipt.components.foreman.package],
-      "Missing Foreman package",
-    );
-  } else {
-    assert.equal(receipt.components.foreman.distribution, "native");
-  }
+  assert.equal(
+    receipt.components.foreman.package,
+    undefined,
+    "Unsupported Foreman npm package receipt",
+  );
+  assert.equal(receipt.components.foreman.distribution, "native");
   assert.ok(receipt.files["install.mjs"], "Missing installer");
   for (const name of receipt.components.workflow.skills) {
     assert.match(name, /^[a-z][a-z0-9-]+$/);
@@ -227,23 +215,18 @@ function verifyReleaseComponents(receipt, allowLegacy = false) {
   );
 }
 
-export function verifyRelease(directory, allowLegacy = false) {
+export function verifyRelease(directory, isPrevious = false) {
   const rootStat = lstatSync(directory);
   assert.ok(
     rootStat.isDirectory() && !rootStat.isSymbolicLink(),
     "Release root must be a real directory",
   );
   const receipt = json(join(directory, "release.json"));
-  const legacy = allowLegacy && receipt.format === 1;
   assert.ok(
-    legacy ||
-      (receipt.format === 2 && receipt.kind === "vulcancode-distribution"),
+    receipt.format === 2 && receipt.kind === "vulcancode-distribution",
     "Unsupported release format or kind",
   );
-  assert.match(
-    legacy ? receipt.commit : receipt.source?.commit,
-    /^[a-f0-9]{40}$/,
-  );
+  assert.match(receipt.source?.commit, /^[a-f0-9]{40}$/);
   assert.ok(
     receipt.files &&
       typeof receipt.files === "object" &&
@@ -271,11 +254,11 @@ export function verifyRelease(directory, allowLegacy = false) {
       `Release mode changed: ${path}`,
     );
   }
-  const ctx = { directory, receipt, expected, legacy, allowLegacy };
+  const ctx = { directory, receipt, expected, isPrevious };
   for (const [host, path] of Object.entries(catalogs))
     verifyHostCatalog(ctx, host, path);
-  if (!allowLegacy || hasAgyPlugin(receipt)) verifyAgyPlugin(ctx);
-  if (!legacy) verifyReleaseComponents(receipt, allowLegacy);
+  if (!isPrevious || hasAgyPlugin(receipt)) verifyAgyPlugin(ctx);
+  verifyReleaseComponents(receipt);
 
   return receipt;
 }

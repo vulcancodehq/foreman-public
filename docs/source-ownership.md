@@ -8,11 +8,8 @@
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Prepare an agent-plugins release and register its local `vulcancode-local` marketplace | Download `foreman-distribution-X.Y.Z.tar.gz` from a [Foreman release](https://github.com/vulcancodehq/foreman/releases), verify and extract it, then use `node /release/install.mjs plan claude` or `plan codex`. Execute the printed commands. |
 | `npx skills@1.7.0 add vulcancodehq/skills#vX.Y.Z --skill <name>` (also with `-g`)      | Use `node /release/install.mjs link-skills --skill <name>` or copy the complete exported `skills/<name>` folder. Move aside operator-owned legacy copies first.                                                                                 |
-| Install `@vulcancodehq/foreman` from GitHub Packages                                   | Install the native multi-architecture bundle (`foreman-X.Y.Z-<target>.tar.gz`) or Homebrew formula (`foreman.rb`) from [GitHub Releases](https://github.com/vulcancodehq/foreman/releases); see [setup step 2](setup.md#2-install-foreman).     |
 
 Read the [distribution guide](distributions.md) for checksum verification, fixed paths, independent installation, replacement and rollback. Run `node /release/install.mjs verify` before installation. Pair remains `pair@vulcancode-local`; workflow skill names and configuration locations are unchanged. The coordinated Foreman tag and receipt source commit identify the full set; Pair and workflow retain their imported component versions. They are private workspace packages and are never published separately to npm.
-
-For cutover from a retained agent-plugins release, pass `--previous /legacy/release` to the new installer's plan. It accepts the old format-1 receipt and prints rollback commands. Keep both extracted releases at fixed paths until rollback is no longer needed.
 
 ## Legacy tracker dispositions
 

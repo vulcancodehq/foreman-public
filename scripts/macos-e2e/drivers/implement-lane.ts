@@ -26,6 +26,11 @@ export interface LanePlan {
    */
   after: "hold" | "review" | "hand-back" | "idle";
   requestChanges?: boolean;
+  /**
+   * Holds the first review until the suite releases the lane. With `split-failure` that review must
+   * fail, and after a second release the lane pushes the head that it has reviewed next.
+   */
+  gate?: "release" | "split-failure";
   /** A resumed lane replaces this pull request on `main`, the commit that it conflicts with. */
   supersedes?: { pull: number; main: string };
   /** A resumed lane pushes a fix for this failed check to its open pull request. */
@@ -203,13 +208,8 @@ function configureIdentity(): void {
   if (!existsSync(key))
     command("ssh_keygen", [
       "/usr/bin/ssh-keygen",
-      "-q",
-      "-t",
-      "ed25519",
-      "-N",
+      ..."-q -t ed25519 -C foreman-e2e -N".split(" "),
       "",
-      "-C",
-      "foreman-e2e",
       "-f",
       key,
     ]);
@@ -237,6 +237,9 @@ function pair(
   return { ...reply };
 }
 
+const options = (values: Record<string, string>) =>
+  Object.entries(values).flatMap(([name, value]) => [`--${name}`, value]);
+
 /** Commits locally and publishes the same change through the relay. */
 function publish(plan: LanePlan, note: string, expected: string): string {
   const { file, branch, issue } = plan;
@@ -247,16 +250,8 @@ function publish(plan: LanePlan, note: string, expected: string): string {
   const { oid } = pair(
     "pair_push",
     "push",
-    "--repo",
-    REPO,
-    "--branch",
-    branch,
-    "--expected-head",
-    expected,
-    "--message",
-    message,
-    "--add",
-    `${file}=${file}`,
+    ...options({ repo: REPO, branch, "expected-head": expected, message }),
+    ...options({ add: `${file}=${file}` }),
   );
   if (typeof oid !== "string")
     throw new LaneError("pair_push", "Pair pushed no commit");
@@ -275,6 +270,9 @@ function describe(plan: LanePlan, head: string): string {
     screens: file.endsWith(".html"),
     notes: [
       ...(refusesFirstRound ? ["FOREMAN_E2E_REVIEW=request-changes-once"] : []),
+      ...(plan.gate === "split-failure"
+        ? ["FOREMAN_E2E_REVIEW=split-fail-once"]
+        : []),
       ...(supersedes === undefined
         ? []
         : [`Supersedes #${String(supersedes.pull)}.`]),
@@ -307,25 +305,14 @@ function review(
   const started = pair(
     "pair_review",
     "review",
-    "--repo",
-    REPO,
-    "--pr",
-    String(pull),
-    "--head",
-    head,
-    "--base",
-    base,
-    "--base-ref",
-    "main",
+    ...options({ repo: REPO, pr: String(pull), head, base }),
+    ...options({ "base-ref": "main" }),
     ...followUp,
   );
   const result = pair(
     "pair_wait",
     "wait",
-    "--job",
-    String(started.job_id),
-    "--timeout-ms",
-    "60000",
+    ...options({ job: String(started.job_id), "timeout-ms": "60000" }),
   );
 
   return { ...result, loop_id: started.loop_id };
@@ -359,20 +346,10 @@ export function fetchMain(
   const source = realpathSync(mirror);
   try {
     run(["config", "--file", config, "safe.directory", source]);
+    const flags =
+      "-c protocol.file.allow=always fetch --quiet --no-tags --".split(" ");
     const refspec = "+refs/heads/main:refs/remotes/origin/main";
-    run(
-      [
-        "-c",
-        "protocol.file.allow=always",
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--",
-        source,
-        refspec,
-      ],
-      { GIT_CONFIG_GLOBAL: config },
-    );
+    run([...flags, source, refspec], { GIT_CONFIG_GLOBAL: config });
   } finally {
     rmSync(config, { force: true });
   }
@@ -391,6 +368,12 @@ export const recordCapability = () =>
   captureCapability(REPO, CAPABILITY_FILE).catch((error: unknown) => {
     throw new LaneError("capability", String(error));
   });
+
+/** Waits for the suite, and takes its release away so that the lane can wait for another. */
+async function released(): Promise<void> {
+  while (!existsSync(".foreman-e2e-release")) await delay(200);
+  rmSync(".foreman-e2e-release");
+}
 
 async function handBackPull(
   pull: number,
@@ -417,6 +400,30 @@ function requireApproval({ verdict }: Record<string, unknown>): void {
       "review_rejected",
       "The scripted reviewer did not approve",
     );
+}
+
+/** Waits for the plan's gate, and returns the head whose review can pass. */
+async function passGate(
+  plan: LanePlan,
+  pull: number,
+  revision: { head: string; base: string },
+): Promise<string> {
+  if (plan.gate === undefined) return revision.head;
+  await released();
+  if (plan.gate === "release") return revision.head;
+  try {
+    review(pull, revision);
+  } catch (error) {
+    if (!(error instanceof LaneError && error.code === "pair_wait"))
+      throw error;
+    await released();
+    const note = `${plan.note} after a failed review`;
+    const head = publish(plan, note, revision.head);
+    recordEvidence(plan, pull, head);
+
+    return head;
+  }
+  throw new LaneError("review_rejected", "The split review did not fail");
 }
 
 const CHECK_LOG = ".foreman-e2e-check.log";
@@ -466,6 +473,7 @@ export async function implement(): Promise<boolean> {
   if (plan.after === "hand-back" && supersedes === undefined)
     return handBackPull(pull, { head, base });
 
+  head = await passGate(plan, pull, { head, base });
   let reviewed = review(pull, { head, base });
   if (reviewed.verdict === "request_changes") {
     head = publish(plan, `${plan.note} after review`, head);

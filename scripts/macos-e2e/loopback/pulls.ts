@@ -302,11 +302,9 @@ export class PullRequests {
     const mergeable = "MERGEABLE";
     if (pull.draft) return { mergeable, status: "DRAFT" };
     const runs = checks.latest(pull.headSha);
-    const required = protection.requiredChecks.every((name) => {
-      const named = runs.filter((run) => run.name === name);
-
-      return named.length > 0 && named.every(passes);
-    });
+    const required = protection.requiredChecks.every((name) =>
+      checks.satisfies(pull.headSha, name),
+    );
     if (!required || !this.#isApproved(pull))
       return { mergeable, status: "BLOCKED" };
 

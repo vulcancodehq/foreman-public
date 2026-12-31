@@ -268,6 +268,9 @@ async function gatedCodes(
   return codes;
 }
 
+/** An operation of the relay and its parameters, without the repository and the capability. */
+export type RelayRequest = readonly [op: string, params: object];
+
 /** Names a job and a pull request that do not exist, for refusals that must come first. */
 const unseen = (repo: string): Target => ({
   repo,
@@ -371,6 +374,25 @@ export async function captureCapability(
   return { "live-relay": relay, "live-lane": lane };
 }
 
+const isRequest = (value: unknown): value is RelayRequest =>
+  Array.isArray(value) && value.length === 2 && typeof value[0] === "string";
+
+/** Sends each request to the relay with the capability from stdin, and returns the refusals. */
+async function relayRefusals(requests: string, repo: string): Promise<object> {
+  const capability = await text(process.stdin);
+  const replies: Record<string, string> = {};
+  const parsed: unknown = JSON.parse(requests);
+  for (const [name, request] of Object.entries(parsed ?? {})) {
+    if (!isRequest(request)) throw new Error("The probe names no request");
+    const [op, params] = request;
+    const sent = { capability, repo, ...params };
+    const { code, message } = await rpc("relay/relay.sock", op, sent);
+    replies[name] = `${code} ${message}`;
+  }
+
+  return replies;
+}
+
 async function revokedCodes(
   repo: string,
   capability: string,
@@ -426,6 +448,7 @@ const MODES: Readonly<Record<string, Mode>> = {
   lane: async (repo) => ({
     "lane status": await laneCode(await text(process.stdin), repo),
   }),
+  relay: relayRefusals,
   "not-owned": async (target) =>
     gatedCodes(parseTarget(target), await text(process.stdin)),
   owned: async (target) =>

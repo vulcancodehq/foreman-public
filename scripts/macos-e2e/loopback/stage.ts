@@ -61,6 +61,8 @@ export interface Stage {
   withProviders: <T>(work: () => Promise<T>) => Promise<T>;
   /** Runs `work` while `foremand` has these settings too, then restores its configuration. */
   withForemand: <T>(overrides: Overrides, work: () => Promise<T>) => Promise<T>;
+  /** Runs `work`, which must not ask for `foreman status`, in PR-only mode, then restores it. */
+  withPrOnly: <T>(work: () => Promise<T>) => Promise<T>;
   /** Ends `foremand` with SIGKILL and returns once its successor serves. */
   killForemand: () => Promise<{ before: number; after: number }>;
   /** The newest finished run that `foreman-qad` stored for a head. */

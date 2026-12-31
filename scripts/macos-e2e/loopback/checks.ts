@@ -54,6 +54,7 @@ function patched(run: CheckRun, patch: CheckPatch, now: string): CheckRun {
 export class CheckRuns {
   readonly #runs = new Map<number, CheckRun>();
   readonly #published: CheckRun[] = [];
+  readonly #waived = new Set<string>();
   readonly #sequence: Sequence;
   readonly #emit: (event: RepositoryEvent) => void;
 
@@ -125,6 +126,20 @@ export class CheckRuns {
 
       return true;
     });
+  }
+
+  /** Lets GitHub call a head clean although a required check never ran on it. */
+  waive(sha: string, name: string): void {
+    this.#waived.add(`${sha} ${name}`);
+  }
+
+  /** Whether branch protection accepts the runs of a required check. */
+  satisfies(sha: string, name: string): boolean {
+    const named = this.latest(sha).filter((run) => run.name === name);
+
+    return named.length > 0
+      ? named.every(passes)
+      : this.#waived.has(`${sha} ${name}`);
   }
 
   #announce(action: string, run: CheckRun): void {

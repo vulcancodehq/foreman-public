@@ -22,7 +22,7 @@ import {
   type AutoMerge,
   type Pull,
 } from "./model.ts";
-import type { Stage } from "./stage.ts";
+import type { CliOptions, Stage } from "./stage.ts";
 import { missingDeliveries, type RequiredDelivery } from "./webhooks.ts";
 
 export const armed = (pull: Pull): Promise<AutoMerge> =>
@@ -185,14 +185,12 @@ export async function reviewPull(
 export const rearmReviewed = (
   stage: Pick<Stage, "foreman">,
   { number }: Pick<Pull, "number">,
+  options?: CliOptions,
 ) =>
-  stage.foreman([
-    "rearm",
-    FIXTURE_REPO,
-    "--pr",
-    String(number),
-    "--confirm-unlinked",
-  ]);
+  stage.foreman(
+    ["rearm", FIXTURE_REPO, "--pr", String(number), "--confirm-unlinked"],
+    options,
+  );
 
 export const mergePlan = (
   stage: Stage,

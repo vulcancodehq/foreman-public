@@ -165,25 +165,37 @@ export async function configureBrokerSecrets(keys: string): Promise<void> {
 /** What the loopback suite adds to a service's configuration. The stock suite adds nothing. */
 export type Overrides = Readonly<Record<string, unknown>>;
 
+const RELAY_DIRECTORY = ".config/foreman-relay";
+
+/** Replaces the relay's configuration, also after an interruption. */
+export async function installRelay(
+  { mode, founder }: { mode: Mode; founder: string },
+  overrides: Overrides,
+  execute?: Executor,
+): Promise<void> {
+  const config = {
+    ...peers(mode, founder),
+    broker_user: USERS.broker,
+    gh_bin: "/usr/bin/false",
+    protected_branches: ["main"],
+    ...overrides,
+  };
+  const staged = join(founderPaths().home, "relayd.json");
+  await writePrivateFile(staged, `${JSON.stringify(config, null, 2)}\n`);
+  const own = ["-o", USERS.relay, "-g", "staff", "-m", "0600"];
+  const target = join(homeOf(USERS.relay), RELAY_DIRECTORY, "relayd.json");
+  const args = ["/usr/bin/install", ...own, "--", staged, target];
+  await sudo(args, { ...RESTORING, execute });
+}
+
 export async function configureRelay(
   mode: Mode,
   founder: string,
   overrides: Overrides = {},
 ): Promise<void> {
   const home = homeOf(USERS.relay);
-  const directory = ".config/foreman-relay";
-  await installPrivateDirectory(USERS.relay, home, directory);
-  await installJson(
-    {
-      ...peers(mode, founder),
-      broker_user: USERS.broker,
-      gh_bin: "/usr/bin/false",
-      protected_branches: ["main"],
-      ...overrides,
-    },
-    join(home, directory, "relayd.json"),
-    privateTo(USERS.relay),
-  );
+  await installPrivateDirectory(USERS.relay, home, RELAY_DIRECTORY);
+  await installRelay({ mode, founder }, overrides);
 }
 
 export async function configureReviewerAndQa(

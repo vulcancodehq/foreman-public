@@ -5,6 +5,7 @@ import { rows, type Fields } from "../../packaging/json-fields.ts";
 import { pathExists } from "../lib/absence.ts";
 import { SIDECARS, USERS, homeOf } from "../lib/accounts.ts";
 import {
+  RESTORING,
   WEBHOOK_SECRET,
   configureBroker,
   configureDiagnostics,
@@ -12,6 +13,7 @@ import {
   configureRelay,
   configureReviewerAndQa,
   installProviders,
+  installRelay,
   installRoles,
   removeProviders,
   withRestored,
@@ -26,6 +28,7 @@ import {
   waitForForemand,
 } from "../lib/foreman.ts";
 import { verifyLowPort, type Host } from "../lib/host.ts";
+import { waitForPing } from "../lib/inspect.ts";
 import {
   ROOT_FILE,
   ROOT_PROGRAM,
@@ -163,6 +166,11 @@ async function swapBroker(host: Host): Promise<void> {
   await waitForSidecar(broker, true);
 }
 
+const relayOverrides = (api: string): Overrides => ({
+  api_base_url: api,
+  gh_bin: join(DRIVERS, "relay-gh"),
+});
+
 async function pointSidecarsAt(host: Host, api: string): Promise<void> {
   const { founder, uids } = host;
   await installText(
@@ -170,15 +178,14 @@ async function pointSidecarsAt(host: Host, api: string): Promise<void> {
     join(DRIVERS, "relay-gh"),
     ROOT_PROGRAM,
   );
-  await configureRelay("full", founder, {
-    api_base_url: api,
-    gh_bin: join(DRIVERS, "relay-gh"),
-  });
+  await configureRelay("full", founder, relayOverrides(api));
   await configureReviewerAndQa({ mode: "full", founder }, uids, {
     reviewer: {
       api_base_url: api,
       git_base_url: api,
       backend_command: join(DRIVERS, "scripted-reviewer"),
+      review_mode: "auto",
+      auto_split_risk_floors: false,
     },
     qa: {
       api_base_url: api,
@@ -194,7 +201,7 @@ async function pointSidecarsAt(host: Host, api: string): Promise<void> {
 }
 
 async function configureLoopbackForemand(
-  { uids }: Host,
+  { uids }: Pick<Host, "uids">,
   overrides: Overrides = {},
 ): Promise<void> {
   const { database } = founderPaths();
@@ -212,28 +219,60 @@ async function configureLoopbackForemand(
   });
 }
 
-/**
- * Writes the file first, because an interruption refuses the restart. Declares the webhooks that
- * `foremand` misses while it restarts. A poll finds what they told.
- */
-const reconfigure =
-  (host: Host, { webhooks }: FakeGithub) =>
-  async (overrides: Overrides) => {
-    await configureLoopbackForemand(host, overrides);
-    await webhooks.withhold(async () => {
-      await restartForemand();
-      await waitForForemand(true);
-    });
+const SERVICES = {
+  installRelay,
+  bootOut,
+  restartRelay: () => restartSidecars(["relayd"], true),
+  restartForemand: async ({ disable_auto_merge: prOnly }: Overrides) => {
+    await restartForemand();
+    await (prOnly === true ? waitForPing() : waitForForemand(true));
+  },
+};
+
+/** Changes the settings of running services for `work`, and leaves no service with them. */
+export function temporarySettings(
+  { founder, uids }: Pick<Host, "founder" | "uids">,
+  { origin, webhooks }: Pick<FakeGithub, "origin" | "webhooks">,
+  services = SERVICES,
+): Pick<Stage, "withForemand" | "withPrOnly"> {
+  const applyRelay = async (overrides: Overrides) => {
+    const relay = { ...relayOverrides(origin), ...overrides };
+    await services.installRelay({ mode: "full", founder }, relay);
+    await services.restartRelay();
   };
 
-const withSettings =
-  (apply: ReturnType<typeof reconfigure>): Stage["withForemand"] =>
-  (overrides, work) =>
-    withRestored(async () => {
-      await apply(overrides);
+  /** Declares the webhooks that `foremand` misses while it restarts. A poll finds what they told. */
+  const apply = async (overrides: Overrides) => {
+    await configureLoopbackForemand({ uids }, overrides);
+    await webhooks.withhold(() => services.restartForemand(overrides));
+  };
 
-      return work();
-    }, [() => apply({})]);
+  /** Stops a service that it cannot restart, because an interruption refuses every restart. */
+  const orStop = (service: string, restored: Promise<void>) =>
+    restored.catch(async (error: unknown) => {
+      await services.bootOut(service, RESTORING);
+      throw error;
+    });
+
+  const restoreForemand = () => orStop("foremand", apply({}));
+
+  return {
+    withForemand: (overrides, work) =>
+      withRestored(async () => {
+        await apply(overrides);
+
+        return work();
+      }, [restoreForemand]),
+    // The relay comes first, because `foremand` launches no lane until the relay confirms the mode.
+    withPrOnly: (work) =>
+      withRestored(async () => {
+        await applyRelay({ pr_only: true });
+        await apply({ disable_auto_merge: true });
+
+        return work();
+      }, [restoreForemand, () => orStop("relayd", applyRelay({}))]),
+  };
+}
 
 async function startLoopbackForemand(host: Host, api: string): Promise<void> {
   await configureLoopbackForemand(host);
@@ -349,7 +388,7 @@ const hostStage = (host: Host, github: FakeGithub, headSha: string): Stage => ({
 
       return work();
     }, [() => installRoles(), () => removeProviders()]),
-  withForemand: withSettings(reconfigure(host, github)),
+  ...temporarySettings(host, github),
   killForemand: async () => {
     const pids = await crashForemand();
     await waitForForemand(true);

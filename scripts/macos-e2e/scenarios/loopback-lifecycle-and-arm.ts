@@ -19,7 +19,6 @@ import {
   eventCursor,
   fileIssue,
   lanePull,
-  laneRecord,
   launch,
   noticeOpen,
   planOf,
@@ -34,7 +33,6 @@ import {
   LONG_WAIT_MS,
 } from "../loopback/lane-steps.ts";
 import {
-  armed,
   failParkedCheck,
   finishCi,
   isArmed,
@@ -52,6 +50,7 @@ import {
   checkNativeRoute,
   checkNewConversation,
 } from "./loopback-host-config.ts";
+import * as refusals from "./loopback-merge-refusals.ts";
 import { checkArmedRecords, laneCapability } from "./observability.ts";
 
 const MILESTONE = "v1";
@@ -179,7 +178,7 @@ async function armAndMerge(stage: Stage, check: Check): Promise<void> {
     file: TARGETS.armed,
   });
   const cursor = await eventCursor(stage);
-  const lane = await launch(stage, issue, { after: "review" });
+  const lane = await launch(stage, issue, { after: "review", gate: "release" });
   await withLane(stage, lane, async () => {
     const pull = await lanePull(stage, lane);
     check(
@@ -189,9 +188,11 @@ async function armAndMerge(stage: Stage, check: Check): Promise<void> {
       pull,
     );
     const noticeId = await openNotice(stage, check, pull);
+    await refusals.spoofReview(stage, check, { lane, pull });
     const armed = { issue, lane, pull, cursor, noticeId };
     const capability = await laneCapability(stage, lane);
     await checkParked(stage, check, { ...armed, capability });
+    refusals.checkArmedOnce(stage, check, ["spoof", pull]);
     const secrets = [capability];
     await checkArmedRecords(stage, check, { lane, pull, secrets });
     await finishCi(stage, pull.headSha);
@@ -310,6 +311,8 @@ async function checkOwnership(
       reported: await stage.probe("routed", ["not-owned", target], capability),
       cases: NOT_OWNED_CASES,
     });
+    const refused = ["foreign-branch", pull, capability] as const;
+    await refusals.checkRelayRefusals(stage, check, refused);
   });
   await checkOwn("after the refusals");
 }
@@ -325,8 +328,9 @@ async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
     const pull = await lanePull(stage, lane);
     await setHold(stage, issue, true);
     const verdict = await reviewPull(stage, pull);
-    await finishCi(stage, pull.headSha);
     await passedCheck(stage, pull.headSha, PR_CHECK);
+    await refusals.refuseMissingCheck(stage, check, { issue, pull });
+    await finishCi(stage, pull.headSha);
     const status = await until(
       "the held pull request to be clean",
       async () => {
@@ -356,32 +360,6 @@ async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
         ),
       report,
     );
-  });
-}
-
-async function mergeRouted(stage: Stage, check: Check): Promise<void> {
-  const issue = await fileIssue(stage, {
-    title: "Merge the change of a routed lane",
-    milestone: MILESTONE,
-    file: TARGETS.routed,
-  });
-  const lane = await launch(stage, issue, {
-    after: "review",
-    account: "routed",
-  });
-  await withLane(stage, lane, async () => {
-    const record = await laneRecord(stage, lane);
-    check(
-      "routed: the lane runs on the routed account and its own route",
-      record.account === "routed" && record.route === "e2e-routed",
-      record,
-    );
-    const pull = await lanePull(stage, lane);
-    await armed(pull);
-    await finishCi(stage, pull.headSha);
-    await waitForMain(stage, await merged(pull));
-    await waitForLane(stage, lane, "merged");
-    check("routed: the pull request merged", pull.mergedAt !== null);
   });
 }
 
@@ -415,7 +393,8 @@ export async function lifecycleAndArm(
     await failOverWhileExhausted(stage, check, MILESTONE);
     await repairFailedCheck(stage, check);
   });
+  await refusals.refusePrOnly(stage, check, MILESTONE);
   await mergeAlreadyClean(stage, check);
-  await mergeRouted(stage, check);
+  await refusals.mergeAfterSplitFailure(stage, check, MILESTONE);
   await checkGoalClosed(stage, check);
 }

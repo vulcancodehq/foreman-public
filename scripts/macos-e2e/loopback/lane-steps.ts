@@ -188,7 +188,7 @@ const laneFlags = (
 export async function launch(
   stage: LaneHost,
   issue: FiledIssue,
-  options: Pick<LanePlan, "after" | "requestChanges"> & {
+  options: Pick<LanePlan, "after" | "requestChanges" | "gate"> & {
     account?: LaneAccount;
     /** Without pins, Foreman must choose this account and a route by itself. */
     pinned?: boolean;
@@ -325,6 +325,12 @@ export const waitForLane = (
     },
     { timeoutMs: LONG_WAIT_MS },
   );
+
+/** Lets a lane go on that waits for the suite. */
+export const release = (
+  stage: Pick<Stage, "touch">,
+  { account, workspace }: Pick<LaunchedLane, "account" | "workspace">,
+) => stage.touch(account, `${workspace}/.foreman-e2e-release`);
 
 /** Waits for the pull request that a live lane opens from `branch`. */
 export const lanePull = (

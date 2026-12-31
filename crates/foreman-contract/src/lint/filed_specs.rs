@@ -175,7 +175,9 @@ pub(crate) fn declaration_paths(issue: &Issue) -> Vec<String> {
     let clean = outside_fences(&combined);
     static_regex!(r"`([^`\s]*/[^`\s]*)`")
         .captures_iter(&clean)
-        .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+        .filter_map(|caps| caps.get(1).map(|m| m.as_str()))
+        .filter(|token| !token.starts_with('@'))
+        .map(str::to_owned)
         .collect()
 }
 

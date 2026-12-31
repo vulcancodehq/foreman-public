@@ -1,4 +1,4 @@
-description: Synthetic interacting sibling specs need an issue reference or native ordering; read-only and disjoint symbols do not interact.
+description: Synthetic interacting sibling specs need an issue reference or native ordering; read-only entries, disjoint symbols and scoped package names do not interact.
 config: |
   contract: 2
   areas: [app]
@@ -690,6 +690,36 @@ snapshot:
       body: |
         ## Goal
         Update `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 160
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [161, 162]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 161
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/clock.ts` for `@synthetic/scheduler`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 162
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts` for `@synthetic/scheduler`.
         ## Done when
         - [ ] The isolated scenario passes.
         ## Out of scope

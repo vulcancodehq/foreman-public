@@ -185,7 +185,6 @@ fn a_connected_follower_keeps_the_pane_until_its_successor_is_promoted() {
     let mut abandoned = rig.open(hc);
     rig.hub.abandon(key(hc));
     rig.hub.show_line(&key(hc).id, &LogLine::meta("1"));
-    shows(&mut old, Frame::StateUpdate(state("a")));
     shows(&mut old, Frame::LogLine(LogLine::meta("1")));
     assert!(!matches!(
         foreman_ipc::read_json_frame_sync::<Frame, _>(&mut abandoned, 1 << 20),
@@ -205,7 +204,6 @@ fn a_connected_follower_keeps_the_pane_until_its_successor_is_promoted() {
         }
         rig.hub.promote(key(hc), nonce.to_owned());
         rig.hub.show_line(&key(hc).id, &LogLine::meta(line));
-        shows(&mut old, Frame::StateUpdate(state("a")));
         shows(&mut old, Frame::LogLine(LogLine::meta(line)));
         rig.hub.abandon(key(hc));
     }
@@ -214,7 +212,6 @@ fn a_connected_follower_keeps_the_pane_until_its_successor_is_promoted() {
     greet(&mut new, hc, hc.as_str());
     assert!(matches!(rig.events.recv(), Ok(HubEvent::Ready { .. })));
     rig.hub.show_line(&key(hc).id, &LogLine::meta("4"));
-    shows(&mut old, Frame::StateUpdate(state("a")));
     shows(&mut old, Frame::LogLine(LogLine::meta("4")));
     rig.hub.promote(key(hc), hc.as_str().to_owned());
     assert_eq!(frames(&mut old).next(), None);
@@ -223,6 +220,33 @@ fn a_connected_follower_keeps_the_pane_until_its_successor_is_promoted() {
     shows(&mut new, Frame::LogLine(LogLine::meta("2")));
     drop(new);
     assert!(matches!(rig.events.recv(), Ok(HubEvent::Gone { .. })));
+}
+
+#[test]
+fn a_new_primary_follower_gets_the_state_before_queued_lines() {
+    let hc = BackendKind::Hc;
+    for is_reconnecting in [false, true] {
+        let rig = Rig::new();
+        if is_reconnecting {
+            let mut earlier = rig.connect(hc);
+            rig.hub.show_state(&key(hc), state("a"));
+            let shown = frames(&mut earlier).next();
+            assert_eq!(shown, Some(Frame::StateUpdate(state("a"))));
+            drop(earlier);
+            assert!(matches!(rig.events.recv(), Ok(HubEvent::Gone { .. })));
+            rig.hub.show_line(&key(hc).id, &LogLine::meta("1"));
+        }
+        let mut stream = rig.open(hc);
+        if !is_reconnecting {
+            rig.hub.show_line(&key(hc).id, &LogLine::meta("1"));
+            rig.hub.show_state(&key(hc), state("a"));
+        }
+        greet(&mut stream, hc, hc.as_str());
+        let line = Frame::LogLine(LogLine::meta("1"));
+        for expected in [Frame::StateUpdate(state("a")), line] {
+            assert_eq!(frames(&mut stream).next(), Some(expected));
+        }
+    }
 }
 
 struct Bridge {
@@ -360,9 +384,9 @@ fn a_successor_outlives_the_old_follower_until_the_fleet_has_decided() {
             if is_committed {
                 let line = LogLine::meta("after");
                 bridge.rig.hub.show_line(&key(BackendKind::Hc).id, &line);
-                let shown: Vec<_> = frames(&mut new).take(2).collect();
-                assert!(matches!(shown[0], Frame::StateUpdate(_)));
-                assert_eq!(shown[1], Frame::LogLine(line));
+                let first = frames(&mut new).next();
+                assert!(matches!(first, Some(Frame::StateUpdate(_))));
+                assert_eq!(frames(&mut new).next(), Some(Frame::LogLine(line)));
                 drop(new);
                 recovery = bridge.hub_event(false, &nonce);
             } else {

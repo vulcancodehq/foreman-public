@@ -241,9 +241,6 @@ impl<F: FnMut(HubEvent)> Server<F> {
         for command in commands {
             match command {
                 Command::Open { key, nonce, socket } => {
-                    if let Some(queue) = lock(&self.shared.queues).get_mut(&key) {
-                        queue.is_state_new = true;
-                    }
                     let pane = Pane {
                         nonce,
                         socket: Some(socket),
@@ -256,6 +253,9 @@ impl<F: FnMut(HubEvent)> Server<F> {
                             current.successor.replace(Box::new(pane))
                         }
                         _ => {
+                            if let Some(queue) = lock(&self.shared.queues).get_mut(&key) {
+                                queue.is_state_new = true;
+                            }
                             let earlier = self.panes.insert(key.clone(), pane);
                             earlier.and_then(|pane| pane.successor)
                         }

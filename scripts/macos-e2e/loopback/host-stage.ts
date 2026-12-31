@@ -11,10 +11,20 @@ import {
   configureForemand,
   configureRelay,
   configureReviewerAndQa,
+  installProviders,
+  installRoles,
+  removeProviders,
+  withRestored,
+  type Overrides,
 } from "../lib/configure.ts";
 import { PublicFailure } from "../lib/failure.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
-import { founderRpc, foremanJson, waitForForemand } from "../lib/foreman.ts";
+import {
+  founderRpc,
+  foremanJson,
+  privilegedForeman,
+  waitForForemand,
+} from "../lib/foreman.ts";
 import { verifyLowPort, type Host } from "../lib/host.ts";
 import {
   ROOT_FILE,
@@ -54,6 +64,7 @@ import { fenced } from "../lib/seatbelt.ts";
 import {
   bootOut,
   crashForemand,
+  restartForemand,
   restartSidecars,
   startForemand,
   waitForSidecar,
@@ -182,9 +193,12 @@ async function pointSidecarsAt(host: Host, api: string): Promise<void> {
   await restartSidecars(["relayd", "reviewerd", "qad", "diagd"], true);
 }
 
-async function startLoopbackForemand(host: Host, api: string): Promise<void> {
+async function configureLoopbackForemand(
+  { uids }: Host,
+  overrides: Overrides = {},
+): Promise<void> {
   const { database } = founderPaths();
-  await configureForemand(host.uids, {
+  await configureForemand(uids, {
     db_path: join(dirname(database), "loopback.db"),
     mirrors_root: MIRRORS,
     bases_root: MIRRORS,
@@ -194,7 +208,35 @@ async function startLoopbackForemand(host: Host, api: string): Promise<void> {
       secret: WEBHOOK_SECRET,
       catchup_silence_secs: 8,
     },
+    ...overrides,
   });
+}
+
+/**
+ * Writes the file first, because an interruption refuses the restart. Declares the webhooks that
+ * `foremand` misses while it restarts. A poll finds what they told.
+ */
+const reconfigure =
+  (host: Host, { webhooks }: FakeGithub) =>
+  async (overrides: Overrides) => {
+    await configureLoopbackForemand(host, overrides);
+    await webhooks.withhold(async () => {
+      await restartForemand();
+      await waitForForemand(true);
+    });
+  };
+
+const withSettings =
+  (apply: ReturnType<typeof reconfigure>): Stage["withForemand"] =>
+  (overrides, work) =>
+    withRestored(async () => {
+      await apply(overrides);
+
+      return work();
+    }, [() => apply({})]);
+
+async function startLoopbackForemand(host: Host, api: string): Promise<void> {
+  await configureLoopbackForemand(host);
   const program = join(DRIVERS, "foreman-e2e-foremand");
   await installAgent(program, ["--github-api-base", api]);
   await startForemand();
@@ -256,7 +298,7 @@ async function readQaRun(pull: number, head: string): Promise<Fields> {
   return record;
 }
 
-const hostStage = (github: FakeGithub, headSha: string): Stage => ({
+const hostStage = (host: Host, github: FakeGithub, headSha: string): Stage => ({
   github,
   headSha,
   mirror: join(MIRRORS, "mirrors", `${FIXTURE_REPO}.git`),
@@ -295,6 +337,19 @@ const hostStage = (github: FakeGithub, headSha: string): Stage => ({
     (await sudo(["/usr/bin/stat", "-f", "%Su %Lp %HT", path])).stdout.trim(),
   diagnose: (op, params) =>
     founderRpc(join(RUN_DIR, "diag/diag.sock"), op, params),
+  privileged: async (args) => {
+    const { code, output } = await privilegedForeman(args);
+    if (code !== 0) throw new PublicFailure("A privileged command failed");
+
+    return output;
+  },
+  withProviders: (work) =>
+    withRestored(async () => {
+      await installProviders();
+
+      return work();
+    }, [() => installRoles(), () => removeProviders()]),
+  withForemand: withSettings(reconfigure(host, github)),
   killForemand: async () => {
     const pids = await crashForemand();
     await waitForForemand(true);
@@ -342,7 +397,7 @@ async function openStage(host: Host): Promise<Stage> {
   });
   github.resumeWebhooks();
 
-  return hostStage(github, loopback.headSha);
+  return hostStage(host, github, loopback.headSha);
 }
 
 const stages = new WeakMap<Host, Promise<Stage>>();

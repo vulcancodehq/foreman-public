@@ -13,6 +13,7 @@ import {
 } from "./failure.ts";
 import { FIXTURE_REPO } from "./fixture.ts";
 import { FOREMAN } from "./layout.ts";
+import { PROVIDER_ROUTE } from "./routes.ts";
 import {
   orInterrupted,
   run,
@@ -330,7 +331,7 @@ const RECORDS: Readonly<Record<string, Field>> = {
     skill: optional(oneOf("pair:implement pair:design custom")),
     route: oneOf("primary routed fallback"),
     account: oneOf("primary routed"),
-    provider: optional(oneOf("openrouter")),
+    provider: optional(memberOf(["openrouter", PROVIDER_ROUTE.provider])),
     harness,
     current_lane_state: oneOf(
       "starting running parked_armed resuming exited merged retired",

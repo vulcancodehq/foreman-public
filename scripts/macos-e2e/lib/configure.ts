@@ -8,6 +8,7 @@ import {
 } from "./accounts.ts";
 import { SYSTEM_PATH } from "./environment.ts";
 import { BROKER_APPS, EVIDENCE_REPO, FIXTURE_REPO } from "./fixture.ts";
+import { PublicFailure, publicMessage } from "./failure.ts";
 import {
   ROOT_FILE,
   ROOT_PROGRAM,
@@ -26,6 +27,7 @@ import {
   LANE_SOCKET,
   LIBEXEC,
   NODE,
+  PROVIDERS_FILE,
   REVIEWER_CONFIG,
   ROLES_FILE,
   SHARED,
@@ -33,7 +35,8 @@ import {
   founderPaths,
 } from "./layout.ts";
 import { installNode } from "./node-runtime.ts";
-import { sudo } from "./process.ts";
+import { hasAbandonedCommands, sudo, until, type Executor } from "./process.ts";
+import { PROVIDERS, PROVIDER_CREDENTIAL } from "./routes.ts";
 
 export type Mode = "primary-only" | "full";
 
@@ -96,7 +99,7 @@ export async function configureLane(lane: LaneAccount): Promise<void> {
   await installPrivateDirectory(user, homeOf(user), config);
   await installJson(
     lane === "routed"
-      ? { OPENROUTER_API_KEY: "synthetic-routed" }
+      ? { OPENROUTER_API_KEY: "synthetic-routed", ...PROVIDER_CREDENTIAL }
       : { CLAUDE_CODE_OAUTH_TOKEN: "synthetic-primary" },
     join(homeOf(user), config, "model-env.json"),
     privateTo(user),
@@ -243,8 +246,60 @@ export const ROLES = {
   },
 };
 
-export const installRoles = () =>
-  installJson(ROLES, `/private${ROLES_FILE}`, ROOT_FILE);
+/** Also runs after an interruption, whose teardown leaves only seconds. */
+export const RESTORING = { uninterruptible: true, timeoutMs: 10_000 } as const;
+
+/**
+ * Runs `work`, then every step of `restores`, whatever failed before it, and reports each failure.
+ * An interrupted command can still change the host, so the restoration waits for its end.
+ */
+export async function withRestored<T>(
+  work: () => Promise<T>,
+  restores: readonly (() => Promise<unknown>)[],
+): Promise<T> {
+  const failures: unknown[] = [];
+
+  const attempt = async <R>(step: () => Promise<R>) => {
+    const [outcome] = await Promise.allSettled([Promise.resolve().then(step)]);
+    if (outcome.status === "rejected") failures.push(outcome.reason);
+
+    return outcome;
+  };
+
+  const worked = await attempt(work);
+
+  const isQuiet = () => Promise.resolve(!hasAbandonedCommands());
+
+  const quiet = () => until("abandoned commands to end", isQuiet, RESTORING);
+
+  for (const step of [quiet, ...restores]) await attempt(step);
+  const [first, ...others] = failures;
+  if (others.length > 0)
+    throw new PublicFailure(failures.map(publicMessage).join("; "), {
+      cause: first,
+    });
+  if (worked.status === "fulfilled" && failures.length === 0)
+    return worked.value;
+  throw first;
+}
+
+export async function installRoles(execute?: Executor): Promise<void> {
+  const staged = join(founderPaths().home, "roles.json");
+  await writePrivateFile(staged, `${JSON.stringify(ROLES, null, 2)}\n`);
+  const own = ["-o", "root", "-g", "wheel", "-m", "0644"];
+  const target = `/private${ROLES_FILE}`;
+  const options = { ...RESTORING, execute };
+  await sudo(["/usr/bin/install", ...own, "--", staged, target], options);
+}
+
+export const installProviders = () =>
+  installJson(PROVIDERS, `/private${PROVIDERS_FILE}`, ROOT_FILE);
+
+export const removeProviders = (execute?: Executor) =>
+  sudo(["/bin/rm", "-f", "--", `/private${PROVIDERS_FILE}`], {
+    ...RESTORING,
+    execute,
+  });
 
 export async function configureDiagnostics(
   founder: string,

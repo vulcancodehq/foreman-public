@@ -206,6 +206,8 @@ test("a telemetry export breaks the rule that its defect concerns", () => {
     [{ model: "synthetic/scripted" }, [DOCUMENTED]],
     [{ model: "gpt-6.1-sol" }, [DOCUMENTED]],
     [{ model: "sonnet" }, []],
+    [{ provider: "e2e-provider" }, []],
+    [{ provider: "other-provider" }, [DOCUMENTED]],
     [{ model: "haiku" }, []],
     [{ account: "routed" }, []],
     [{ account: "routed", model: "sonnet" }, [ROUTED]],
@@ -279,17 +281,8 @@ test("each telemetry field accepts only values of its own type", () => {
       const name = `${kind} ${field}`;
       assert.equal(isDocumented(set(null)), !required.has(field), name);
       assert.ok(!isDocumented(set(undefined)), `${name} is missing`);
-      const wrong = [
-        true,
-        -1,
-        1.5,
-        [],
-        {},
-        "",
-        "Some_Word",
-        "a b",
-        "arbitrary",
-      ];
+      const words = ["", "Some_Word", "a b", "arbitrary"];
+      const wrong = [true, -1, 1.5, [], {}, ...words];
       const accepted = wrong.filter((value) => isDocumented(set(value)));
       assert.deepEqual(accepted, field === "dry_run" ? [true] : [], name);
     }

@@ -190,11 +190,19 @@ export async function launch(
   issue: FiledIssue,
   options: Pick<LanePlan, "after" | "requestChanges"> & {
     account?: LaneAccount;
+    /** Without pins, Foreman must choose this account and a route by itself. */
+    pinned?: boolean;
     branch?: string;
     clock?: Clock;
   },
 ): Promise<LaunchedLane> {
-  const { account = "primary", branch, clock, ...rest } = options;
+  const {
+    account = "primary",
+    pinned = true,
+    branch,
+    clock,
+    ...rest
+  } = options;
   const { number, file } = issue;
   const plan: LanePlan = {
     ...rest,
@@ -204,14 +212,12 @@ export async function launch(
     note: `Synthetic lane change for #${String(number)}`,
   };
   await waitForReady(stage, issue);
+  const route = account === "routed" ? ROUTED_ROUTE : "claude";
   const command = [
     "launch",
     FIXTURE_REPO,
     String(number),
-    "--account",
-    account,
-    "--route",
-    account === "routed" ? ROUTED_ROUTE : "claude",
+    ...(pinned ? ["--account", account, "--route", route] : []),
     ...laneFlags(stage, account, plan),
   ];
   const report = await outlastPressure(
@@ -243,6 +249,21 @@ const resume = (
     stage.foreman([...command, ...flags]),
   );
 };
+
+/** Takes an issue whose lane ended out of the goal. */
+export async function dropIssue(
+  stage: Stage,
+  { number }: FiledIssue,
+): Promise<void> {
+  await stage.foreman(["retire", FIXTURE_REPO, String(number), "--founder"]);
+  await stage.github.exclusively(() =>
+    stage.github.product.issues.update(
+      number,
+      { state: "closed", stateReason: "not_planned" },
+      MAINTAINER,
+    ),
+  );
+}
 
 /** Wakes a lane for a conflict. Its new run replaces a pull request on a fresh branch. */
 export async function resumeForConflict(

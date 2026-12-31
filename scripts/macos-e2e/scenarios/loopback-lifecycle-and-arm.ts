@@ -12,9 +12,10 @@ import { until } from "../lib/process.ts";
 import { checkProbes } from "../lib/probes.ts";
 import type { Check } from "../lib/summary.ts";
 import { CI_CHECK, TARGETS, PR_CHECK } from "../loopback/fixture-repository.ts";
-import { MAINTAINER, appActorOf } from "../loopback/identities.ts";
+import { appActorOf } from "../loopback/identities.ts";
 import type { Stage } from "../loopback/stage.ts";
 import {
+  dropIssue,
   eventCursor,
   fileIssue,
   lanePull,
@@ -45,6 +46,12 @@ import {
 } from "../loopback/pull-steps.ts";
 import type { Pull } from "../loopback/model.ts";
 import { passedCheck } from "../loopback/check-evidence.ts";
+import {
+  HOST_SETTINGS,
+  failOverWhileExhausted,
+  checkNativeRoute,
+  checkNewConversation,
+} from "./loopback-host-config.ts";
 import { checkArmedRecords, laneCapability } from "./observability.ts";
 
 const MILESTONE = "v1";
@@ -198,8 +205,9 @@ async function repairFailedCheck(stage: Stage, check: Check): Promise<void> {
     milestone: MILESTONE,
     file: TARGETS.armed,
   });
-  const lane = await launch(stage, issue, { after: "review" });
+  const lane = await launch(stage, issue, { after: "review", pinned: false });
   await withLane(stage, lane, async () => {
+    await checkNativeRoute(stage, check, lane);
     const pull = await lanePull(stage, lane);
     await waitForLane(stage, lane, "parked_armed");
     const { number, headSha: head, baseSha: base } = pull;
@@ -215,6 +223,7 @@ async function repairFailedCheck(stage: Stage, check: Check): Promise<void> {
         report.new_state === "running",
       report,
     );
+    await checkNewConversation(stage, check, lane);
     await waitForLane(stage, lane, "parked_armed");
     const review = await passedCheck(stage, pull.headSha, REVIEW);
     check(
@@ -262,15 +271,7 @@ async function besideIdleLane(
     reported: await stage.settledRevocation(lane.account, presented),
     cases: REVOKED_CASES,
   });
-  const number = String(issue.number);
-  await stage.foreman(["retire", FIXTURE_REPO, number, "--founder"]);
-  await stage.github.exclusively(() =>
-    stage.github.product.issues.update(
-      issue.number,
-      { state: "closed", stateReason: "not_planned" },
-      MAINTAINER,
-    ),
-  );
+  await dropIssue(stage, issue);
 }
 
 /** A lane's capability reaches the pull request and job of its own issue, and no others. */
@@ -410,7 +411,10 @@ export async function lifecycleAndArm(
   check: Check,
 ): Promise<void> {
   await armAndMerge(stage, check);
-  await repairFailedCheck(stage, check);
+  await stage.withForemand(HOST_SETTINGS, async () => {
+    await failOverWhileExhausted(stage, check, MILESTONE);
+    await repairFailedCheck(stage, check);
+  });
   await mergeAlreadyClean(stage, check);
   await mergeRouted(stage, check);
   await checkGoalClosed(stage, check);

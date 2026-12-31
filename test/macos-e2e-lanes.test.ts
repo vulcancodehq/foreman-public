@@ -96,7 +96,7 @@ async function pollDoctor(
 
   const { status, assertions } = await recordScenario(
     "synthetic",
-    (check) => checkDoctor(check, "phase", { execute, clock }),
+    (check) => checkDoctor(check, "phase", { execute, clock }).then(() => {}),
     (message) => messages.push(message),
   );
 

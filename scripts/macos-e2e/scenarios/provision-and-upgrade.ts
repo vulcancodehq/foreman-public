@@ -4,13 +4,25 @@ import { jsonRecord } from "../../distribution/json.ts";
 import { rows, type Fields } from "../../packaging/json-fields.ts";
 import { accountExists } from "../lib/absence.ts";
 import { SIDECARS, USERS } from "../lib/accounts.ts";
-import { IMPLEMENTER, installRoles } from "../lib/configure.ts";
+import {
+  IMPLEMENTER,
+  configureForemand,
+  installRoles,
+  withRestored,
+  type Overrides,
+} from "../lib/configure.ts";
 import { PublicFailure } from "../lib/failure.ts";
 import { readGhCalls, setCorruptChecksums } from "../lib/fake-gh.ts";
 import { CONTRACT_YAML } from "../lib/fixture.ts";
 import { foremanJson, privilegedForeman } from "../lib/foreman.ts";
 import type { Host } from "../lib/host.ts";
-import { checkDoctor, checkLaneTools, inspectInstall } from "../lib/inspect.ts";
+import {
+  acceptsNoVisualQa,
+  checkDoctor,
+  checkLaneTools,
+  inspectInstall,
+  waitForPing,
+} from "../lib/inspect.ts";
 import { writePrivateFile } from "../lib/install.ts";
 import { HELPERS, founderPaths } from "../lib/layout.ts";
 import { installedDigests } from "../lib/programs.ts";
@@ -20,7 +32,7 @@ import {
   type ImplementerEntry,
   type Route,
 } from "../lib/routes.ts";
-import { runningPid, sidecarPids } from "../lib/services.ts";
+import { restartForemand, runningPid, sidecarPids } from "../lib/services.ts";
 import type { Check } from "../lib/summary.ts";
 import {
   checkUpgrade,
@@ -178,6 +190,24 @@ async function forceReinstall(host: Host, check: Check): Promise<void> {
   await checkDoctor(check, phase);
 }
 
+async function runBackendOnly(host: Host, check: Check): Promise<void> {
+  const apply = async (overrides: Overrides) => {
+    await configureForemand(host.uids, overrides);
+    await restartForemand();
+    await waitForPing();
+  };
+
+  await withRestored(async () => {
+    await apply({ disable_visual_qa: true });
+    const report = await checkDoctor(check, "backend-only");
+    check(
+      "backend-only: the doctor accepts that Visual QA is disabled",
+      acceptsNoVisualQa(report),
+      report.checks,
+    );
+  }, [() => apply({})]);
+}
+
 const claude = { ...IMPLEMENTER, harness: "claude" };
 const codex = { model: "gpt-6.1-sol", effort: "medium", harness: "codex" };
 
@@ -221,7 +251,7 @@ async function resolveRoles(check: Check): Promise<void> {
   const file = join(founderPaths().home, "foreman.yml");
   await writePrivateFile(file, CONTRACT_YAML);
   await checkRoutes(check, "roles", { file, entries: [claude] });
-  try {
+  await withRestored(async () => {
     const { code, output } = await privilegedForeman([
       "roles",
       "set",
@@ -237,9 +267,7 @@ async function resolveRoles(check: Check): Promise<void> {
       output,
     );
     await checkRoutes(check, "roles-set", { file, entries: [claude, codex] });
-  } finally {
-    await installRoles();
-  }
+  }, [() => installRoles()]);
   await checkRoutes(check, "roles-restored", { file, entries: [claude] });
 }
 
@@ -254,6 +282,7 @@ export async function provisionAndUpgrade(
   await upgradeToCurrent(host, check);
   await convergeFull(host, check);
   await forceReinstall(host, check);
+  await runBackendOnly(host, check);
   await resolveRoles(check);
   const refused = readGhCalls(host.gh).filter(
     ({ command }) => command === "refused",

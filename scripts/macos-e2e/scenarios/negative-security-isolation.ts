@@ -12,13 +12,20 @@ import {
 } from "../drivers/isolation-probes.ts";
 import type { Fields } from "../../packaging/json-fields.ts";
 import { USERS, homeOf, type LaneAccount } from "../lib/accounts.ts";
+import { RESTORING, withRestored } from "../lib/configure.ts";
 import { recordDiagnostic } from "../lib/failure.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
 import { founderRpc } from "../lib/foreman.ts";
 import { verifyEgressBlocked, type Host } from "../lib/host.ts";
-import { installText, privateTo, writePrivateFile } from "../lib/install.ts";
+import {
+  installPrivateDirectory,
+  installText,
+  privateTo,
+  writePrivateFile,
+} from "../lib/install.ts";
 import {
   BROKER_DIR,
+  FOREMAND,
   LOG_DIR,
   REVIEWER_CONFIG,
   RUN_DIR,
@@ -40,6 +47,11 @@ import {
   takeCapability,
   withLane,
 } from "../lib/repository.ts";
+import {
+  CREDENTIAL_CASES,
+  judgesCredential,
+  laneExecArgs,
+} from "../lib/routes.ts";
 import { launchdState } from "../lib/services.ts";
 import type { Check } from "../lib/summary.ts";
 
@@ -140,6 +152,29 @@ async function checkReadable(check: Check, account: LaneAccount) {
   });
 }
 
+/** Starts a program through `lane-exec` with credential files in a home that no lane uses. */
+async function checkCredentials(check: Check): Promise<void> {
+  const user = USERS.routed;
+  const scratch = "foreman-e2e-credentials";
+  const directory = `${scratch}/.config/foreman-lanes`;
+  const home = join(homeOf(user), scratch);
+  const target = join(homeOf(user), directory, "model-env.json");
+  await withRestored(async () => {
+    await installPrivateDirectory(user, homeOf(user), directory);
+    for (const entry of CREDENTIAL_CASES) {
+      const { name, file, mode = "0600" } = entry;
+      await installText(`{${file}}`, target, { ...privateTo(user), mode });
+      const args = [FOREMAND, ...laneExecArgs(home)];
+      const result = await asUser(user, args, { allowFailure: true });
+      check(
+        `${user}: lane-exec judges ${name}`,
+        judgesCredential(entry, result),
+        result,
+      );
+    }
+  }, [() => asUser(user, ["/bin/rm", "-rf", "--", home], RESTORING)]);
+}
+
 async function checkBoundaries(
   check: Check,
   { account, sibling }: (typeof LANES)[number],
@@ -210,6 +245,7 @@ export async function negativeSecurityIsolation(
   await seedRecords();
   await checkFounderChannels(check);
   await checkSession(check);
+  await checkCredentials(check);
   for (const lane of LANES) {
     const user = USERS[lane.account];
     await checkBoundaries(check, lane);

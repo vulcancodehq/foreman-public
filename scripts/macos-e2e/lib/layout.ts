@@ -17,6 +17,7 @@ export const LANE_SOCKET = `${RUN_DIR}/lane/foremand-lane.sock`;
 export const SHARED = "/Users/Shared/foreman";
 export const DIAGNOSTIC_SOURCE = "/Users/Shared/foreman-e2e";
 export const ROLES_FILE = "/etc/foreman/roles.json";
+export const PROVIDERS_FILE = "/etc/foreman/providers.json";
 export const BROKER_DIR = join(homeOf(USERS.broker), ".config/foreman-broker");
 export const REVIEWER_CONFIG = join(
   homeOf(USERS.reviewer),

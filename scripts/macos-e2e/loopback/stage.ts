@@ -1,12 +1,15 @@
 import type { Fields } from "../../packaging/json-fields.ts";
 import type { RpcReply } from "../drivers/unix-rpc.ts";
 import type { LaneAccount } from "../lib/accounts.ts";
+import type { Overrides } from "../lib/configure.ts";
 import type { FakeGithub } from "./fake-github.ts";
 
 export interface CliOptions {
   /** Returns the JSON output of a command that exits with findings. */
   allowFailure?: boolean;
   timeoutMs?: number;
+  /** Also runs after an interruption, which restoring a setting needs. */
+  uninterruptible?: boolean;
 }
 
 export interface LaneFiles {
@@ -52,6 +55,12 @@ export interface Stage {
   /** The owner, mode and type of a path that the founder cannot read. */
   ownership: (path: string) => Promise<string>;
   diagnose: (op: string, params: object) => Promise<RpcReply>;
+  /** Runs a `foreman` command that needs `sudo`. */
+  privileged: (args: readonly string[]) => Promise<Fields>;
+  /** Defines the synthetic provider for `work`, then removes it and restores the roles file. */
+  withProviders: <T>(work: () => Promise<T>) => Promise<T>;
+  /** Runs `work` while `foremand` has these settings too, then restores its configuration. */
+  withForemand: <T>(overrides: Overrides, work: () => Promise<T>) => Promise<T>;
   /** Ends `foremand` with SIGKILL and returns once its successor serves. */
   killForemand: () => Promise<{ before: number; after: number }>;
   /** The newest finished run that `foreman-qad` stored for a head. */

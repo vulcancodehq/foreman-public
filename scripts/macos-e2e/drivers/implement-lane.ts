@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -188,9 +189,17 @@ function printSecrets(): void {
 
 const git = (...args: string[]) => command("git", ["git", ...args]);
 
+/** Hides the suite's own files from Git, because `foremand` counts them as unfinished work. */
+export function ignoreMarkers(gitDir: string): void {
+  mkdirSync(join(gitDir, "info"), { recursive: true });
+  writeFileSync(`${gitDir}/info/exclude`, "/.foreman-e2e-*\n", { flag: "a" });
+}
+
 /** Makes the workspace sign its commits with a key that exists only there. */
 function configureIdentity(): void {
-  const key = join(git("rev-parse", "--absolute-git-dir"), "foreman-e2e-key");
+  const directory = git("rev-parse", "--absolute-git-dir");
+  ignoreMarkers(directory);
+  const key = join(directory, "foreman-e2e-key");
   if (!existsSync(key))
     command("ssh_keygen", [
       "/usr/bin/ssh-keygen",

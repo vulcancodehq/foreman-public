@@ -23,6 +23,7 @@ import {
   daemonPlist,
   founderPaths,
 } from "./layout.ts";
+import { nullUnlessViolation } from "./schema-guard.ts";
 import {
   asUser,
   run,
@@ -128,6 +129,22 @@ async function inspectHelpers(check: Check, phase: string): Promise<void> {
   );
 }
 
+/** Also works while `foreman status` reports settings that its schema does not know. */
+export const waitForPing = (
+  execute?: Executor,
+  clock?: Clock,
+): Promise<Fields> =>
+  until(
+    "foremand to answer a ping",
+    async (timeoutMs) => {
+      const reply = foremanJson(["ping"], { execute, timeoutMs });
+      const pong = await reply.catch(nullUnlessViolation);
+
+      return typeof pong?.version === "string" && pong;
+    },
+    { clock },
+  );
+
 async function inspectVersions(
   check: Check,
   phase: string,
@@ -215,6 +232,7 @@ const PUBLIC_CHECKS: readonly unknown[] = [
   "sidecar_relay",
   "sidecar_reviewer",
   "tailscale_funnel",
+  "visual_qa",
 ];
 const PUBLIC_STATUSES: readonly unknown[] = ["pass", "warn", "fail", "skip"];
 
@@ -236,7 +254,7 @@ const unmetChecks = (checks: readonly Fields[]): Fields[] =>
       !checks.some((entry) => entry.name === name && entry.status === "pass"),
   ).map((name) => checks.find((entry) => entry.name === name) ?? { name });
 
-interface DoctorReport {
+export interface DoctorReport {
   passed: boolean;
   checks: Fields[];
   findings: Fields[];
@@ -266,6 +284,17 @@ async function runDoctor(
   };
 }
 
+/** Whether a passing report accepts that this host runs without Visual QA and skips its sockets. */
+export function acceptsNoVisualQa({ passed, checks }: DoctorReport): boolean {
+  const statusOf = (wanted: string) =>
+    checks.flatMap(({ name, status }) => (name === wanted ? [status] : []));
+
+  const names = ["visual_qa", "sidecar_qa_lane", "sidecar_qa_founder"];
+  const expected = [["pass"], ["skip"], ["skip"]];
+
+  return passed && isDeepStrictEqual(names.map(statusOf), expected);
+}
+
 /** Critical pressure can starve the Spotlight probe past its timeout, which the doctor reports as a skip. */
 const onlyPressure = ({ checks, findings }: DoctorReport) =>
   findings.length > 0 &&
@@ -288,11 +317,12 @@ function checkWithReason(
   }
 }
 
+/** Checks the last report of the doctor and returns it. */
 export async function checkDoctor(
   check: Check,
   phase: string,
   { execute, clock }: { execute?: Executor; clock?: Clock } = {},
-): Promise<void> {
+): Promise<DoctorReport> {
   let report: DoctorReport = {
     passed: false,
     checks: [],
@@ -350,6 +380,8 @@ export async function checkDoctor(
     detail: { ended, error, unmet: unmet.map(({ name }) => name) },
     reason: describeChecks(unmet),
   });
+
+  return report;
 }
 
 export async function checkLaneTools(

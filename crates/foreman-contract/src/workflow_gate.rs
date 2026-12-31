@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use foreman_protocol::{WorkflowFileGrant, WorkflowTier, is_workflow_grant_path};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 use thiserror::Error;
@@ -18,6 +19,8 @@ const JOB_KEYS: &str = "name needs if permissions runs-on environment concurrenc
     defaults steps timeout-minutes strategy continue-on-error container services uses with secrets";
 const STEP_KEYS: &str =
     "id if name uses run working-directory shell with env continue-on-error timeout-minutes";
+const RESERVED_CHECK_NAMES: &[&str] = &["pair review", "conventional pr title"];
+
 /// Root-owned workflow policy of one repository. `deny` overrides both allowlists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +57,19 @@ pub struct WorkflowCommitInput<'a> {
     pub default_branch: &'a str,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WorkflowPrInput<'a> {
+    /// `false` when pagination was truncated or the file count did not match.
+    pub pr_files_complete: bool,
+    /// Every changed path. Callers must pass both the old and the new path of a renamed file;
+    /// otherwise a workflow that was moved away reads as `NoWorkflowChanges`.
+    pub changed_paths: &'a [&'a str],
+    /// Both sides of each changed workflow path. A rename is one deleted and one added file.
+    pub workflow_diffs: &'a [WorkflowFileDiff<'a>],
+    pub policy: &'a WorkflowHostRepoPolicy,
+    pub default_branch: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowCommitVerdict {
     /// Every file passed; `tier` is the highest tier used.
@@ -63,6 +79,23 @@ pub enum WorkflowCommitVerdict {
     Refused {
         reason: WorkflowRefusal,
     },
+}
+
+/// Only `NoWorkflowChanges` and `Tier1Eligible` permit automated landing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowPrLandingVerdict {
+    NoWorkflowChanges,
+    Tier1Eligible,
+    FounderHold { reason: WorkflowRefusal },
+    Unknown { reason: WorkflowUnknownReason },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WorkflowUnknownReason {
+    #[error("the changed-file list is incomplete")]
+    IncompleteFileList,
+    #[error("the contents of {path:?} are unavailable or ambiguous")]
+    MissingContents { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -80,8 +113,6 @@ pub enum WorkflowClassificationError {
     NotGranted,
     #[error("host policy does not allow this path at the required tier")]
     NotAllowedByHost,
-    #[error("tier 1 publication is not supported yet")]
-    Tier1Unsupported,
     #[error("tier 2 needs a PR-only host")]
     Tier2NeedsPrOnly,
     #[error("the file contents are unavailable")]
@@ -110,6 +141,20 @@ pub enum WorkflowClassificationError {
     ForbiddenTrigger(String),
     #[error("job {0:?} checks out an unsafe ref under pull_request_target")]
     UnsafeCheckout(String),
+    #[error("top-level {0:?} cannot change")]
+    TopLevelChanged(&'static str),
+    #[error("locked job {0:?} was changed or deleted")]
+    LockedJobChanged(String),
+    #[error("job {0:?} is added or changed and holds privileges")]
+    PrivilegedJob(String),
+    #[error("{0:?} widens permissions or drops a restrictive block")]
+    PermissionsWidened(String),
+    #[error("job {0:?} uses a runner that is not allowed")]
+    RunnerNotAllowed(String),
+    #[error("action {0:?} is not allowed or not pinned to a full commit SHA")]
+    UnpinnedAction(String),
+    #[error("job {0:?} may take the name of a required check")]
+    ReservedCheckName(String),
 }
 
 use WorkflowClassificationError as Refusal;
@@ -139,6 +184,44 @@ pub fn classify_workflow_commit(input: &WorkflowCommitInput<'_>) -> WorkflowComm
     )
 }
 
+/// Classifies a whole PR for automated landing. `Unknown` takes precedence over `FounderHold`.
+pub fn classify_workflow_pr(input: &WorkflowPrInput<'_>) -> WorkflowPrLandingVerdict {
+    if !input.pr_files_complete {
+        return WorkflowPrLandingVerdict::Unknown {
+            reason: WorkflowUnknownReason::IncompleteFileList,
+        };
+    }
+    let listed = input.changed_paths.iter().copied();
+    let mut touched: BTreeSet<_> = listed.filter(|path| is_workflow_path(path)).collect();
+    touched.extend(input.workflow_diffs.iter().map(|file| file.path));
+    let mut hold = None;
+    for path in &touched {
+        let mut diffs = input
+            .workflow_diffs
+            .iter()
+            .filter(|file| file.path == *path);
+        let result = match (diffs.next(), diffs.next()) {
+            (Some(file), None) => check_tier1_file(file, input.policy, input.default_branch),
+            _ => Err(Refusal::Unreadable),
+        };
+        let path = (*path).to_owned();
+        match result {
+            Ok(()) => {}
+            Err(Refusal::Unreadable) => {
+                return WorkflowPrLandingVerdict::Unknown {
+                    reason: WorkflowUnknownReason::MissingContents { path },
+                };
+            }
+            Err(error) => hold = hold.or(Some(WorkflowRefusal { path, error })),
+        }
+    }
+    match hold {
+        Some(reason) => WorkflowPrLandingVerdict::FounderHold { reason },
+        None if touched.is_empty() => WorkflowPrLandingVerdict::NoWorkflowChanges,
+        None => WorkflowPrLandingVerdict::Tier1Eligible,
+    }
+}
+
 /// Matches any spelling of `.github/workflows` and anything below it. Also matches `.github`
 /// itself, which appears as a changed file only when a symlink or submodule replaces it.
 pub fn is_workflow_path(path: &str) -> bool {
@@ -163,21 +246,41 @@ fn check_commit_file(
         .find(|grant| grant.path == file.path && is_workflow_grant_path(file.path))
         .ok_or(Refusal::NotGranted)?;
     if grant.tier == WorkflowTier::Tier1SafeCi {
-        return Err(Refusal::Tier1Unsupported);
+        check_tier1_file(file, input.policy, input.default_branch)?;
+        return Ok(grant.tier);
     }
     if !input.pr_only {
         return Err(Refusal::Tier2NeedsPrOnly);
     }
-    check_host_path(file.path, input.policy)?;
+    check_host_path(file.path, input.policy, grant.tier)?;
     let (base, head) = contents(file)?;
     let base = Workflow::parse(base).ok();
     Workflow::parse(head)?.check_triggers(base.as_ref(), input.default_branch)?;
     Ok(grant.tier)
 }
 
-fn check_host_path(path: &str, policy: &WorkflowHostRepoPolicy) -> Result<(), Refusal> {
+fn check_tier1_file(
+    file: &WorkflowFileDiff<'_>,
+    policy: &WorkflowHostRepoPolicy,
+    default_branch: &str,
+) -> Result<(), Refusal> {
+    let (base, head) = contents(file)?;
+    check_host_path(file.path, policy, WorkflowTier::Tier1SafeCi)?;
+    let (base, head) = (Workflow::parse(base)?, Workflow::parse(head)?);
+    base.check_triggers(Some(&base), default_branch)?;
+    head.check_triggers(Some(&base), default_branch)?;
+    check_tier1(&base, &head, &policy.allowed_hosted_runners)
+}
+
+fn check_host_path(
+    path: &str,
+    policy: &WorkflowHostRepoPolicy,
+    tier: WorkflowTier,
+) -> Result<(), Refusal> {
     let mut denied = policy.deny.iter();
-    let mut allowed = policy.allow_tier1.iter().chain(&policy.allow_tier2);
+    let tier2 = policy.allow_tier2.iter();
+    let tier2 = tier2.filter(|_| tier == WorkflowTier::Tier2PrOnly);
+    let mut allowed = policy.allow_tier1.iter().chain(tier2);
     if denied.any(|entry| entry.eq_ignore_ascii_case(path)) || !allowed.any(|entry| entry == path) {
         return Err(Refusal::NotAllowedByHost);
     }
@@ -262,6 +365,12 @@ impl Workflow {
             }
         }
         Ok(())
+    }
+
+    fn locks_every_job(&self) -> bool {
+        let mut settings = self.root.iter().filter(|(key, _)| *key != "jobs");
+        self.root.get("permissions").is_some_and(grants_write)
+            || settings.any(|(_, value)| mentions_secrets(value))
     }
 }
 
@@ -416,4 +525,219 @@ fn contains_expression(value: &Value) -> bool {
             .any(|(key, value)| contains_expression(key) || contains_expression(value)),
         _ => false,
     }
+}
+
+fn mentions(value: &Value, word: &Regex) -> bool {
+    match value {
+        Value::String(text) => static_regex!(r"(?s)\$\{\{(?:((?:'[^']*'|[^'])*?)\}\}|.*)")
+            .captures_iter(text)
+            .any(|found| match found.get(1) {
+                Some(expression) => mentions_unquoted(expression.as_str(), word),
+                None => word.is_match(&found[0]),
+            }),
+        Value::Sequence(items) => items.iter().any(|item| mentions(item, word)),
+        Value::Mapping(map) => map.iter().any(|(key, value)| {
+            let condition = value.as_str().filter(|_| key.as_str() == Some("if"));
+            condition.is_some_and(|text| mentions_unquoted(text, word))
+                || mentions(key, word)
+                || mentions(value, word)
+        }),
+        _ => false,
+    }
+}
+
+fn mentions_unquoted(expression: &str, word: &Regex) -> bool {
+    if expression.matches('\'').count() % 2 == 1 {
+        return word.is_match(expression);
+    }
+    let unquoted = static_regex!(r"'[^']*'").replace_all(expression, "''");
+    word.is_match(&unquoted)
+}
+
+fn mentions_secrets(value: &Value) -> bool {
+    mentions(value, static_regex!(r"(?i)\bsecrets\b"))
+}
+
+fn mentions_needs(value: &Value) -> bool {
+    mentions(value, static_regex!(r"(?i)\bneeds\b"))
+}
+
+fn mentions_matrix(value: &Value) -> bool {
+    mentions(value, static_regex!(r"(?i)\b(?:matrix|strategy)\b"))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Access {
+    None,
+    Read,
+    Write,
+}
+
+fn access(permissions: &Value, scope: &str) -> Access {
+    let level = match permissions.as_mapping().map(|scopes| scopes.get(scope)) {
+        Some(None) => return Access::None,
+        Some(Some(level)) => level,
+        None => permissions,
+    };
+    match level.as_str() {
+        Some("none") => Access::None,
+        Some("read" | "read-all") => Access::Read,
+        _ => Access::Write,
+    }
+}
+
+fn scopes(permissions: &Value) -> impl Iterator<Item = &str> {
+    let listed = permissions.as_mapping().into_iter().flat_map(Mapping::keys);
+    listed.filter_map(Value::as_str).chain([""])
+}
+
+fn grants_write(permissions: &Value) -> bool {
+    scopes(permissions).any(|scope| access(permissions, scope) == Access::Write)
+}
+
+fn permissions_kept(base: Option<&Value>, head: Option<&Value>) -> bool {
+    match (base, head) {
+        (Some(base), Some(head)) => scopes(base)
+            .chain(scopes(head))
+            .all(|scope| access(head, scope) <= access(base, scope)),
+        (Some(_), None) => false,
+        (None, head) => !head.is_some_and(grants_write),
+    }
+}
+
+fn is_locked(job: &Mapping) -> bool {
+    job.contains_key("environment")
+        || job.contains_key("secrets")
+        || job.get("permissions").is_some_and(grants_write)
+        || mentions_secrets(&Value::Mapping(job.clone()))
+}
+
+fn check_tier1(base: &Workflow, head: &Workflow, runners: &[String]) -> Result<(), Refusal> {
+    let all_locked = base.locks_every_job() || head.locks_every_job();
+    let locked = |job: &Mapping| all_locked || is_locked(job);
+    let any_locked = base.jobs.values().chain(head.jobs.values()).any(locked);
+    for key in TOP_LEVEL_KEYS
+        .split_whitespace()
+        .filter(|key| *key != "jobs")
+    {
+        if (any_locked || key == "on") && base.root.get(key) != head.root.get(key) {
+            return Err(Refusal::TopLevelChanged(key));
+        }
+    }
+    if !permissions_kept(base.root.get("permissions"), head.root.get("permissions")) {
+        return Err(Refusal::PermissionsWidened("workflow".to_owned()));
+    }
+    for (id, job) in &base.jobs {
+        if locked(job) && head.jobs.get(id) != Some(job) {
+            return Err(Refusal::LockedJobChanged(id.clone()));
+        }
+    }
+    for (id, job) in &head.jobs {
+        let before = base.jobs.get(id);
+        check_check_name(id, job, before)?;
+        if before != Some(job) {
+            if locked(job) {
+                return Err(Refusal::PrivilegedJob(id.clone()));
+            }
+            check_job_permissions(id, (base, before), (head, job))?;
+            check_actions(job, before)?;
+        }
+        check_runner(id, job, base, runners)?;
+    }
+    Ok(())
+}
+
+fn check_check_name(id: &str, job: &Mapping, before: Option<&Mapping>) -> Result<(), Refusal> {
+    let reserved = |name: &str| RESERVED_CHECK_NAMES.contains(&name.trim().to_lowercase().as_str());
+    let name = job.get("name");
+    let computed_and_changed = name.is_some_and(contains_expression)
+        && before.is_none_or(|before| {
+            before.get("name") != name
+                || name.is_some_and(mentions_matrix)
+                    && before.get("strategy") != job.get("strategy")
+        });
+    if reserved(id) || name.and_then(Value::as_str).is_some_and(reserved) || computed_and_changed {
+        return Err(Refusal::ReservedCheckName(id.to_owned()));
+    }
+    Ok(())
+}
+
+fn check_job_permissions(
+    id: &str,
+    (base, before): (&Workflow, Option<&Mapping>),
+    (head, job): (&Workflow, &Mapping),
+) -> Result<(), Refusal> {
+    let own = job.get("permissions");
+    let kept = match before {
+        Some(before) => {
+            let dropped = before.contains_key("permissions") && own.is_none();
+            let limit = before
+                .get("permissions")
+                .or_else(|| base.root.get("permissions"));
+            !dropped && permissions_kept(limit, own.or_else(|| head.root.get("permissions")))
+        }
+        None => own.is_some() || head.root.get("permissions").is_some(),
+    };
+    if !kept {
+        return Err(Refusal::PermissionsWidened(id.to_owned()));
+    }
+    Ok(())
+}
+
+fn check_actions(job: &Mapping, before: Option<&Mapping>) -> Result<(), Refusal> {
+    let pinned = static_regex!(r"^[\w-]+/[\w.-]+(?:/[\w.-]+)*@[0-9a-fA-F]{40}$");
+    let mut known: Vec<_> = before
+        .into_iter()
+        .flat_map(steps)
+        .filter_map(|step| step.get("uses"))
+        .collect();
+    for action in steps(job).filter_map(|step| step.get("uses")) {
+        let name = action.as_str().unwrap_or("");
+        if let Some(index) = known.iter().position(|known| *known == action) {
+            known.swap_remove(index);
+        } else if !pinned.is_match(name) || name.contains("..") {
+            return Err(Refusal::UnpinnedAction(name.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn check_runner(
+    id: &str,
+    job: &Mapping,
+    base: &Workflow,
+    runners: &[String],
+) -> Result<(), Refusal> {
+    let before = base.jobs.get(id);
+    let same = |key: &str| before.is_some_and(|before| before.get(key) == job.get(key));
+    let allowed = match (job.get("runs-on"), job.get("uses")) {
+        (None, Some(_)) => ["uses", "with", "strategy"].into_iter().all(same),
+        (Some(runner), None) => {
+            let labels = match runner {
+                Value::Sequence(labels) => labels.as_slice(),
+                label => std::slice::from_ref(label),
+            };
+            let literals_allowed = labels.iter().all(|label| {
+                contains_expression(label)
+                    || label
+                        .as_str()
+                        .is_some_and(|label| runners.iter().any(|allowed| allowed == label))
+            });
+            let known_expression = if mentions_matrix(runner) {
+                let strategy = job.get("strategy");
+                same("runs-on") && same("strategy") && !strategy.is_some_and(mentions_needs)
+            } else {
+                let mut jobs = base.jobs.values();
+                jobs.any(|before| before.get("runs-on") == Some(runner))
+            };
+            !labels.is_empty()
+                && literals_allowed
+                && (!contains_expression(runner) || (known_expression && !mentions_needs(runner)))
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(Refusal::RunnerNotAllowed(id.to_owned()));
+    }
+    Ok(())
 }

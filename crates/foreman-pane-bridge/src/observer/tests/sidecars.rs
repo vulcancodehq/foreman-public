@@ -1,7 +1,7 @@
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
 
 use super::*;
-use crate::model::{ReviewState, SidecarRow, SidecarStatus, SidecarTranscript};
+use crate::model::{OscApp, ReviewState, SidecarRow, SidecarStatus, SidecarTranscript};
 
 const EVERY: i64 = 12_000;
 
@@ -211,6 +211,29 @@ fn every_job_state_has_an_honest_label() {
     ] {
         let entry = SidecarEntry::new(row);
         assert_eq!((entry.state(), entry.message().as_str()), (state, message));
+    }
+}
+
+#[test]
+fn a_job_shows_the_app_that_its_summary_names() {
+    let agy = Some(ExportHarness::Agy);
+    for (harness, model, app) in [
+        (None, None, OscApp::Foreman),
+        (agy, Some("gemini-3-pro"), OscApp::Antigravity),
+        (agy, Some("deepseek/v4"), OscApp::Deepseek),
+    ] {
+        for row in [
+            review(1, ReviewState::Running),
+            qa(1, AssessmentStatus::Running),
+        ] {
+            let model = model.map(str::to_owned);
+            let row = SidecarRow {
+                harness,
+                model,
+                ..row
+            };
+            assert_eq!(SidecarEntry::new(row).view().app, app);
+        }
     }
 }
 

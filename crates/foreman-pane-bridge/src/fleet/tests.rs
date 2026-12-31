@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{AgentState, canonical_id};
+use crate::model::{AgentState, OscApp, canonical_id};
 
 const OWNER: &str = "00000000000000aa";
 const HERDR: [BackendKind; 1] = [BackendKind::Herdr];
@@ -11,6 +11,7 @@ fn view(state: AgentState, live: bool) -> AgentView {
         repo: "acme/app".to_owned(),
         slug: "fm-app-1-3f2504".to_owned(),
         role: AgentRole::Lane,
+        app: OscApp::Foreman,
         title: "app#1".to_owned(),
         state,
         kind: None,
@@ -136,6 +137,19 @@ fn herdr_reports_only_after_the_follower_is_ready_and_renews_the_metadata() {
     assert!(jobs(&rig.done(HERDR[0], Outcome::Failed)).is_empty());
     rig.now += 2_000;
     assert_eq!(reports_metadata(&rig.step()), Some(true));
+}
+
+#[test]
+fn another_app_refreshes_a_connected_pane_in_place() {
+    let mut rig = Rig::new(&[BackendKind::Hc], PaneRecords::new());
+    rig.show(view(AgentState::Working, true));
+    rig.connect(BackendKind::Hc);
+    let changed = AgentView {
+        app: OscApp::Deepseek,
+        ..view(AgentState::Working, true)
+    };
+    let present = Action::Present(key(BackendKind::Hc), StateUpdate::from(&changed));
+    assert_eq!(rig.show(changed), [present]);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::backend::Target;
 use crate::fleet::{Action, Fleet, Job, Outcome};
-use crate::model::{AgentRole, AgentState, AgentView, canonical_id};
+use crate::model::{AgentRole, AgentState, AgentView, OscApp, canonical_id};
 use crate::wire::StateUpdate;
 
 struct Rig {
@@ -29,6 +29,7 @@ fn key(backend: BackendKind) -> PaneKey {
 
 fn state(message: &str) -> StateUpdate {
     StateUpdate {
+        app: OscApp::Foreman,
         state: AgentState::Working,
         kind: None,
         title: String::new(),
@@ -266,6 +267,7 @@ impl Bridge {
             repo: "acme/app".to_owned(),
             slug: "a".to_owned(),
             role: AgentRole::Lane,
+            app: OscApp::Foreman,
             title: String::new(),
             state: AgentState::Working,
             kind: None,

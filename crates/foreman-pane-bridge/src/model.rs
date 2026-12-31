@@ -31,6 +31,71 @@ impl AgentRole {
     }
 }
 
+/// The program whose logo `hc` shows for a pane. The closed set keeps a status frame bounded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OscApp {
+    Claude,
+    Codex,
+    Antigravity,
+    Deepseek,
+    #[default]
+    Foreman,
+}
+
+impl OscApp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Deepseek => "deepseek",
+            Self::Foreman => "foreman",
+        }
+    }
+
+    /// A DeepSeek model wins over the harness that runs it, and a known harness over the route.
+    pub fn resolve(
+        model: Option<&str>,
+        harness: Option<ExportHarness>,
+        route: Option<&str>,
+    ) -> Self {
+        if model.is_some_and(is_deepseek) {
+            return Self::Deepseek;
+        }
+        harness
+            .and_then(Self::of_harness)
+            .or_else(|| route.and_then(Self::of_route))
+            .unwrap_or_default()
+    }
+
+    const fn of_harness(harness: ExportHarness) -> Option<Self> {
+        match harness {
+            ExportHarness::Claude => Some(Self::Claude),
+            ExportHarness::Codex => Some(Self::Codex),
+            ExportHarness::Agy => Some(Self::Antigravity),
+            ExportHarness::Explicit | ExportHarness::Unknown => None,
+        }
+    }
+
+    fn of_route(route: &str) -> Option<Self> {
+        match route.to_ascii_lowercase().as_str() {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "agy" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+}
+
+fn is_deepseek(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let mut segments = model.rsplit('/');
+    let name = segments.next();
+    name.is_some_and(|name| name.starts_with("deepseek"))
+        || segments.any(|provider| provider == "deepseek")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
@@ -167,6 +232,7 @@ pub struct AgentView {
     pub repo: String,
     pub slug: String,
     pub role: AgentRole,
+    pub app: OscApp,
     pub title: String,
     pub state: AgentState,
     pub kind: Option<BlockedKind>,

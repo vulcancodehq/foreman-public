@@ -4,8 +4,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::model::{AgentState, BlockedKind};
+use crate::model::AgentState;
 use crate::text::{clean, cut};
+use crate::wire::StateUpdate;
 
 pub const MAX_FRAME_BYTES: usize = 512;
 pub const MAX_TITLE_BYTES: usize = 80;
@@ -13,7 +14,6 @@ pub const MAX_MESSAGE_BYTES: usize = 140;
 
 const START: &str = "\x1b]7501;";
 const END: &str = "\x1b\\";
-const APP: &str = "foreman";
 
 /// Removes the status. `hc` ignores a bare `clear`.
 pub fn clear() -> String {
@@ -21,24 +21,19 @@ pub fn clear() -> String {
 }
 
 /// Encodes a status in at most [`MAX_FRAME_BYTES`]. The message gives way before the title.
-pub fn status(
-    state: AgentState,
-    kind: Option<BlockedKind>,
-    title: &str,
-    message: &str,
-    progress: Option<u8>,
-) -> String {
-    let mut head = format!("{START}state={}:app={APP}", state.as_str());
-    if let Some(kind) = kind.filter(|_| state == AgentState::Blocked) {
+pub fn status(update: &StateUpdate) -> String {
+    let (state, app) = (update.state.as_str(), update.app.as_str());
+    let mut head = format!("{START}state={state}:app={app}");
+    if let Some(kind) = update.kind.filter(|_| update.state == AgentState::Blocked) {
         head.push_str(&format!(":kind={}", kind.as_str()));
     }
-    if let Some(progress) = progress {
+    if let Some(progress) = update.progress {
         head.push_str(&format!(":progress={}", progress.min(100)));
     }
     let mut room = MAX_FRAME_BYTES - head.len() - END.len();
-    let title = field(":title=", &clean(title, MAX_TITLE_BYTES), room);
+    let title = field(":title=", &clean(&update.title, MAX_TITLE_BYTES), room);
     room -= title.len();
-    let message = field(":msg=", &clean(message, MAX_MESSAGE_BYTES), room);
+    let message = field(":msg=", &clean(&update.message, MAX_MESSAGE_BYTES), room);
     format!("{head}{title}{message}{END}")
 }
 
@@ -55,6 +50,18 @@ fn field(name: &str, text: &str, room: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{BlockedKind, OscApp};
+
+    fn update(app: OscApp, state: AgentState, title: &str, message: &str) -> StateUpdate {
+        StateUpdate {
+            app,
+            state,
+            kind: None,
+            title: title.to_owned(),
+            message: message.to_owned(),
+            progress: None,
+        }
+    }
 
     fn decoded(frame: &str, name: &str) -> Option<String> {
         let body = frame.strip_prefix(START)?.strip_suffix(END)?;
@@ -66,24 +73,39 @@ mod tests {
     fn frames_follow_the_wire_format() {
         assert_eq!(clear(), "\x1b]7501;state=clear\x1b\\");
         assert_eq!(
-            status(AgentState::Working, None, "T", "hi", Some(0)),
-            "\x1b]7501;state=working:app=foreman:progress=0:title=VA==:msg=aGk=\x1b\\"
+            status(&StateUpdate {
+                progress: Some(0),
+                ..update(OscApp::Claude, AgentState::Working, "T", "hi")
+            }),
+            "\x1b]7501;state=working:app=claude:progress=0:title=VA==:msg=aGk=\x1b\\"
         );
         let question = Some(BlockedKind::Question);
         assert_eq!(
-            status(AgentState::Blocked, question, "", "", None),
-            "\x1b]7501;state=blocked:app=foreman:kind=question\x1b\\"
+            status(&StateUpdate {
+                kind: question,
+                ..update(OscApp::Codex, AgentState::Blocked, "", "")
+            }),
+            "\x1b]7501;state=blocked:app=codex:kind=question\x1b\\"
         );
         assert_eq!(
-            status(AgentState::Done, question, "", "", Some(200)),
-            "\x1b]7501;state=done:app=foreman:progress=100\x1b\\"
+            status(&StateUpdate {
+                kind: question,
+                progress: Some(200),
+                ..update(OscApp::Antigravity, AgentState::Done, "", "")
+            }),
+            "\x1b]7501;state=done:app=antigravity:progress=100\x1b\\"
         );
     }
 
     #[test]
     fn controls_are_inert_before_the_encoding_hides_them() {
         let attack = "x\x1b]52;c;QQ==\x07\u{9b}\u{7f}\u{202e}\x1b]7577;y\x1b\\";
-        let frame = status(AgentState::Working, None, attack, attack, None);
+        let frame = status(&update(
+            OscApp::Foreman,
+            AgentState::Working,
+            attack,
+            attack,
+        ));
         for name in ["title=", "msg="] {
             let text = decoded(&frame, name).unwrap();
             assert!(!text.contains(char::is_control), "{text:?}");
@@ -97,7 +119,11 @@ mod tests {
         for text in ["é", "a", "🦀", "\x1b"] {
             let long = text.repeat(400);
             let question = Some(BlockedKind::Permission);
-            let frame = status(AgentState::Blocked, question, &long, &long, Some(100));
+            let frame = status(&StateUpdate {
+                kind: question,
+                progress: Some(100),
+                ..update(OscApp::Antigravity, AgentState::Blocked, &long, &long)
+            });
             assert!(frame.len() <= MAX_FRAME_BYTES, "{}", frame.len());
             let title = decoded(&frame, "title=").unwrap();
             let message = decoded(&frame, "msg=").unwrap();

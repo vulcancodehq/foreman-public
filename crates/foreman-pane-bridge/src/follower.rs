@@ -38,13 +38,7 @@ impl<W: Write> Screen<W> {
     fn show(&mut self, frame: &Frame) -> io::Result<()> {
         let bytes = match (frame, self.backend) {
             (Frame::LogLine(line), _) => printed(line),
-            (Frame::StateUpdate(update), BackendKind::Hc) => osc::status(
-                update.state,
-                update.kind,
-                &update.title,
-                &update.message,
-                update.progress,
-            ),
+            (Frame::StateUpdate(update), BackendKind::Hc) => osc::status(update),
             (Frame::Clear | Frame::Shutdown, BackendKind::Hc) => osc::clear(),
             (_, BackendKind::Herdr) => return Ok(()),
         };
@@ -157,7 +151,7 @@ fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AgentState, LogStream};
+    use crate::model::{AgentState, LogStream, OscApp};
     use crate::wire::StateUpdate;
 
     fn shown(backend: BackendKind, frames: &[Frame]) -> String {
@@ -175,6 +169,7 @@ mod tests {
         let frames = [
             line(LogStream::Stdout, "a\x1b]7501;state=error\x07\r\nb"),
             Frame::StateUpdate(StateUpdate {
+                app: OscApp::Deepseek,
                 state: AgentState::Working,
                 kind: None,
                 title: String::new(),
@@ -189,7 +184,7 @@ mod tests {
             "\x1b[31m! \u{fffd}52;c;QQ==\x1b[0m\n",
         ];
         assert_eq!(shown(BackendKind::Herdr, &frames), lines.concat());
-        let status = "\x1b]7501;state=working:app=foreman\x1b\\";
+        let status = "\x1b]7501;state=working:app=deepseek\x1b\\";
         let clear = "\x1b]7501;state=clear\x1b\\";
         assert_eq!(
             shown(BackendKind::Hc, &frames),

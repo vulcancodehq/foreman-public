@@ -316,6 +316,21 @@ The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the 
 - Lines are free of terminal controls and cut to 4 KiB; only the bridge adds colors. A slow pane loses old lines and says how many.
 - `herdr` has no `done` or `error` state. These show as `idle` with `done:` and as `blocked` with `ERROR:`.
 
+In `hc`, a pane reports which logo Herdr Desktop shows for it: `claude`, `codex`, `antigravity`, `deepseek` or, if none of these is known, `foreman`. A DeepSeek model decides first, then the harness, then a native route (`claude`, `codex` or `agy`). The logo changes in place when a resume or another route changes the agent. `herdr` panes report only their role.
+
+- A lane on a custom route shows `foreman` until the bridge reads the start of its current generation in the lane log. On an unattended host this is best effort: `vps-observe` follows one lane log at a time, and the host policy can disable transcripts. Native routes do not need the log.
+- A review or an assessment needs a known harness or a DeepSeek model in its summary.
+
+Herdr Desktop has no DeepSeek logo of its own. To add one, save an SVG as `~/.config/herdr-app/foreman-icons/deepseek.svg` and merge this entry into `~/.config/herdr-app/programs.json`. The icon path is relative to `~/.config/herdr-app`, and Herdr Desktop applies the edit at once. The bridge never writes there:
+
+```json
+{
+  "programs": {
+    "deepseek": { "name": "DeepSeek", "icon": "foreman-icons/deepseek.svg" }
+  }
+}
+```
+
 Herdr Desktop hides an `hc` terminal that has neither a space nor a parent in one. The bridge therefore nests the pane of a lane, designer, review or assessment under the first of these that is live:
 
 1. The terminal given with `--parent`. If it is gone, no pane is created.

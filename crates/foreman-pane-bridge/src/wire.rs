@@ -4,7 +4,7 @@ use foreman_ipc::{IpcError, read_json_frame_sync, write_json_frame_sync};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AgentId, AgentState, AgentView, BlockedKind, LogLine};
+use crate::model::{AgentId, AgentState, AgentView, BlockedKind, LogLine, OscApp};
 
 const HEADER_BYTES: usize = 4;
 const MAX_FRAME_BYTES: usize = 64 * 1024;
@@ -19,6 +19,8 @@ pub struct Hello {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateUpdate {
+    #[serde(default)]
+    pub app: OscApp,
     pub state: AgentState,
     pub kind: Option<BlockedKind>,
     pub title: String,
@@ -29,6 +31,7 @@ pub struct StateUpdate {
 impl From<&AgentView> for StateUpdate {
     fn from(view: &AgentView) -> Self {
         Self {
+            app: view.app,
             state: view.state,
             kind: view.kind,
             title: view.title.clone(),
@@ -104,5 +107,28 @@ mod tests {
         let mut decoder = Decoder::default();
         decoder.push(&u32::MAX.to_be_bytes());
         assert!(decoder.take::<Frame>().is_err());
+    }
+
+    #[test]
+    fn a_state_update_without_an_app_shows_foreman() {
+        let update = StateUpdate {
+            app: OscApp::Deepseek,
+            state: AgentState::Working,
+            kind: None,
+            title: "t".to_owned(),
+            message: "m".to_owned(),
+            progress: None,
+        };
+        let mut frame = serde_json::to_value(Frame::StateUpdate(update.clone())).unwrap();
+        assert_eq!(frame["app"], "deepseek");
+        frame.as_object_mut().unwrap().remove("app");
+        let older = StateUpdate {
+            app: OscApp::Foreman,
+            ..update
+        };
+        assert_eq!(
+            serde_json::from_value::<Frame>(frame).unwrap(),
+            Frame::StateUpdate(older)
+        );
     }
 }

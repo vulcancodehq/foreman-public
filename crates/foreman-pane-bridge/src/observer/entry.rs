@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{
-    AgentId, AgentRole, AgentState, AgentView, BlockedKind, LaneRow, ObserverEvent, WarningKind,
-    lane_slug,
+    AgentId, AgentRole, AgentState, AgentView, BlockedKind, LaneRow, ObserverEvent, OscApp,
+    WarningKind, lane_slug,
 };
 use crate::text::{clean, code};
 
@@ -359,6 +359,7 @@ impl Entry {
             } else {
                 AgentRole::Lane
             },
+            app: OscApp::resolve(self.model.as_deref(), self.harness, self.route.as_deref()),
             title: clean(
                 &format!(
                     "{name}#{}{attempt}{}",

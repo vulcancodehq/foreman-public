@@ -49,7 +49,13 @@ fn one_reader_feeds_both_multiplexers() {
     let mut host = Host::new();
     let long = format!("{}\u{1b}]7501;state=error\u{7}", "é".repeat(20_000));
     let record = |seq: u32, text: &str| json!({"v": 1, "gen": 1, "seq": seq, "ts_ms": 1, "stream": "stdout", "text": text});
-    let log = format!("{}\n{}\n", record(1, &long), record(2, "\u{1b}[2Jlast"));
+    let start = json!({"v": 1, "gen": 1, "seq": 1, "ts_ms": 1, "stream": "meta",
+        "event": "generation_start", "harness": "claude", "model": "deepseek/deepseek-v4.1"});
+    let log = format!(
+        "{start}\n{}\n{}\n",
+        record(2, &long),
+        record(3, "\u{1b}[2Jlast")
+    );
     host.write("log.jsonl", &log);
     let (bridge, mut calls) = show_lane(&mut host);
     let shown = format!("{}\n", "é".repeat(2048));
@@ -63,7 +69,7 @@ fn one_reader_feeds_both_multiplexers() {
     host.snapshot(11, &json!([]));
     send(&mut feed, &asks_founder(11));
     let status = host.hc.until("kind=question");
-    assert!(status.contains("\u{1b}]7501;state=blocked:app=foreman:"));
+    assert!(status.contains("\u{1b}]7501;state=blocked:app=deepseek:"));
     calls.extend(host.calls.call("herdr pane report-agent"));
     let report = calls.last().unwrap();
     let expected = "--state blocked --message needs founder decision --seq ";

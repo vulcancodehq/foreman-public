@@ -2,7 +2,7 @@ use foreman_protocol::telemetry::ExportHarness;
 use foreman_protocol::{DisplayKind, LaneState};
 
 use super::*;
-use crate::model::AgentRole;
+use crate::model::{AgentRole, OscApp};
 use crate::model::{
     AgentState, BlockedKind, Gap, GenerationStart, LogEnding, LogStream, WarningKind,
 };
@@ -141,6 +141,10 @@ impl Rig {
         let views = self.observer.views(self.now);
         let view = views.get(&AgentId::lane(attempt(n)))?;
         Some((view.state, view.message.clone()))
+    }
+
+    fn app(&self, n: u8) -> OscApp {
+        self.observer.views(self.now)[&AgentId::lane(attempt(n))].app
     }
 
     fn panes(&self) -> usize {
@@ -550,6 +554,68 @@ fn only_another_known_route_or_generation_replaces_the_model_and_harness() {
         rig.send(Input::Log(token, sent.clone()));
         assert_eq!(facts(&rig, 1), (Some("b"), model, harness), "{sent:?}");
     }
+}
+
+#[test]
+fn the_model_family_names_the_app_before_the_harness_and_the_harness_before_the_route() {
+    use ExportHarness::{Agy, Claude, Codex, Explicit, Unknown};
+    for (model, harness, route, app) in [
+        (Some("deepseek-v4.1"), Some(Claude), None, "deepseek"),
+        (Some("DeepSeek-R2"), None, Some("codex"), "deepseek"),
+        (Some("@preset/deepseek-only"), Some(Codex), None, "deepseek"),
+        (Some("deepseek/deepseek-v4.1"), None, None, "deepseek"),
+        (Some("openrouter/DeepSeek/v4"), None, None, "deepseek"),
+        (Some("acme/not-deepseek"), Some(Claude), None, "claude"),
+        (Some("deepseek-host/qwen"), None, None, "foreman"),
+        (Some("déepseek"), None, None, "foreman"),
+        (Some("gemini-3-pro"), Some(Agy), None, "antigravity"),
+        (Some("opus"), Some(Claude), Some("codex"), "claude"),
+        (None, Some(Codex), None, "codex"),
+        (None, Some(Explicit), Some("codex"), "codex"),
+        (None, Some(Unknown), Some("AGY"), "antigravity"),
+        (None, None, Some("Claude"), "claude"),
+        (Some("custom"), Some(Explicit), Some("qwen"), "foreman"),
+        (None, None, None, "foreman"),
+    ] {
+        let resolved = OscApp::resolve(model, harness, route);
+        assert_eq!(resolved.as_str(), app, "{model:?} {harness:?} {route:?}");
+    }
+}
+
+#[test]
+fn a_lane_shows_the_app_of_its_current_generation_only() {
+    let on = |route: &str| {
+        [1, 2].map(|n| LaneRow {
+            route: Some(route.to_owned()),
+            ..row(n, LaneState::Running)
+        })
+    };
+    let mut rig = Rig::new(Ledger::default());
+    rig.send(Input::Tick);
+    let effects = rig.send(snapshot(10, on("open-weights").to_vec()));
+    let apps = |rig: &Rig| [rig.app(1), rig.app(2)];
+    assert_eq!(apps(&rig), [OscApp::Foreman; 2], "no log was read yet");
+    let deepseek = first_record(1, Some(ExportHarness::Claude), Some("deepseek-v4.1"));
+    rig.send(Input::Log(follow_token(&effects), deepseek));
+    let without_a_log = OscApp::Foreman;
+    assert_eq!(apps(&rig), [OscApp::Deepseek, without_a_log]);
+
+    let effects = rig.event(11, resumed(1));
+    assert_eq!(rig.app(1), OscApp::Foreman);
+    for _stale_then_fresh in 0..2 {
+        rig.send(Input::Lanes(REPO.to_owned(), Some(on("qwen").to_vec())));
+    }
+    assert_eq!(rig.app(1), OscApp::Foreman);
+    let codex = first_record(2, Some(ExportHarness::Codex), Some("@preset/x"));
+    rig.send(Input::Log(follow_token(&effects), codex));
+    assert_eq!(apps(&rig), [OscApp::Codex, without_a_log]);
+
+    rig.send(snapshot(11, on("claude").to_vec()));
+    assert_eq!(
+        apps(&rig),
+        [OscApp::Claude; 2],
+        "a native route needs no log"
+    );
 }
 
 #[test]

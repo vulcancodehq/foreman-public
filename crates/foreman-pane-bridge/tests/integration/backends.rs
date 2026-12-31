@@ -5,7 +5,7 @@ use std::thread;
 use foreman_pane_bridge::backend::{
     BackendError, Created, Found, HcBackend, HerdrBackend, Launch, PaneBackend, Target,
 };
-use foreman_pane_bridge::model::{AgentId, AgentRole, AgentState, AgentView};
+use foreman_pane_bridge::model::{AgentId, AgentRole, AgentState, AgentView, OscApp};
 
 use crate::support::{ATTEMPT, Host, REPO};
 
@@ -682,6 +682,7 @@ fn herdr_maps_states_and_touches_only_the_pane_with_its_terminal() {
             repo: REPO.to_owned(),
             slug: String::new(),
             role: ROLE,
+            app: OscApp::Claude,
             title: "app#1".to_owned(),
             state,
             kind: None,

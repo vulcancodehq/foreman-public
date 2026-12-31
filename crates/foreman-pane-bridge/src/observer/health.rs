@@ -2,7 +2,7 @@ use foreman_protocol::DisplayKind;
 
 use super::entry::with;
 use crate::model::{
-    AgentId, AgentRole, AgentState, AgentView, CoordinatorHealth, coordinator_slug,
+    AgentId, AgentRole, AgentState, AgentView, CoordinatorHealth, OscApp, coordinator_slug,
 };
 use crate::text::code;
 
@@ -116,6 +116,7 @@ pub fn view(id: AgentId, repo: &str, health: &CoordinatorHealth, now: i64) -> Ag
         repo: repo.to_owned(),
         slug: coordinator_slug(name),
         role: AgentRole::Coordinator,
+        app: OscApp::Foreman,
         title: format!("{name} coordinator (last reported)"),
         state,
         kind: None,

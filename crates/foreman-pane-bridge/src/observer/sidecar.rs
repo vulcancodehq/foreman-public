@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use super::entry::{expires_at, with};
 use super::{Effect, backoff_ms};
 use crate::model::{
-    AgentId, AgentRole, AgentState, AgentView, LogLine, ReviewState, SidecarRow, SidecarStatus,
-    SidecarTranscript, qa_slug, review_slug,
+    AgentId, AgentRole, AgentState, AgentView, LogLine, OscApp, ReviewState, SidecarRow,
+    SidecarStatus, SidecarTranscript, qa_slug, review_slug,
 };
 use crate::source::Query;
 use crate::text::clean;
@@ -203,6 +203,7 @@ impl SidecarEntry {
             repo: row.repo.clone(),
             slug,
             role,
+            app: OscApp::resolve(row.model.as_deref(), row.harness, None),
             title: clean(&title, crate::osc::MAX_TITLE_BYTES),
             state: self.state(),
             kind: None,

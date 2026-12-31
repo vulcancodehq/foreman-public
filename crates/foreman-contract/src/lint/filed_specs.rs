@@ -1,5 +1,5 @@
-//! Filed-specification lint rules (`lane-production-step`, `epic-verification-missing`,
-//! `sibling-leaves-unlinked`, `synthetic-seed-unordered`).
+//! Filed-specification lint rules (`lane-production-step`, `sibling-leaves-unlinked`,
+//! `synthetic-seed-unordered`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -32,30 +32,6 @@ fn production_access_patterns() -> &'static [&'static Regex] {
         ]
     });
     &*PATS
-}
-
-fn production_effect_patterns() -> &'static [&'static Regex] {
-    static PATS: LazyLock<Vec<&Regex>> = LazyLock::new(|| {
-        let mut patterns = production_access_patterns().to_vec();
-        patterns.extend([
-            static_regex!(r"(?i)\b(?:after|once|when)\b[^.!?]*?\b(?:deployed|deployment)\b"),
-            static_regex!(r"(?i)\b(?:stored|recorded)\s+(?:[\w-]+\s+){0,2}history\b"),
-            static_regex!(r"(?i)\b(?:measure|measured|EXPLAIN)\b[^.!?]*?\bread-only\b"),
-            static_regex!(r"(?i)\bread-only\b[^.!?]*?\b(?:measure|measured|EXPLAIN)\b"),
-            static_regex!(r"(?i)\b(?:recorded|stored)\s+(?:ledger|rows|logs)\b"),
-            static_regex!(r"(?i)\bafter\s+deploy\b"),
-            static_regex!(r"(?i)\bpost-deploy\b"),
-            static_regex!(r"(?i)\bonce\s+deployed\b"),
-            static_regex!(r"(?i)\bin\s+production\b"),
-            static_regex!(r"(?i)\bproduction\s+history\b"),
-            static_regex!(
-                r"(?i)\b(?:backfill|regrade)(?:\s+of)?\s+(?:the\s+)?(?:stored|production)\s+data\b"
-            ),
-            static_regex!(r"(?i)\b(?:the\s+)?first\s+live\s+days\b"),
-        ]);
-        patterns
-    });
-    &PATS
 }
 
 fn dated_section_level(level: usize, heading_text: &str, current: Option<usize>) -> Option<usize> {
@@ -129,21 +105,6 @@ fn choices(body: &str) -> Vec<String> {
         .into_iter()
         .filter(|b| !non_op.is_match(b))
         .collect()
-}
-
-fn production_text(body: &str) -> String {
-    let choices_sec = own_section(body, "Choices made");
-    let preamble = match static_regex!(r"(?m)^\s*[-*+]\s+").find(&choices_sec) {
-        Some(m) => &choices_sec[..m.start()],
-        None => choices_sec.as_str(),
-    };
-    let mut parts = vec![
-        own_section(body, "Goal"),
-        own_section(body, "Done when"),
-        preamble.to_owned(),
-    ];
-    parts.extend(choices(body));
-    parts.join("\n")
 }
 
 fn production_step(issue: &Issue) -> Vec<Finding> {
@@ -277,66 +238,6 @@ fn is_leaf(issue: &Issue) -> bool {
     !issue.sub_issues.iter().any(|r| r.state == IssueState::Open)
 }
 
-fn missing_verification(epic: &Issue, children: &[&Issue], repo: &str) -> Option<Finding> {
-    let leaves: Vec<&Issue> = children.iter().copied().filter(|i| is_leaf(i)).collect();
-    let verification: Vec<&Issue> = leaves
-        .iter()
-        .copied()
-        .filter(|c| classify(c) == ItemClass::Human)
-        .collect();
-    let effects: Vec<&Issue> = leaves
-        .iter()
-        .copied()
-        .filter(|c| {
-            let text = production_text(&c.body);
-            production_effect_patterns()
-                .iter()
-                .any(|pat| pat.is_match(&text))
-        })
-        .collect();
-    let closed_siblings: HashSet<u64> = epic
-        .sub_issues
-        .iter()
-        .filter(|r| r.state == IssueState::Closed)
-        .map(|r| r.number)
-        .collect();
-
-    let mut uncovered: Vec<u64> = effects
-        .iter()
-        .copied()
-        .filter(|child| {
-            let self_verified_human = classify(child) == ItemClass::Human
-                && (effects
-                    .iter()
-                    .any(|eff| eff.number != child.number && blocks_on(child, eff.number, repo))
-                    || child
-                        .blocked_by
-                        .iter()
-                        .any(|b| closed_siblings.contains(&b.number) && is_local_blocker(b, repo)));
-            let covered_by_other = verification
-                .iter()
-                .any(|cand| blocks_on(cand, child.number, repo));
-            !self_verified_human && !covered_by_other
-        })
-        .map(|c| c.number)
-        .collect();
-
-    if uncovered.is_empty() {
-        return None;
-    }
-    uncovered.sort_unstable();
-    let list = uncovered
-        .iter()
-        .map(|n| format!("#{n}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(finding(
-        RuleId::EpicVerificationMissing,
-        format!("#{}", epic.number),
-        format!("no ordered human verification leaf for {list}"),
-    ))
-}
-
 fn unlinked_siblings(children: &[&Issue], repo: &str) -> Vec<Finding> {
     let mut leaves: Vec<&Issue> = children.iter().copied().filter(|i| is_leaf(i)).collect();
     leaves.sort_by_key(|i| i.number);
@@ -372,13 +273,10 @@ fn open_epic_children<'a>(
         })
 }
 
-/// Evaluates `lane-production-step`, `epic-verification-missing`, and `sibling-leaves-unlinked`.
+/// Evaluates `lane-production-step` and `sibling-leaves-unlinked`.
 pub fn filed_spec_findings(issues: &[&Issue], repo: &str) -> Vec<Finding> {
     let mut out: Vec<Finding> = issues.iter().flat_map(|i| production_step(i)).collect();
-    for (epic, children) in open_epic_children(issues) {
-        if let Some(f) = missing_verification(epic, &children, repo) {
-            out.push(f);
-        }
+    for (_, children) in open_epic_children(issues) {
         out.extend(unlinked_siblings(&children, repo));
     }
     out

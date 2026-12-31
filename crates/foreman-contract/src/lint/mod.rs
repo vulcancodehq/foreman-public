@@ -165,7 +165,6 @@ define_rules! {
     PrUnlinked => "pr-unlinked", Warning,
     PrChangeFragmentMissing => "pr-change-fragment-missing", Warning,
     LaneProductionStep => "lane-production-step", Warning,
-    EpicVerificationMissing => "epic-verification-missing", Warning,
     SiblingLeavesUnlinked => "sibling-leaves-unlinked", Warning,
     SyntheticSeedUnordered => "synthetic-seed-unordered", Warning,
 }

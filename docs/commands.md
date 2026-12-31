@@ -515,12 +515,10 @@ Covers: #2, #3.
 
 - product: <gap>. Resolved: #123
 - product: <gap>. Resolved: accepted D4
-- production: <outcome>. Resolved: #130
-- production: <outcome>. Resolved: observed 2026-12-09 <evidence>
 - foreman: <observation>
 ```
 
-Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Production links require a local issue carrying `needs: human` or the `foreman-verification` marker, not closed as not planned. An observed resolution requires evidence and a valid date no later than the plan date. Foreman observations never gate completion. A completed remediation issue counts as recorded when its carrier has a valid review with a `product:` item resolved by it, so remediation does not trigger a second review.
+Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Foreman observations and historical `production:` notes never gate completion. A completed remediation issue counts as recorded when its carrier has a valid review with a `product:` item resolved by it, so remediation does not trigger a second review.
 
 #### foreman launch
 
@@ -875,7 +873,7 @@ A `closure_review` is one completed review, also one without gaps. Foreman recor
 
 - `source_kind` is `epic` or `goal`. `reviewed_leaves` counts the Epic's sub-issues or the issues in `Covers:`.
 - `has_rfc` tells whether the reviewed issue, or the Epic above a goal's carrier, cites a file under `docs/rfcs/`.
-- `product_gaps` and `production_items` count the review's `product:` and `production:` items.
+- `product_gaps` counts the review's `product:` items; `production_items` counts accepted `production:` notes (`0` when a review omits them, and still counted when historical-format `production:` notes are present).
 - `resolution` is `created`, or `reused` for an issue that already existed.
 - `gap_kind` and `leaked_stage` have the values listed under [foreman issue-write](#foreman-issue-write).
 

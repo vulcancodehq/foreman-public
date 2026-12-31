@@ -282,8 +282,6 @@ fn epic_close_reasons(
         .iter()
         .map(|child| ClosureSubIssue {
             number: child.number,
-            body: &child.body,
-            labels: &child.labels,
             state_reason: child.state_reason.as_deref(),
         })
         .collect();
@@ -424,8 +422,6 @@ async fn sub_issues(
             number: i.number,
             state: i.state.clone(),
             state_reason: None,
-            body: i.body.clone(),
-            labels: i.labels.clone(),
         })
         .collect())
 }

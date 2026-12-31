@@ -21,7 +21,7 @@ use super::{
 
 const ISSUE_ID_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id } } }";
 const OPEN_MILESTONES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { milestones(states: [OPEN], first: 100) { nodes { number title } } } }";
-const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id number repository { nameWithOwner } state stateReason updatedAt title body issueType { name } milestone { title } labels(first: 100) { pageInfo { hasNextPage } nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason body labels(first: 100) { nodes { name } } } } } } }";
+const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id number repository { nameWithOwner } state stateReason updatedAt title body issueType { name } milestone { title } labels(first: 100) { pageInfo { hasNextPage } nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason } } } } }";
 const RECENT_ISSUES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { issues(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number state body } } } }";
 const CLOSURE_FIELDS: &str = "number state stateReason title body issueType { name } milestone { title state } parent { number repository { nameWithOwner } } labels(first: 100) { totalCount nodes { name } pageInfo { hasNextPage } }";
 const CLOSURE_MILESTONE_QUERY: &str = "query($owner: String!, $repo: String!, $title: String!) { repository(owner: $owner, name: $repo) { milestones(query: $title, states: [OPEN, CLOSED], first: 100) { nodes { number title } } } }";
@@ -51,8 +51,6 @@ pub(crate) struct LiveSubIssue {
     pub number: u64,
     pub state: String,
     pub state_reason: Option<String>,
-    pub body: String,
-    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,8 +182,6 @@ struct IssueNode {
     state_reason: Option<String>,
     #[serde(deserialize_with = "default_if_invalid")]
     body: String,
-    #[serde(deserialize_with = "default_if_invalid")]
-    labels: Connection,
 }
 
 #[derive(Deserialize)]
@@ -322,8 +318,6 @@ impl IssueNode {
             number: self.number?,
             state: self.state(),
             state_reason: self.state_reason.map(|s| s.to_ascii_uppercase()),
-            labels: label_names(&self.labels),
-            body: self.body,
         })
     }
 }
@@ -369,12 +363,6 @@ impl LiveIssueNode {
             updated_at: update_time(self.updated_at.as_deref()),
         }
     }
-}
-
-fn label_names(labels: &Connection) -> Vec<String> {
-    decode_items::<Name>(&labels.nodes)
-        .map(|label| label.name)
-        .collect()
 }
 
 fn encode_label_segment(label: &str) -> ForemandResult<String> {

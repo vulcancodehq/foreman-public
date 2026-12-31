@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::body::{
     DecisionRecord, Heading, closure_remediation_carrier, headings, normalize_lines,
-    outside_fences, parse_decisions, section, verification_marker,
+    outside_fences, parse_decisions, section,
 };
 use crate::schema::is_valid_calendar_date;
 use crate::snapshot::{Issue, IssueState};
@@ -130,7 +130,7 @@ impl<'a> ReviewEvidence<'a> {
 pub fn goal_closure_review(
     targets: &[u64],
     issues: &BTreeMap<u64, GoalClosureIssue>,
-    today: &str,
+    _today: &str,
 ) -> Result<GoalClosureReview, BTreeSet<u64>> {
     use GoalClosureNotNeededReason::{EpicReview, NoTargets, SingleTarget};
     let mut evidence = ReviewEvidence {
@@ -168,14 +168,13 @@ pub fn goal_closure_review(
     if reviewable.is_empty() {
         return Ok(GoalClosureReview::NotNeeded { reason: EpicReview });
     }
-    evaluate_records(&reviewable, context, &mut evidence, today)
+    evaluate_records(&reviewable, context, &mut evidence)
 }
 
 fn evaluate_records(
     targets: &[&GoalClosureIssue],
     context: Vec<u64>,
     evidence: &mut ReviewEvidence<'_>,
-    today: &str,
 ) -> Result<GoalClosureReview, BTreeSet<u64>> {
     let mut carriers = BTreeMap::new();
     let (mut owed, mut records, mut reasons) = (Vec::new(), BTreeSet::new(), Vec::new());
@@ -185,7 +184,7 @@ fn evaluate_records(
             let Some(carrier) = evidence.read(number) else {
                 continue;
             };
-            if carrier_links_remediation(carrier, issue.number, evidence, today) {
+            if carrier_links_remediation(carrier, issue.number) {
                 records.insert(number);
                 continue;
             }
@@ -204,7 +203,7 @@ fn evaluate_records(
         };
         let (covers, invalid) = carriers
             .entry(number)
-            .or_insert_with(|| carrier_reasons(carrier, evidence, today));
+            .or_insert_with(|| carrier_reasons(carrier));
         if invalid.is_empty() && covers.contains(&issue.number) {
             records.insert(number);
         } else {
@@ -342,7 +341,7 @@ pub fn goal_review_counts(
     carrier: u64,
     body: &str,
     heading: &str,
-    today: &str,
+    _today: &str,
 ) -> Option<(u64, ClosureItemCounts)> {
     let headings = headings(body);
     let text = heading.trim_start_matches('#').trim();
@@ -356,7 +355,7 @@ pub fn goal_review_counts(
     }
     let record = goal_record(&decision_prose(body, &headings, heading));
     let valid = record.covers.contains(&carrier)
-        && record_body_reasons(body, &record, today, |_, _, _| Vec::new()).is_empty();
+        && record_body_reasons(body, &record, |_, _| Vec::new()).is_empty();
     let covered = record.covers.len() as u64;
     valid.then(|| (covered, ClosureItemCounts::of(&record.items)))
 }
@@ -402,42 +401,27 @@ fn issue_reference(value: &str) -> Option<u64> {
         .filter(|&n| n <= 9_007_199_254_740_991)
 }
 
-fn carrier_reasons(
-    carrier: &GoalClosureIssue,
-    evidence: &mut ReviewEvidence<'_>,
-    today: &str,
-) -> (Vec<u64>, Vec<String>) {
+fn carrier_reasons(carrier: &GoalClosureIssue) -> (Vec<u64>, Vec<String>) {
     let issue = &carrier.issue;
     let headings = headings(&issue.body);
     let decisions = parse_decisions(&issue.body);
     let Some(record) = goal_records(&issue.body, &headings, &decisions).next() else {
         return (Vec::new(), vec!["no goal closure review recorded".into()]);
     };
-    let reasons = record_reasons(carrier, &record, evidence, today);
+    let reasons = record_reasons(carrier, &record);
     (record.covers, reasons)
 }
 
 /// Whether a goal closure review on `carrier` that is valid by itself links `remediation`.
-fn carrier_links_remediation(
-    carrier: &GoalClosureIssue,
-    remediation: u64,
-    evidence: &mut ReviewEvidence<'_>,
-    today: &str,
-) -> bool {
+fn carrier_links_remediation(carrier: &GoalClosureIssue, remediation: u64) -> bool {
     let body = &carrier.issue.body;
     goal_records(body, &headings(body), &parse_decisions(body)).any(|record| {
         let mut links = record.items.iter().filter_map(|item| product_link(item));
-        links.any(|link| link == remediation)
-            && record_reasons(carrier, &record, evidence, today).is_empty()
+        links.any(|link| link == remediation) && record_reasons(carrier, &record).is_empty()
     })
 }
 
-fn record_reasons(
-    carrier: &GoalClosureIssue,
-    record: &GoalRecord,
-    evidence: &mut ReviewEvidence<'_>,
-    today: &str,
-) -> Vec<String> {
+fn record_reasons(carrier: &GoalClosureIssue, record: &GoalRecord) -> Vec<String> {
     let issue = &carrier.issue;
     let mut reasons = Vec::new();
     if !record.covers.contains(&issue.number) {
@@ -446,31 +430,15 @@ fn record_reasons(
     if !carrier.reviewable() {
         reasons.push("carrier is not a reviewed completed target".into());
     }
-    let check_link = |kind: &str, index, number| {
-        if kind == "product" {
-            return Vec::new();
-        }
-        evidence.read(number).map_or_else(Vec::new, |target| {
-            let linked = ClosureSubIssue {
-                number,
-                body: &target.issue.body,
-                labels: &target.issue.labels,
-                state_reason: target.state_reason.as_deref(),
-            };
-            let required = "a local issue carrying needs: human or the foreman-verification marker";
-            check_verification(index, number, &[linked], required)
-        })
-    };
-    reasons.extend(record_body_reasons(&issue.body, record, today, check_link));
+    reasons.extend(record_body_reasons(&issue.body, record, |_, _| Vec::new()));
     reasons
 }
 
-/// Checks a goal review against its carrier's body, and leaves linked issues to `check_link`.
+/// Checks a goal review against its carrier's body, and leaves linked product issues to `check_link`.
 fn record_body_reasons(
     body: &str,
     record: &GoalRecord,
-    today: &str,
-    mut check_link: impl FnMut(&str, usize, u64) -> Vec<String>,
+    mut check_link: impl FnMut(usize, u64) -> Vec<String>,
 ) -> Vec<String> {
     let decisions = parse_decisions(body);
     let mut reasons = Vec::new();
@@ -487,9 +455,7 @@ fn record_body_reasons(
     }
     let items = record.items.iter().enumerate();
     reasons.extend(
-        items.flat_map(|(idx, item)| {
-            item_reasons(idx + 1, item, today, &decisions, &mut check_link)
-        }),
+        items.flat_map(|(idx, item)| item_reasons(idx + 1, item, &decisions, &mut check_link)),
     );
     reasons
 }
@@ -513,8 +479,6 @@ pub enum ProductLinks {
 
 pub struct ClosureSubIssue<'a> {
     pub number: u64,
-    pub body: &'a str,
-    pub labels: &'a [String],
     pub state_reason: Option<&'a str>,
 }
 
@@ -544,19 +508,9 @@ pub fn closure_review_reasons(input: ClosureReviewInput<'_>) -> Vec<String> {
     }
     let decisions = parse_decisions(input.body);
     reasons.extend(items.iter().enumerate().flat_map(|(idx, item)| {
-        item_reasons(
-            idx + 1,
-            item,
-            input.today,
-            &decisions,
-            |kind, index, number| {
-                if kind == "product" {
-                    return check_product(index, number, input.sub_issues, input.product_links);
-                }
-                let required = "an epic verification sub-issue";
-                check_verification(index, number, input.sub_issues, required)
-            },
-        )
+        item_reasons(idx + 1, item, &decisions, |index, number| {
+            check_product(index, number, input.sub_issues, input.product_links)
+        })
     }));
     reasons
 }
@@ -614,30 +568,21 @@ fn product_link(item: &str) -> Option<u64> {
 fn item_reasons(
     index: usize,
     item: &str,
-    today: &str,
     decisions: &DecisionRecord,
-    check_link: impl FnOnce(&str, usize, u64) -> Vec<String>,
+    check_link: impl FnOnce(usize, u64) -> Vec<String>,
 ) -> Vec<String> {
-    let (kind, resolution) = match item_resolution(item) {
-        Some(("foreman", _)) => return Vec::new(),
-        Some(pair @ ("product" | "production", _)) => pair,
+    let resolution = match item_resolution(item) {
+        Some(("foreman" | "production", _)) => return Vec::new(),
+        Some(("product", resolution)) => resolution,
         _ => return vec![format!("closure review item {index} has unknown kind")],
     };
     if let Some(num) = linked_issue(resolution) {
-        return check_link(kind, index, num);
+        return check_link(index, num);
     }
-    if match kind {
-        "product" => founder_accepted(resolution, decisions),
-        _ => resolution
-            .strip_prefix("observed ")
-            .and_then(|s| s.split_once(char::is_whitespace))
-            .is_some_and(|(d, tail)| {
-                is_valid_calendar_date(d) && d <= today && !tail.trim().is_empty()
-            }),
-    } {
+    if founder_accepted(resolution, decisions) {
         Vec::new()
     } else {
-        vec![format!("closure review {kind} item {index} is unresolved")]
+        vec![format!("closure review product item {index} is unresolved")]
     }
 }
 
@@ -682,35 +627,6 @@ fn check_product(
     }
 }
 
-fn check_verification(
-    index: usize,
-    num: u64,
-    subs: &[ClosureSubIssue<'_>],
-    required: &str,
-) -> Vec<String> {
-    let mut reasons = Vec::new();
-    let mut matching = subs.iter().filter(|c| c.number == num);
-    if !matching.clone().any(|c| {
-        verification_marker(c.body).is_some()
-            || c.labels
-                .iter()
-                .any(|l| l.eq_ignore_ascii_case("needs: human"))
-    }) {
-        reasons.push(format!(
-            "closure review production item {index} requires {required}"
-        ));
-    }
-    if matching.any(|c| {
-        c.state_reason
-            .is_some_and(|r| r.eq_ignore_ascii_case("NOT_PLANNED"))
-    }) {
-        reasons.push(format!(
-            "closure review production item {index} requires verification not closed as not planned"
-        ));
-    }
-    reasons
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,14 +638,14 @@ mod tests {
 
     #[test]
     fn recorded_decision_for_date_and_closure_review_edge_cases() {
-        let labels = ["Needs: Human".to_owned()];
         let reviewed = "Reviewed 2026-04-12.";
         let complete = "COMPLETED";
-        let verification = "1) production: verify deploy\n  Resolved: #9";
+        let product = "1) product: missing parity\n  Resolved: #9";
         for (review, evidence, state_reason, valid) in [
-            (reviewed, "- production: Resolved: #9", complete, false),
-            (reviewed, verification, "not_planned", false),
-            (reviewed, verification, complete, true),
+            (reviewed, "- product: Resolved: #9", complete, false),
+            (reviewed, product, "not_planned", false),
+            (reviewed, product, complete, true),
+            (reviewed, "- product: missing parity", complete, false),
             ("Reviewed 2026-04-13.", "No gaps found.", complete, false),
             ("Reviewed 2026-02-29.", "No gaps found.", complete, false),
             (reviewed, "```\nNo gaps found.\n```", complete, false),
@@ -739,8 +655,6 @@ mod tests {
                 body: &body,
                 sub_issues: &[ClosureSubIssue {
                     number: 9,
-                    body: "",
-                    labels: &labels,
                     state_reason: Some(state_reason),
                 }],
                 today: "2026-04-12",
@@ -886,81 +800,39 @@ mod tests {
     }
 
     #[test]
-    fn goal_and_epic_reviews_resolve_production_items_alike()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let marker = "<!-- foreman-verification: issue=2 pr=7 -->";
-        let items = "- foreman: note\n- production: verify deploy. Resolved: #9";
-        let carrier = format!(
-            "## Choices made\n### Decision, 2026-04-12 (coordinator; D1): goal closure review\nCovers: #2, #3.\n{items}"
-        );
-        let sibling = "## Choices made\n### Decision, 2026-04-12 (coordinator; D1): goal closure review\nSee #2.";
-        let epic = format!("## Closure review\n\nReviewed 2026-04-12.\n{items}\n");
-        let epic_reasons = |sub_issues: &[ClosureSubIssue<'_>]| {
-            closure_review_reasons(ClosureReviewInput {
+    fn production_items_never_gate_goal_or_epic_closure() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for items in [
+            "- foreman: note\n- production: verify deploy. Resolved: #9",
+            "- production: historical note without issue link",
+        ] {
+            let carrier = format!(
+                "## Choices made\n### Decision, 2026-04-12 (coordinator; D1): goal closure review\nCovers: #2, #3.\n{items}"
+            );
+            let sibling = "## Choices made\n### Decision, 2026-04-12 (coordinator; D1): goal closure review\nSee #2.";
+            let epic = format!("## Closure review\n\nReviewed 2026-04-12.\n{items}\n");
+            let epic_reasons = closure_review_reasons(ClosureReviewInput {
                 body: &epic,
-                sub_issues,
+                sub_issues: &[],
                 today: "2026-04-12",
                 product_links: ProductLinks::Live,
-            })
-        };
-        let names_item = |reasons: &[String]| reasons.iter().any(|r| r.contains("item 2"));
-        let mut evidence = BTreeMap::from([
-            (2, closed_issue(2, &carrier, "COMPLETED")?),
-            (3, closed_issue(3, sibling, "COMPLETED")?),
-        ]);
-        assert_eq!(
-            goal_closure_review(&[2, 3], &evidence, "2026-04-12"),
-            Err(BTreeSet::from([9]))
-        );
-        for (body, label, state_reason, accepted) in [
-            (marker, None, "COMPLETED", true),
-            (marker, Some("needs: human"), "COMPLETED", true),
-            ("", Some("Needs: Human"), "COMPLETED", true),
-            (marker, None, "NOT_PLANNED", false),
-            (marker, None, "not_planned", false),
-            ("", Some("needs: human"), "NOT_PLANNED", false),
-            ("", Some("needs: human"), "not_planned", false),
-            ("", None, "COMPLETED", false),
-            ("", None, "NOT_PLANNED", false),
-        ] {
-            let case = format!("{body:?} {label:?} {state_reason}");
-            let mut target = closed_issue(9, body, state_reason)?;
-            target.issue.labels = label.into_iter().map(str::to_owned).collect();
-            let epic_reasons = epic_reasons(&[ClosureSubIssue {
-                number: 9,
-                body,
-                labels: &target.issue.labels,
-                state_reason: Some(state_reason),
-            }]);
-            evidence.insert(9, target);
+            });
+            assert!(epic_reasons.is_empty(), "{items}: {epic_reasons:?}");
+            let evidence = BTreeMap::from([
+                (2, closed_issue(2, &carrier, "COMPLETED")?),
+                (3, closed_issue(3, sibling, "COMPLETED")?),
+            ]);
             let review = goal_closure_review(&[2, 3], &evidence, "2026-04-12")
                 .map_err(|missing| format!("missing evidence: {missing:?}"))?;
             validate_command_result("GoalClosureReview", &serde_json::to_value(&review)?)?;
-            if accepted {
-                let recorded = GoalClosureReview::Recorded {
+            assert_eq!(
+                review,
+                GoalClosureReview::Recorded {
                     issues: vec![2, 3],
                     records: vec![2],
-                };
-                assert_eq!(review, recorded, "{case}");
-                assert!(epic_reasons.is_empty(), "{case}: {epic_reasons:?}");
-            } else {
-                assert!(
-                    matches!(&review, GoalClosureReview::Owed { issues, reasons, .. }
-                        if issues == &[2, 3] && names_item(reasons)),
-                    "{case}: {review:?}"
-                );
-                assert!(names_item(&epic_reasons), "{case}: {epic_reasons:?}");
-            }
-        }
-        for state_reasons in [["COMPLETED", "NOT_PLANNED"], ["NOT_PLANNED", "COMPLETED"]] {
-            let duplicates = state_reasons.map(|state_reason| ClosureSubIssue {
-                number: 9,
-                body: marker,
-                labels: &[],
-                state_reason: Some(state_reason),
-            });
-            let reasons = epic_reasons(&duplicates);
-            assert!(names_item(&reasons), "{state_reasons:?}: {reasons:?}");
+                },
+                "{items}"
+            );
         }
         Ok(())
     }

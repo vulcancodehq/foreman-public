@@ -1,5 +1,132 @@
 # Changelog
 
+## 0.340.0 — 2026-12-31
+
+### feat(pane-bridge): carry harness, model, skill and issue metadata
+
+#### What changed
+
+- `vps-observe` shows the skill of lanes, the issues and harness of review jobs and Visual QA assessments, and the role, harness and model of `generation_start` lane log records.
+- `foreman-pane-bridge` reads these fields from both sources. A resumed lane, or one on another route, no longer keeps the model and harness of its last generation.
+- The bridge can name the issue of a pull request if all its tracked attempts agree on one.
+
+#### Why
+
+Logos and pane names need these facts, which Foreman already reports but the bridge and the observer dropped.
+
+#### Decisions
+
+- `state.json` stays at version 1, and older files load without the new fields.
+- Unknown harness, role or skill values never drop an otherwise valid row or record.
+
+### fix(ci): install pnpm deps in routed-parity and align v2 schema-guard map
+
+#### What changed
+
+The `routed-parity` job installs the pnpm dependencies before it runs the loopback tests.
+
+The macOS E2E schema guard checks `foreman authority check` against `v2-authority-check`. It no longer checks `foreman authority show`, and lists it with the other commands that have no output schema.
+
+#### Why
+
+The loopback tests load `ajv` through the schema guard, so `routed-parity` failed with `ERR_MODULE_NOT_FOUND`. The guard also compared `authority show` with the legacy `authority-show` schema, which the v2 output does not match, so `loopback-visual-qa-and-delegated` failed.
+
+#### Decisions
+
+- `authority show` stays without a schema until the contract defines its v2 output.
+
+### test(macos-e2e): add schema guard, check-failed wake, PEM compaction, and isolation checks
+
+#### What changed
+
+The offline macOS suite now:
+
+- validates the JSON output of 12 `foreman` commands against `contract/schema/command-results.schema.json`, and records the commands without a schema in its private diagnostics;
+- fails the CI check of a parked, armed pull request, resumes the lane with `--reason check_failed`, and merges the reviewed fix;
+- prints a private key split over several records of stdout and stderr, and checks that logs, stored files and debug bundles hold no part of it;
+- checks that the `foremand` launch agent sets `SessionCreate`, and that Seatbelt closes a TCC-protected folder and `/Volumes` to a lane.
+
+#### Why
+
+These paths cross process and account boundaries that the Rust tests cover only in parts.
+
+#### Decisions
+
+- The `macos-e2e` job installs the Node dependencies before it prepares the fixtures.
+- Only output of the installed CLI that exited with 0 is validated. Unit tests replace the CLI with partial synthetic output.
+- A schema violation, malformed JSON included, ends a poll at once and survives lane cleanup.
+- The text that `launchctl print` shows for a created session is only a diagnostic, because it is not verified on `macos-15`.
+
+### test(macos-e2e): cover provider routing, resume policy, and backend-only doctor
+
+#### What changed
+
+- The loopback lifecycle scenario exhausts `claude` and checks the refusal of `--route primary`, the failover to a route of a provider from `/etc/foreman/providers.json`, and the return after `capacity-clear`. It also checks that `resume_thread_policy: fresh_on_clean_checkpoint` starts a new conversation for a lane resumed after a failed check.
+- The isolation scenario checks which `model-env.json` files `lane-exec` refuses as `foreman-routed`. The provisioning scenario checks that `foreman doctor --strict` passes with `disable_visual_qa: true`.
+
+#### Why
+
+These behaviors depend on root-owned files, separate accounts and a restarted daemon, which the Rust tests replace with fakes.
+
+#### Decisions
+
+- Every changed file is restored on its own, also after an interruption, and a failed restoration is reported beside the failure that came before it.
+- While `disable_visual_qa` is set, the suite waits with `foreman ping`, because `v2-status` does not declare that setting.
+
+### test(macos-e2e): cover pr-only, spoofing, clean-merge, and split-review refusals
+
+#### What changed
+
+- The loopback lifecycle scenario runs a lane while `foreman-relayd` and `foremand` are PR-only. The relay refuses `gh pr merge` and `enablePullRequestAutoMerge`, and `foremand` refuses `foreman rearm`. The relay refuses `markPullRequestReadyForReview` in both modes.
+- A routed lane's capability cannot open, create or push the branch of the primary lane's issue. No refused request reaches GitHub.
+- A passing `Pair review` check of another App arms nothing. The only arming follows the reviewer's own check.
+- `foreman rearm` refuses to merge a head that GitHub calls clean while a check from `required_checks` is missing.
+- A split review with one failed concern fails its check and arms nothing. The lane merges after the review of its next head passes.
+
+#### Why
+
+These refusals cross separate accounts and daemons, which the Rust tests replace with fakes.
+
+#### Decisions
+
+- The loopback reviewer runs with `review_mode: auto`, so that a `complexity: high` label splits one review without a restart.
+
+### test(macos-e2e): cover refinement reader, pane-bridge, and base-tree pruning
+
+#### What changed
+
+- `foreman refine pass-state` runs beside a real pending `foreman events` reader. A second reader and a cursor that goes back are refused, and a second event on the same live stream advances the cursor without losing the reserved issue.
+- `foreman-pane-bridge` mirrors a live lane, review and Visual QA assessment into the panes of a stub `hc`, and ends with 0 on SIGTERM.
+- `foreman-diagd` holds four new base trees and keeps the three newest after a restart.
+
+#### Why
+
+These steps need the installed programs and live sockets, which the Rust tests replace with fakes.
+
+#### Decisions
+
+- The fake GitHub holds its answers until the bridge shows the review and the assessment, because the bridge opens panes only for work that still runs.
+- The pruning step restarts `foreman-diagd` instead of waiting a minute for its maintenance, and once before the builds to keep that maintenance away.
+
+### test(macos-e2e): cover Visual QA v2 ordering, rejection, pass reuse, and main health
+
+#### What changed
+
+- The loopback Visual QA scenario checks that every assessment of a head starts only after `Pair review` approves it, to the millisecond, and that a new head with the same pixels reuses the pass without the vision model.
+- A lane runs while the contract and the branch rules require `Visual QA`. The vision model finds a blocking discrepancy on its first head, so `Visual QA` fails, `foremand` reports `check_failed`, and the head stays unmerged after `Fixture CI` passes. The resumed lane pushes a head that passes and merges.
+- That lane is planned and launched while `main` is failed, which `foreman status` reports. A newer passing run clears the failure through the catch-up read, although GitHub still lists the failed run.
+- Changes to `foreman-cli` now also select the live `webhook-races-and-conflicts` suite.
+
+#### Why
+
+These steps cross `foremand`, `foreman-reviewerd`, `foreman-qad` and `foreman-diagd`, which the Rust tests replace with fakes.
+
+#### Decisions
+
+- The scenario checks that a rejection blocks the merge, not the arming. `foremand` arms at the approval, while the assessment still runs.
+- The scripted vision rejects a screen by the size of its change, because its input names no pull request.
+- The fake GitHub keeps the latest run of each check suite, as GitHub does.
+
 ## 0.339.0 — 2026-12-30
 
 ### feat(status): show advisory default-branch health per repository

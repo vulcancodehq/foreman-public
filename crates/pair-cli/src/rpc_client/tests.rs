@@ -13,7 +13,7 @@ fn socket_path_resolution_and_frame_caps() {
         ("PAIR_QA_SOCKET", "/shared.sock"),
         ("PAIR_QA_LANE_SOCKET", " "),
         ("PAIR_REVIEWER_SOCKET", "/review.sock"),
-        ("FOREMAN_DAEMON_SOCKET", "/legacy.sock"),
+        ("FOREMAN_DAEMON_SOCKET", "/unsupported.sock"),
     ];
     let env = |name: &str| {
         overrides
@@ -32,7 +32,7 @@ fn socket_path_resolution_and_frame_caps() {
         (SocketKind::QaLane, None, false, "/shared.sock"),
         (SocketKind::QaFounder, None, false, QA_FOUNDER_SOCKET),
         (SocketKind::Relay, None, false, RELAY_SOCKET),
-        (SocketKind::Foremand, None, true, "/legacy.sock"),
+        (SocketKind::Foremand, None, true, FOREMAND_LANE_SOCKET_PATH),
     ];
     for (kind, explicit, has_lane_cap, expected) in rows {
         assert_eq!(

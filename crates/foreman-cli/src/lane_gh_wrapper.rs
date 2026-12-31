@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -12,20 +12,14 @@ use foreman_protocol::{EXIT_FINDINGS, EXIT_USAGE_OR_ERROR};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, fchmod, fstat, fstatat, mkdirat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
-use ring::rand::{SystemRandom, generate};
 use serde_json::json;
 
-use crate::atomic_rename::{RenameMode, rename_at};
 use crate::posix::quote_posix_arg;
 use crate::upgrade::validate_absolute_path;
 
 pub(crate) const COMMAND: &str = "__foreman-lane-gh-wrapper";
 const GH: &str = "gh";
 const WRAPPER_MODE: u32 = 0o700;
-const LEGACY_RELAY: &str = "git-remote-foreman-relay";
-const LEGACY_MARKER: &[u8] = b"credential-relay/git-remote.js";
-const MAX_LEGACY_RELAY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct LaneGhWrapperArgs {
@@ -86,12 +80,8 @@ fn manage(home: &Path, foreman_bin: &Path, check: bool) -> Result<&'static str, 
         .map_err(|err| file_error("~/.local/bin", err, check))?;
     let wrapper = inspect_wrapper(&bin, script.as_bytes())
         .map_err(|err| file_error("~/.local/bin/gh", err, check))?;
-    let retired = is_retired_relay(&bin, LEGACY_RELAY)
-        .map_err(|err| file_error("~/.local/bin/git-remote-foreman-relay", err, check))?;
     if check {
-        if let Some(reason) = wrapper.finding().or(retired.then_some(
-            "~/.local/bin/git-remote-foreman-relay is a retired credential relay wrapper",
-        )) {
+        if let Some(reason) = wrapper.finding() {
             return Err(CliError::runtime_coded(reason, None, EXIT_FINDINGS));
         }
         return Ok("current");
@@ -100,14 +90,10 @@ fn manage(home: &Path, foreman_bin: &Path, check: bool) -> Result<&'static str, 
         replace_regular_file_at(&bin, OsStr::new(GH), script.as_bytes(), WRAPPER_MODE)
             .map_err(|err| file_error("~/.local/bin/gh", err, false))?;
     }
-    if retired {
-        remove_retired_relay(&bin)
-            .map_err(|err| file_error("~/.local/bin/git-remote-foreman-relay", err, false))?;
-    }
-    Ok(match (wrapper, retired) {
-        (Wrapper::Missing, _) => "installed",
-        (Wrapper::Current, false) => "already current",
-        _ => "refreshed",
+    Ok(match wrapper {
+        Wrapper::Missing => "installed",
+        Wrapper::Drifted(_) => "refreshed",
+        Wrapper::Current => "already current",
     })
 }
 
@@ -205,71 +191,6 @@ fn inspect_wrapper(dir: &OwnedFd, expected: &[u8]) -> io::Result<Wrapper> {
     } else {
         Wrapper::Drifted("~/.local/bin/gh has unexpected content")
     })
-}
-
-fn is_retired_relay(dir: &OwnedFd, name: &str) -> io::Result<bool> {
-    let mut file = match open_regular_at(dir, name) {
-        Ok(Some((file, _))) => file.take(MAX_LEGACY_RELAY_BYTES),
-        Ok(None) => return Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let mut buffer = [0; 8192];
-    let mut overlap = 0;
-    loop {
-        let read = file.read(&mut buffer[overlap..])?;
-        if read == 0 {
-            return Ok(false);
-        }
-        let used = overlap + read;
-        if buffer[..used]
-            .windows(LEGACY_MARKER.len())
-            .any(|bytes| bytes == LEGACY_MARKER)
-        {
-            return Ok(true);
-        }
-        overlap = used.min(LEGACY_MARKER.len() - 1);
-        buffer.copy_within(used - overlap..used, 0);
-    }
-}
-
-fn remove_retired_relay(dir: &OwnedFd) -> io::Result<()> {
-    let nonce = generate::<[u8; 16]>(&SystemRandom::new())
-        .map_err(|_| io::Error::other("cannot generate a staging name"))?;
-    let staged = format!(
-        ".foreman-retired-relay-{:032x}",
-        u128::from_ne_bytes(nonce.expose())
-    );
-    let move_entry = |from: &str, to: &str| {
-        rename_at(
-            dir.as_fd(),
-            OsStr::new(from),
-            dir.as_fd(),
-            OsStr::new(to),
-            RenameMode::Exclusive,
-        )
-    };
-    match move_entry(LEGACY_RELAY, &staged) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    }
-    let removal = is_retired_relay(dir, &staged).and_then(|retired| {
-        if !retired {
-            return Err(io::Error::other(
-                "legacy relay entry changed during removal",
-            ));
-        }
-        unlinkat(dir, staged.as_str(), UnlinkatFlags::NoRemoveDir).map_err(io::Error::from)
-    });
-    if removal.is_err() {
-        move_entry(&staged, LEGACY_RELAY).map_err(|err| {
-            io::Error::other(format!(
-                "cannot restore {LEGACY_RELAY} from {staged}: {err}"
-            ))
-        })?;
-    }
-    removal
 }
 
 #[cfg(test)]

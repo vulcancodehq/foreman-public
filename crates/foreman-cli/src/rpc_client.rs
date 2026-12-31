@@ -24,9 +24,6 @@ use thiserror::Error;
 /// Primary environment variable overriding the default `foremand` Unix socket path.
 pub const FOREMAN_SOCKET_ENV: &str = "FOREMAN_SOCKET";
 
-/// Legacy alias environment variable overriding the default `foremand` Unix socket path.
-pub const FOREMAN_DAEMON_SOCKET_ENV: &str = "FOREMAN_DAEMON_SOCKET";
-
 /// Default unary RPC read/write timeout.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -41,18 +38,15 @@ pub(crate) fn launch_rpc_timeout(explicit: Option<Duration>, issues: usize) -> D
 /// Resolves the `foremand` Unix socket path in precedence order:
 /// 1. Explicit `--socket <PATH>` CLI flag.
 /// 2. `FOREMAN_SOCKET` environment variable.
-/// 3. `FOREMAN_DAEMON_SOCKET` environment variable.
-/// 4. Absolute `$XDG_STATE_HOME/foreman/control/foremand.sock` (relative values ignored per XDG spec).
-/// 5. Absolute `$HOME/.local/state/foreman/control/foremand.sock`.
+/// 3. Absolute `$XDG_STATE_HOME/foreman/control/foremand.sock` (relative values ignored per XDG spec).
+/// 4. Absolute `$HOME/.local/state/foreman/control/foremand.sock`.
 pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, RpcClientError> {
     let foreman_socket = std::env::var_os(FOREMAN_SOCKET_ENV);
-    let legacy_socket = std::env::var_os(FOREMAN_DAEMON_SOCKET_ENV);
     let xdg_state_home = std::env::var_os("XDG_STATE_HOME");
     let home = std::env::var_os("HOME");
     resolve_socket_path_with(
         explicit,
         foreman_socket.as_deref(),
-        legacy_socket.as_deref(),
         xdg_state_home.as_deref(),
         home.as_deref(),
     )
@@ -61,14 +55,12 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, RpcClient
 fn resolve_socket_path_with(
     explicit: Option<&Path>,
     foreman_socket: Option<&OsStr>,
-    legacy_socket: Option<&OsStr>,
     xdg_state_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, RpcClientError> {
     if let Some(path) = explicit
         .and_then(|p| non_empty_os_path(Some(p.as_os_str())))
         .or_else(|| non_empty_os_path(foreman_socket))
-        .or_else(|| non_empty_os_path(legacy_socket))
     {
         return Ok(path);
     }
@@ -99,14 +91,13 @@ impl fmt::Debug for ExecAuthContext {
 
 /// Resolves socket path and mandatory peer UID for `foreman exec`:
 /// - When `FOREMAN_LANE_CAP` is present: connects to `--socket` / `FOREMAN_SOCKET` /
-///   `FOREMAN_DAEMON_SOCKET` / `FOREMAND_LANE_SOCKET_PATH` and FAILS CLOSED unless
+///   `FOREMAND_LANE_SOCKET_PATH` and FAILS CLOSED unless
 ///   `FOREMAN_DAEMON_UID` is set and parses as a valid `u32`.
 /// - Otherwise (founder mode): connects to founder socket with `expected_peer_uid = current_euid()`.
 pub fn resolve_exec_auth(explicit: Option<&Path>) -> Result<ExecAuthContext, RpcClientError> {
     let lane_cap = std::env::var_os(FOREMAN_LANE_CAP_ENV);
     let daemon_uid = std::env::var_os(FOREMAN_DAEMON_UID_ENV);
     let foreman_socket = std::env::var_os(FOREMAN_SOCKET_ENV);
-    let legacy_socket = std::env::var_os(FOREMAN_DAEMON_SOCKET_ENV);
     let xdg_state_home = std::env::var_os("XDG_STATE_HOME");
     let home = std::env::var_os("HOME");
     resolve_exec_auth_with(ExecAuthInputs {
@@ -114,7 +105,6 @@ pub fn resolve_exec_auth(explicit: Option<&Path>) -> Result<ExecAuthContext, Rpc
         lane_cap: lane_cap.as_deref(),
         daemon_uid: daemon_uid.as_deref(),
         foreman_socket: foreman_socket.as_deref(),
-        legacy_socket: legacy_socket.as_deref(),
         xdg_state_home: xdg_state_home.as_deref(),
         home: home.as_deref(),
         euid: current_euid(),
@@ -127,7 +117,6 @@ struct ExecAuthInputs<'a> {
     lane_cap: Option<&'a OsStr>,
     daemon_uid: Option<&'a OsStr>,
     foreman_socket: Option<&'a OsStr>,
-    legacy_socket: Option<&'a OsStr>,
     xdg_state_home: Option<&'a OsStr>,
     home: Option<&'a OsStr>,
     euid: u32,
@@ -139,7 +128,6 @@ fn resolve_exec_auth_with(input: ExecAuthInputs<'_>) -> Result<ExecAuthContext, 
         lane_cap,
         daemon_uid,
         foreman_socket,
-        legacy_socket,
         xdg_state_home,
         home,
         euid,
@@ -162,7 +150,6 @@ fn resolve_exec_auth_with(input: ExecAuthInputs<'_>) -> Result<ExecAuthContext, 
         let socket_path = explicit
             .and_then(|p| non_empty_os_path(Some(p.as_os_str())))
             .or_else(|| non_empty_os_path(foreman_socket))
-            .or_else(|| non_empty_os_path(legacy_socket))
             .unwrap_or_else(|| PathBuf::from(FOREMAND_LANE_SOCKET_PATH));
         return Ok(ExecAuthContext {
             socket_path,
@@ -171,13 +158,7 @@ fn resolve_exec_auth_with(input: ExecAuthInputs<'_>) -> Result<ExecAuthContext, 
         });
     }
 
-    let socket_path = resolve_socket_path_with(
-        explicit,
-        foreman_socket,
-        legacy_socket,
-        xdg_state_home,
-        home,
-    )?;
+    let socket_path = resolve_socket_path_with(explicit, foreman_socket, xdg_state_home, home)?;
     Ok(ExecAuthContext {
         socket_path,
         expected_peer_uid: euid,
@@ -309,7 +290,6 @@ mod tests {
             resolve_socket_path_with(
                 Some(Path::new("/tmp/explicit.sock")),
                 Some(os("/tmp/foreman.sock")),
-                Some(os("/tmp/legacy.sock")),
                 Some(os("/xdg")),
                 Some(os("/home/user")),
             )
@@ -320,7 +300,6 @@ mod tests {
             resolve_socket_path_with(
                 None,
                 Some(os(" /tmp/foreman.sock ")),
-                Some(os("/tmp/legacy.sock")),
                 Some(os("/xdg")),
                 Some(os("/home/user")),
             )
@@ -331,36 +310,28 @@ mod tests {
             resolve_socket_path_with(
                 None,
                 Some(os("   ")),
-                Some(os("/tmp/legacy.sock")),
                 Some(os("/xdg")),
                 Some(os("/home/user")),
             )
             .unwrap(),
-            PathBuf::from("/tmp/legacy.sock")
+            PathBuf::from("/xdg/foreman/control/foremand.sock")
         );
         assert_eq!(
-            resolve_socket_path_with(None, None, None, Some(os("/xdg")), Some(os("/home/user")))
-                .unwrap(),
+            resolve_socket_path_with(None, None, Some(os("/xdg")), Some(os("/home/user"))).unwrap(),
             PathBuf::from("/xdg/foreman/control/foremand.sock")
         );
         // Relative XDG_STATE_HOME must be ignored per XDG Base Directory spec.
         assert_eq!(
-            resolve_socket_path_with(
-                None,
-                None,
-                None,
-                Some(os("relative/xdg")),
-                Some(os("/home/user")),
-            )
-            .unwrap(),
+            resolve_socket_path_with(None, None, Some(os("relative/xdg")), Some(os("/home/user")))
+                .unwrap(),
             PathBuf::from("/home/user/.local/state/foreman/control/foremand.sock")
         );
         assert!(matches!(
-            resolve_socket_path_with(None, None, None, Some(os("rel")), Some(os("rel_home"))),
+            resolve_socket_path_with(None, None, Some(os("rel")), Some(os("rel_home"))),
             Err(RpcClientError::MissingSocketPath)
         ));
         assert!(matches!(
-            resolve_socket_path_with(None, None, None, None, None),
+            resolve_socket_path_with(None, None, None, None),
             Err(RpcClientError::MissingSocketPath)
         ));
     }

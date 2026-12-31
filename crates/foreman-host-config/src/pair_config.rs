@@ -31,7 +31,6 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "split_min_lines",
     "evidence_repeat",
 ];
-pub const LEGACY_KEYS: &[&str] = &["harness", "model", "effort", "single_verify"];
 pub const IGNORED_KEYS: &[&str] = &[
     "triage",
     "split_threshold",
@@ -122,11 +121,6 @@ pub fn parse_config(source: &str, bytes: &[u8]) -> Result<Map<String, Value>, Pa
 }
 
 pub fn validate_config_key(key: &str) -> Result<(), String> {
-    if LEGACY_KEYS.contains(&key) {
-        return Err(format!(
-            "legacy config key {key:?} has been retired. Use foreman roles set for role selection"
-        ));
-    }
     if !KNOWN_CONFIG_KEYS.contains(&key) && !PAIR_ROLE_KEYS.contains(&key) {
         return Err(format!("unknown config key {key:?}"));
     }

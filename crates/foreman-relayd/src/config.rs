@@ -51,8 +51,6 @@ pub struct RelayFileConfig {
     /// Refuses every lane request that merges a pull request or arms auto-merge.
     #[serde(default)]
     pub pr_only: bool,
-    #[serde(default, rename = "git_base_url", skip_serializing)]
-    _legacy_git_base_url: Option<String>,
     #[serde(default = "default_protected_branches")]
     pub protected_branches: Vec<String>,
     #[serde(default = "default_true")]
@@ -226,21 +224,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_config_accepts_and_drops_the_legacy_git_base_url() {
-        let current = serde_json::json!({ "lane_user": "root" });
-        let legacy =
+    fn file_config_defaults_to_github_and_refuses_unknown_keys() {
+        let file: RelayFileConfig =
+            serde_json::from_value(serde_json::json!({ "lane_user": "root" })).unwrap();
+        assert!(!file.pr_only);
+        let config = RelayConfig::from_file_config(file).unwrap();
+        assert_eq!(
+            config.api_base_url,
+            Url::parse(DEFAULT_GITHUB_API_BASE_URL).unwrap()
+        );
+
+        let unknown =
             serde_json::json!({ "lane_user": "root", "git_base_url": "https://github.com" });
-        for json in [current, legacy] {
-            let file: RelayFileConfig = serde_json::from_value(json).unwrap();
-            let serialized = serde_json::to_value(&file).unwrap();
-            assert!(serialized.get("git_base_url").is_none());
-            assert!(!file.pr_only);
-            let config = RelayConfig::from_file_config(file).unwrap();
-            assert_eq!(
-                config.api_base_url,
-                Url::parse(DEFAULT_GITHUB_API_BASE_URL).unwrap()
-            );
-        }
+        assert!(serde_json::from_value::<RelayFileConfig>(unknown).is_err());
     }
 
     #[test]

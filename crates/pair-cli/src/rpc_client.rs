@@ -144,11 +144,7 @@ fn resolve_socket_path(
         ),
         SocketKind::QaFounder => ("PAIR_QA_FOUNDER_SOCKET", None, QA_FOUNDER_SOCKET),
         SocketKind::Relay => ("FOREMAN_RELAY_SOCKET", None, RELAY_SOCKET),
-        SocketKind::Foremand => (
-            "FOREMAN_SOCKET",
-            Some("FOREMAN_DAEMON_SOCKET"),
-            FOREMAND_LANE_SOCKET_PATH,
-        ),
+        SocketKind::Foremand => ("FOREMAN_SOCKET", None, FOREMAND_LANE_SOCKET_PATH),
     };
     if let Some(path) = non_empty_os_path(env(primary).as_deref())
         .or_else(|| non_empty_os_path(fallback.and_then(&env).as_deref()))

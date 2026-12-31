@@ -66,40 +66,25 @@ fn installs_a_private_executable_wrapper_and_keeps_its_inode_when_current() {
 }
 
 #[test]
-fn reports_drift_without_writes_and_repairs_only_managed_artifacts() {
-    let retired = b"#!/bin/sh\nexec /old/credential-relay/git-remote.js \"$@\"\n";
-    let mut marker_after_limit = vec![b'x'; 64 * 1024];
-    marker_after_limit.extend_from_slice(LEGACY_MARKER);
-    for (gh_before, relay_before, finding) in [
-        (None, None, Some("gh is missing")),
+fn reports_drift_without_writes_and_repairs_only_the_gh_wrapper() {
+    let neighbour_script = b"#!/bin/sh\nexec /old/credential-relay/git-remote.js \"$@\"\n";
+    for (gh_before, finding, repaired) in [
+        (None, Some("gh is missing"), "installed"),
         (
-            Some((&retired[..], 0o700)),
-            Some(&retired[..]),
+            Some((&neighbour_script[..], 0o700)),
             Some("unexpected content"),
+            "refreshed",
         ),
-        (Some((SCRIPT, 0o000)), None, Some("0700")),
-        (Some((SCRIPT, 0o4700)), None, Some("0700")),
-        (
-            Some((SCRIPT, 0o700)),
-            Some(&retired[..]),
-            Some(LEGACY_RELAY),
-        ),
-        (
-            Some((SCRIPT, 0o700)),
-            Some(&b"#!/bin/sh\nexit 0\n"[..]),
-            None,
-        ),
-        (
-            Some((SCRIPT, 0o700)),
-            Some(marker_after_limit.as_slice()),
-            None,
-        ),
+        (Some((SCRIPT, 0o000)), Some("0700"), "refreshed"),
+        (Some((SCRIPT, 0o4700)), Some("0700"), "refreshed"),
+        (Some((SCRIPT, 0o700)), None, "already current"),
     ] {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join(".local/bin");
         create_private_dirs(&bin);
         let gh = bin.join(GH);
-        let relay = bin.join(LEGACY_RELAY);
+        let neighbour = bin.join("git-remote-foreman-relay");
+        write(&neighbour, neighbour_script, 0o700);
         if let Some((bytes, mode)) = gh_before {
             write(&gh, bytes, mode);
             let actual = fs::metadata(&gh).unwrap().mode() & 0o7777;
@@ -124,15 +109,12 @@ fn reports_drift_without_writes_and_repairs_only_managed_artifacts() {
             }
             assert_eq!(actual, mode);
         }
-        if let Some(bytes) = relay_before {
-            write(&relay, bytes, 0o700);
-        }
         let state = |path| {
             fs::metadata(path)
                 .ok()
                 .map(|m| (m.ino(), m.mode(), m.len(), m.mtime_nsec()))
         };
-        let before = (state(&gh), state(&relay));
+        let before = (state(&gh), state(&neighbour));
         let foreman = Path::new(FOREMAN);
         let report = manage(home.path(), foreman, true);
         if let Some(reason) = finding {
@@ -140,24 +122,16 @@ fn reports_drift_without_writes_and_repairs_only_managed_artifacts() {
         } else {
             assert_eq!(report.unwrap(), "current");
         }
-        assert_eq!((state(&gh), state(&relay)), before);
+        assert_eq!((state(&gh), state(&neighbour)), before);
 
-        manage(home.path(), foreman, false).unwrap();
+        assert_eq!(manage(home.path(), foreman, false).unwrap(), repaired);
         assert_eq!(fs::metadata(&gh).unwrap().mode() & 0o7777, 0o700);
         assert_eq!(fs::read(&gh).unwrap(), SCRIPT);
         if gh_before == Some((SCRIPT, 0o700)) {
             assert_eq!(state(&gh), before.0);
         }
-        if let Some(custom) = relay_before.filter(|bytes| *bytes != retired) {
-            assert_eq!(fs::read(&relay).unwrap(), custom);
-            assert_eq!(state(&relay), before.1);
-        } else {
-            assert!(!relay.exists());
-        }
-        assert_eq!(
-            fs::read_dir(bin).unwrap().count(),
-            1 + usize::from(relay.exists())
-        );
+        assert_eq!(state(&neighbour), before.1);
+        assert_eq!(fs::read_dir(bin).unwrap().count(), 2);
     }
 }
 
@@ -232,17 +206,4 @@ fn rejects_unsafe_arguments_before_creating_directories() {
         ));
     }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
-}
-
-#[test]
-fn revalidates_the_legacy_entry_before_unlinking_it() {
-    let bin = tempfile::tempdir().unwrap();
-    let dir = open_trusted_dir_chain(bin.path(), Some(current_euid())).unwrap();
-    let relay = bin.path().join(LEGACY_RELAY);
-    write(&relay, b"custom", 0o700);
-    let inode = fs::metadata(&relay).unwrap().ino();
-    assert!(remove_retired_relay(&dir).is_err());
-    assert_eq!(fs::read(&relay).unwrap(), b"custom");
-    assert_eq!(fs::metadata(&relay).unwrap().ino(), inode);
-    assert_eq!(fs::read_dir(bin.path()).unwrap().count(), 1);
 }

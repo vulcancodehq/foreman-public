@@ -293,7 +293,6 @@ fn socket_env_precedence_command_empty_args_and_streaming_events() {
 
     let out = Command::new(foreman_bin())
         .env("FOREMAN_SOCKET", &sock)
-        .env("FOREMAN_DAEMON_SOCKET", "/nonexistent/legacy.sock")
         .args(["ping", "--json"])
         .output()
         .unwrap();
@@ -310,7 +309,16 @@ fn socket_env_precedence_command_empty_args_and_streaming_events() {
 
     let out = Command::new(foreman_bin())
         .env_remove("FOREMAN_SOCKET")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("HOME")
         .env("FOREMAN_DAEMON_SOCKET", &sock)
+        .args(["ping"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_USAGE_OR_ERROR));
+
+    let out = Command::new(foreman_bin())
+        .env("FOREMAN_SOCKET", &sock)
         .args(["ping"])
         .output()
         .unwrap();
@@ -462,7 +470,6 @@ fn protocol_errors_deadlines_and_missing_socket_env_exit_2_with_command_error_js
     // Missing HOME and XDG_STATE_HOME (or relative paths) fails closed with exit 2.
     let out = Command::new(foreman_bin())
         .env_remove("FOREMAN_SOCKET")
-        .env_remove("FOREMAN_DAEMON_SOCKET")
         .env("XDG_STATE_HOME", "relative/xdg")
         .env_remove("HOME")
         .args(["ping", "--json"])

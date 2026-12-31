@@ -374,6 +374,7 @@ pub fn draft_structural_gaps(
     evidence_gaps(&bullets, path, is_bug, perf_bug, &mut add);
     visual_bug_gap(draft, &touches, policy, is_bug, &mut add);
     intermittent_gaps(bullets.named("Evidence plan (bug)"), &mut add);
+    callers_gap(&bullets, path, &mut add);
     architecture_gaps(&bullets, path, &mut add);
     scope_gap(&bullets, &touch_scope(&draft.lane.touches), &mut add);
     if let Some(policy) = policy {
@@ -565,6 +566,68 @@ fn scope_gap(list: &Bullets<'_>, scope: &TouchScope, add: &mut GapSink<'_>) {
             format!(
                 "touches span {} distinct files (limit {MAX_TOUCH_FILES}) and {} crates, packages or top-level directories (limit {MAX_TOUCH_CRATES}); split the work into smaller blocked-by leaves, or add Scope rationale: explaining why it cannot be split",
                 scope.files, scope.crates
+            ),
+        );
+    }
+}
+
+fn without_angle_spans(text: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some((before, tail)) = rest.split_once('<')
+        && let Some((_, after)) = tail.split_once('>')
+    {
+        kept.push_str(before);
+        kept.push(' ');
+        rest = after;
+    }
+    kept + rest
+}
+
+fn states_reason(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            !["tbd", "todo", "n", "a", "na", "none", "because", "reason"]
+                .iter()
+                .any(|placeholder| word.eq_ignore_ascii_case(placeholder))
+        })
+}
+
+fn cites_symbol(word: &str) -> bool {
+    word.trim_matches(|c: char| !c.is_alphanumeric()) != "path#symbol"
+        && word.split_once('#').is_some_and(|(path, symbol)| {
+            path.contains(char::is_alphanumeric) && symbol.contains(char::is_alphabetic)
+        })
+}
+
+fn names_callers_or_reasoned_absence(value: &str) -> bool {
+    let value = without_angle_spans(value);
+    let value = value.trim_start_matches(|c: char| c.is_whitespace() || "-+*_`".contains(c));
+    let reasoned_absence = value
+        .split_at_checked("none".len())
+        .is_some_and(|(word, reason)| {
+            word.eq_ignore_ascii_case("none")
+                && !reason.starts_with(char::is_alphanumeric)
+                && states_reason(reason)
+        });
+    reasoned_absence || value.split_whitespace().any(cites_symbol)
+}
+
+fn callers_gap(list: &Bullets<'_>, path: Option<&str>, add: &mut GapSink<'_>) {
+    let Some(path @ ("feature" | "bug" | "refactor")) = path else {
+        return;
+    };
+    if !list
+        .named("Callers")
+        .iter()
+        .filter_map(|bullet| bullet.strip_prefix("Callers:"))
+        .any(names_callers_or_reasoned_absence)
+    {
+        add(
+            "callers-required",
+            format!(
+                "{path} needs Callers: naming sibling callers or parity paths as path#symbol, or Callers: none (<reason>)"
             ),
         );
     }

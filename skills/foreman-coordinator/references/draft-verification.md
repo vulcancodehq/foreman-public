@@ -16,6 +16,6 @@ Check that the refinement path fits: re-draft a routine draft that changes an in
 
 Apply checks presence only. Reject a `Scope rationale:` that bundles separable proposals, and a `Commit boundary:` that does not separate async reads from one atomic, fail-closed commit or wrongly claims read-only.
 
-If the brief cites RFCs, apply [RFC grounding](rfc-grounding.md#rfc-grounding).
+Apply [RFC and caller grounding](rfc-grounding.md#rfc-grounding).
 
 Accept a concise draft without implementation steps when interfaces, boundaries, and coverage are clear.

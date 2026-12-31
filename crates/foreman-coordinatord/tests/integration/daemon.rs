@@ -540,6 +540,12 @@ fn mechanical_refusals_are_repaired_before_one_verifier_sees_the_passing_bytes()
             vec![Drafter, Drafter, Verifier],
         ),
         (
+            "missing callers",
+            vec![gaps(&["callers-required"])],
+            None,
+            vec![Drafter, Drafter, Verifier],
+        ),
+        (
             "two in a row",
             vec![
                 gaps(&["refinement-path"]),

@@ -871,7 +871,7 @@ fn brief_context(main: &str) -> Value {
 
 fn offline_draft(base: &str, extra_choices: &str, touches: &str) -> String {
     format!(
-        "## Choices made\n- Keep the format.\n- Refinement path: bug\n{extra_choices}- Done-when coverage:\n  - Item 1: the loader\n\n## Foreman\n```yaml\nlane:\n  base: \"{base}\"\n  touches: [{touches}]\n  reads: []\n  resources: []\n  run_surface: none\n```\n"
+        "## Choices made\n- Keep the format.\n- Refinement path: bug\n- Callers: none (isolated loader)\n{extra_choices}- Done-when coverage:\n  - Item 1: the loader\n\n## Foreman\n```yaml\nlane:\n  base: \"{base}\"\n  touches: [{touches}]\n  reads: []\n  resources: []\n  run_surface: none\n```\n"
     )
 }
 

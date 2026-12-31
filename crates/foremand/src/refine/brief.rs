@@ -84,6 +84,9 @@ fn render_draft_scaffold(issue: &Issue, base: &str, recorded: &str) -> String {
     if !has(evidence) {
         choices.push_str(&format!("{indent}- Evidence plan ({kind}):\n"));
     }
+    if !has("Callers:") {
+        choices.push_str(&format!("{indent}- Callers:\n"));
+    }
     let done_when_count = done_when_items(&issue.body).len();
     if done_when_count > 0 {
         choices.push_str(&format!("{indent}- Done-when coverage:\n"));

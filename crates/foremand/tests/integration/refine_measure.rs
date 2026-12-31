@@ -834,7 +834,7 @@ async fn refine_apply_reads_wrapped_labels_and_stores_them_plain() {
             false,
             "`src/ui/home.tsx`",
             &format!(
-                "{marker} {path}\n{marker} **Visual scenario:** `{VISUAL_SCENARIO_PATH}`\n  **Rendered element:** header\n"
+                "{marker} {path}\n{marker} **Callers:** `src/ui/app.tsx#App`\n{marker} **Visual scenario:** `{VISUAL_SCENARIO_PATH}`\n  **Rendered element:** header\n"
             ),
         );
         request.draft_body = request
@@ -852,6 +852,7 @@ async fn refine_apply_reads_wrapped_labels_and_stores_them_plain() {
             "Refinement path: ",
             "- Evidence plan (bug): Done-when",
             "- Limit: Existing note.",
+            "Callers: `src/ui/app.tsx#App`",
             "- Done-when coverage:\n  - Item 1: implements the feature",
         ] {
             assert!(stored.contains(text), "{text}: {stored}");
@@ -1005,6 +1006,7 @@ async fn refine_brief_scaffolds_a_draft_from_the_issue() {
         for (text, present) in [
             ("<!-- Bug: ", bug),
             ("- Evidence plan (bug):\n", bug),
+            ("- Callers:\n", true),
             ("  base: \"abcdef1\"\n  touches: []\n", true),
             ("old row", false),
         ] {
@@ -1024,12 +1026,18 @@ async fn refine_brief_scaffolds_a_draft_from_the_issue() {
         let touched = template.replace("touches: []", "touches: [src/core/a.rs]");
         let unfilled = apply(touched.clone()).await.unwrap();
         let rules: Vec<_> = unfilled.gaps.iter().map(|gap| gap.rule.as_str()).collect();
-        let missing = ["refinement-path", "evidence-plan"][usize::from(bug)];
-        assert_eq!(rules, [missing, "done-when-unmapped", "done-when-unmapped"]);
+        let mut missing = if bug {
+            vec!["evidence-plan", "callers-required"]
+        } else {
+            vec!["refinement-path"]
+        };
+        missing.extend(["done-when-unmapped"; 2]);
+        assert_eq!(rules, missing);
         let filled = touched
             .replace("<routine|feature|bug|refactor|architecture>", "feature")
             .replace("<bug|refactor|risky change|other>", "other")
             .replace("):\n", "): it fails\n")
+            .replace("- Callers:\n", "- Callers: src/core/a.rs#load\n")
             .replace("Item 1:", "Item 1: loads")
             .replace("Item 2:", "Item 2: saves");
         let applied = apply(filled).await.unwrap();
@@ -1117,6 +1125,38 @@ async fn refine_apply_requires_a_scope_rationale_beyond_the_fanout_limits() {
             assert_eq!(event["unique_touch_files"], unique_files, "{touches:?}");
             assert_eq!(event["touched_crates_count"], buckets, "{touches:?}");
             assert_eq!(event["scope_fanout_triggered"], fanout, "{touches:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_requires_callers_on_non_routine_paths() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    for (path, evidence) in [
+        ("routine", "other"),
+        ("feature", "other"),
+        ("bug", "bug"),
+        ("refactor", "refactor"),
+    ] {
+        for (callers, accepted) in [
+            ("", false),
+            ("- Callers: none.\n", false),
+            ("- Callers: none (isolated new module)\n", true),
+            ("- Callers: src/foo.rs#bar\n", true),
+        ] {
+            let mut request = visual_apply_request_with_choices(true, "src/core/a.rs", callers);
+            request.draft_body = request
+                .draft_body
+                .replace("path: routine", &format!("path: {path}"))
+                .replace("plan (other)", &format!("plan ({evidence})"));
+            let refusals = draft_refusals(&core, request).await;
+            let expected: &[&str] = if accepted || path == "routine" {
+                &[]
+            } else {
+                &["callers-required"]
+            };
+            assert_eq!(refusals, expected, "{path} {callers:?}");
         }
     }
 }

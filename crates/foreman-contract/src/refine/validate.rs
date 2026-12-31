@@ -220,7 +220,7 @@ mod tests {
 
     fn draft(choices_tail: &str, footer: &str) -> String {
         format!(
-            "## Choices made\n- Keep the format.\n- Refinement path: bug\n- Evidence plan (bug): the loader test fails first\n- Done-when coverage:\n  - Item 1: the loader\n{choices_tail}\n## Foreman\n```yaml\nlane:\n  base: \"{MAIN}\"\n  touches: [docs/a.md]\n  reads: []\n  resources: []\n  run_surface: none\n```\n{footer}"
+            "## Choices made\n- Keep the format.\n- Refinement path: bug\n- Callers: none (isolated loader)\n- Evidence plan (bug): the loader test fails first\n- Done-when coverage:\n  - Item 1: the loader\n{choices_tail}\n## Foreman\n```yaml\nlane:\n  base: \"{MAIN}\"\n  touches: [docs/a.md]\n  reads: []\n  resources: []\n  run_surface: none\n```\n{footer}"
         )
     }
 
@@ -422,6 +422,99 @@ mod tests {
                 );
             }
             assert_eq!(result.warnings.len(), designs, "{name}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn non_routine_drafts_need_cited_callers_or_a_reasoned_absence() {
+        let context = json!({
+            "repo": "acme/app", "issue": 1, "issue_type": "Task", "body": BODY,
+            "body_revision": sha256_hex(BODY.as_bytes()), "main": MAIN, "design": false,
+            "visual_qa": null, "unsupported_commands": [], "initial_draft_sha256": null
+        });
+        let context = parse_brief_context(context.to_string().as_bytes()).unwrap();
+        let filed = "- Callers: none (isolated loader)\n";
+        for (callers, accepted) in [
+            ("", false),
+            ("- Callers:\n", false),
+            ("- Callers: none\n", false),
+            ("- Callers: None.\n", false),
+            ("- Callers: `none`\n", false),
+            ("- Callers: none ()\n", false),
+            ("- Callers: n/a\n", false),
+            ("- Callers: TBD\n", false),
+            ("- Callers: nonexistent helper\n", false),
+            ("- Callers: see #12\n", false),
+            ("- Callers: acme/app#12\n", false),
+            ("- Callers: none (<reason>)\n", false),
+            ("- Callers: none (<why>)\n", false),
+            ("- Callers: `none (<reason>)`.\n", false),
+            ("- Callers: none, because <reason>\n", false),
+            ("- Callers: none (TBD)\n", false),
+            ("- Callers: none: todo.\n", false),
+            ("- Callers: none (n/a)\n", false),
+            ("- Callers: none (NA)\n", false),
+            ("- Callers: none (none)\n", false),
+            ("- Callers:\n  none\n", false),
+            ("- Callers:\n  none (<reason>)\n", false),
+            ("- Callers:\n  - none (TBD)\n", false),
+            ("- Callers: path#symbol\n", false),
+            ("- Callers: `path#symbol`\n", false),
+            ("- Callers: <path>#<symbol>\n", false),
+            ("- Callers:\n  <path>#<symbol>\n", false),
+            (filed, true),
+            ("- Callers:\n  none (isolated loader)\n", true),
+            ("- Callers:\n  - none (isolated loader)\n", true),
+            ("- Callers:\n  `none`\n  (isolated loader)\n", true),
+            ("- Callers: none (Foo<T> is a new type)\n", true),
+            ("- Callers: none (no reason to share: a new module)\n", true),
+            ("- Callers:\n  src/foo.rs#bar\n", true),
+            ("- Callers:\n  the reader\n  `src/foo.rs#bar`\n", true),
+            ("- Callers: src/foo.tsx#Table<Row>\n", true),
+            ("- Callers: none, because the module is new\n", true),
+            ("- Callers: `none` (isolated new module)\n", true),
+            ("- Callers: src/foo.rs#bar\n", true),
+            (
+                "- Callers: the reader `src/foo.rs#bar`, and its parity\n",
+                true,
+            ),
+            (
+                "- Callers:\n  - `src/foo.go#Bar`\n  - `src/foo.ts#bar`\n",
+                true,
+            ),
+        ] {
+            for (path, evidence, rule) in [
+                ("feature", "other", Some("callers-required")),
+                ("bug", "bug", Some("callers-required")),
+                ("refactor", "refactor", Some("callers-required")),
+                ("routine", "other", None),
+                ("architecture", "risky change", Some("architecture-callers")),
+            ] {
+                let text = draft("", "")
+                    .replace(filed, callers)
+                    .replace("path: bug", &format!("path: {path}"))
+                    .replace("plan (bug)", &format!("plan ({evidence})"));
+                let result = validate_draft(&context, &text, |paths| {
+                    Ok(paths.iter().map(|path| (path.clone(), false)).collect())
+                })
+                .unwrap();
+                let found: Vec<_> = result
+                    .gaps
+                    .iter()
+                    .map(|gap| gap.rule.as_str())
+                    .filter(|rule| rule.contains("callers"))
+                    .collect();
+                let refused = if path == "architecture" {
+                    matches!(callers, "" | "- Callers:\n")
+                } else {
+                    !accepted
+                };
+                let expected: Vec<_> = rule.into_iter().filter(|_| refused).collect();
+                assert_eq!(found, expected, "{path} {callers:?}: {result:?}");
+                if path != "architecture" {
+                    assert_eq!(result.valid, expected.is_empty(), "{path}: {result:?}");
+                }
+            }
         }
     }
 

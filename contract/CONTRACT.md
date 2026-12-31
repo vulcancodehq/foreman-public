@@ -235,7 +235,7 @@ The table covers every named schema property. “Read by” names commands whose
 
 ### 2.2 Validation
 
-The schema is [`schema/foreman-config.schema.json`](schema/foreman-config.schema.json) in this repository. Parsing fills missing `milestones`, `implementer`, `lanes`, `verification`, and `budget` with `{}`, and `serial_resources` and `hotspots` with `[]`; schema defaults then fill their defined properties. A `contract` value other than `2` is refused before schema validation; version 1 gets the migration message described in §10. Every command that parses the config refuses an invalid file.
+The schema is [`schema/foreman-config.schema.json`](schema/foreman-config.schema.json) in this repository. Parsing fills missing `milestones`, `implementer`, `lanes`, `verification`, and `budget` with `{}`, and `serial_resources` and `hotspots` with `[]`; schema defaults then fill their defined properties. A `contract` value other than `2` is refused before schema validation. Every command that parses the config refuses an invalid file.
 
 `lanes.soft_doc_touches` accepts repository-relative Markdown paths and globs with a filename stem before `.md`, `.mdx` or `.markdown`. Paths must omit surrounding whitespace and `..` segments. A selector may append `#section` with a non-empty anchor containing neither whitespace nor `#`. An unanchored selector covers the whole matching file and all its anchors. An anchored selector covers only the exact anchor on matching paths. For example, `docs/setup.md#roles-file` covers that section, while `docs/setup.md` covers the entire file.
 
@@ -665,7 +665,7 @@ Only native local blocked-by edges among the Epic's open direct leaves establish
 
 The snapshot format (§11) has its own version; changing it does not change `contract`. The output format (§12) also has its own version; changing it never changes `contract`.
 
-**Version 2 (2026-09-29).** Version 2 removes `implementer.harness`. To migrate from version 1, set `contract: 2`, delete `implementer.harness`, and configure the role with `foreman roles set implementer`. Version 2 accepts old role keys in `pair` and warns about each key.
+**Version 2 (2026-09-29).** Version 2 removes `implementer.harness`. Version 2 accepts old role keys in `pair` and warns about each key.
 
 ## 11. Snapshot format
 

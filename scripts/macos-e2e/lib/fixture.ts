@@ -21,7 +21,6 @@ implementer:
       harness: claude
       model: synthetic/scripted
       effort: medium
-      min_credits_usd: 0
 merge:
   required_checks: [CI]
 `;

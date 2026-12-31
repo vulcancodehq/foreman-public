@@ -1,5 +1,5 @@
 description: >
-  Version 1 rejects with the migration guidance even when its old implementer shape is valid.
+  An unsupported contract version 1 is rejected with config-invalid before schema validation.
 config: |
   contract: 1
   areas: [app]

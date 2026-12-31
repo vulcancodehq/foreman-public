@@ -825,17 +825,12 @@ pub fn parse_config(text: &str) -> Result<ForemanConfig, ConfigError> {
         return Err(ConfigError("not a YAML mapping".to_owned()));
     };
 
-    if let Some(contract) = obj.get("contract") {
-        if contract.as_u64() == Some(1) {
-            return Err(ConfigError(
-                "migrate from contract 1 by setting contract: 2, deleting implementer.harness, and configuring the role with foreman roles set implementer".to_owned(),
-            ));
-        }
-        if contract.as_u64() != Some(CONTRACT_VERSION) {
-            return Err(ConfigError(format!(
-                "contract {contract} is not supported; this foreman supports contract {CONTRACT_VERSION}"
-            )));
-        }
+    if let Some(contract) = obj.get("contract")
+        && contract.as_u64() != Some(CONTRACT_VERSION)
+    {
+        return Err(ConfigError(format!(
+            "contract {contract} is not supported; this foreman supports contract {CONTRACT_VERSION}"
+        )));
     }
 
     for key in [

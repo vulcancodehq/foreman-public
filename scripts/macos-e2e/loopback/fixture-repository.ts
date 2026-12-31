@@ -65,7 +65,6 @@ implementer:
       harness: claude
       model: synthetic/scripted
       effort: medium
-      min_credits_usd: 0
 pr_check:
   name: ${PR_CHECK}
   setup: none

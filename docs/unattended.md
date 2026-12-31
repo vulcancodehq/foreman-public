@@ -41,7 +41,17 @@ telegram:
   chat_id: 1000
 ```
 
-Optional keys are `extra_required_checks`, `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `fallback_judge`, `budgets.max_lint_repairs` (`2`, from `0` to `4`), `budgets.max_refine_rounds` (`2`, from `1` to `4`) and `telegram.api_url`. The token file needs mode `0600`.
+Optional keys are `extra_required_checks`, `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `fallback_judge`, `budgets.max_lint_repairs` (`2`, from `0` to `4`), `budgets.max_refine_rounds` (`2`, from `1` to `4`), `notifier`, `telegram`, `telegram.api_url` and `telegram.alert_filter`. The token file needs mode `0600`.
+
+`notifier` tells where alerts go. `kind: none` only records them, as does a file without `notifier` and `telegram`. Watch `open_holds` in `health.json` then. `kind: telegram` takes the keys of `telegram`, which is its alias. Only one of the two keys may be set. `alert_filter` lists the only [statuses](#alerts) to send. An alert that is not meant to be sent counts as delivered when it is raised, so a later change of the notifier does not send it. An alert that already waited for a retry keeps waiting, and counts in `undelivered_alerts`, until a notifier sends its status.
+
+```yaml
+notifier:
+  kind: telegram
+  token_file: /home/founder/.config/foreman/telegram-token
+  chat_id: 1000
+  alert_filter: [needs_decision, budget_exhausted, emergency_stop]
+```
 
 `fallback_judge` names a second model for refinements. It takes `harness` (`claude` or `codex`), `model`, and optionally `effort` and an absolute `command`. It runs as `judge.user` with the same home, checkout and time limit, so it needs no other `sudo` rule, but that account needs a login for it.
 
@@ -92,7 +102,8 @@ The goal file has the same access rules. `select` is a [goal](../contract/CONTRA
 }
 ```
 
-- `case_ids` is required. It admits only issues with the title `Performance regression: <case_id>` for a listed case.
+- `case_ids` is required. It admits only issues with the title `<case_title_prefix><case_id>` for a listed case.
+- `case_title_prefix` is `Performance regression: ` by default. It takes 1 to 128 printable ASCII characters and may not be blank.
 - `allowed_issues` limits a trial to these issues.
 - `admission_check_url` receives `issue` and `case_id` as query parameters before a refinement, a refresh and a launch. It must answer `{"issue", "case_id", "active": true, "expires_at": <future Unix seconds>}`. Any other answer refuses the issue.
 
@@ -210,6 +221,7 @@ The daemon writes `<state_dir>/health.json` after each pass and when a judge job
 - `daemon_sync_age` and `oldest_undelivered_alert_age` are in seconds.
 - `draining` and `emergency_stopped` give the mode.
 - `wakes_today`, `open_judges`, `open_lanes`, `undelivered_alerts` and `uncertain_alerts` are counters.
+- `open_holds` counts the issues that wait for you, whatever the notifier sends, and one more for an emergency stop. An issue counts while its handoff is held, or after a `needs_decision`, `budget_exhausted` or `ui_qa_required` alert until a later judge, lane or ready pull request. An issue that you close without one of these still counts. An issue that waits again for the same reason counts again, although its alert is not repeated. An alert that an earlier release raised, before this counter existed, counts only if the daemon meets the same refusal again. A broken handoff does not count, because its lane may still fix it.
 - `active_judge` is present only while a judge job is open. It has the `role` (`drafter`, `verifier` or `wake`) and the `issue`. It stays if the judge may still run after its job failed.
 
 ## Host observer

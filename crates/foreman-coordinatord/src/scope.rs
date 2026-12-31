@@ -16,7 +16,8 @@ use url::Url;
 use crate::config::{read_private, require_http};
 use crate::error::{CoordError, CoordResult};
 
-const CASE_TITLE: &str = "Performance regression: ";
+const DEFAULT_CASE_TITLE_PREFIX: &str = "Performance regression: ";
+const MAX_CASE_TITLE_PREFIX: usize = 128;
 const MAX_CASE_ID: usize = 64;
 
 #[derive(Deserialize)]
@@ -27,6 +28,8 @@ struct GoalFile {
     #[serde(default)]
     allowed_issues: Option<BTreeSet<u64>>,
     case_ids: BTreeSet<String>,
+    #[serde(default)]
+    case_title_prefix: Option<String>,
     #[serde(default)]
     admission_check_url: Option<String>,
 }
@@ -48,9 +51,15 @@ impl CaseId {
         &self.0
     }
 
-    fn of_title(title: &str) -> Option<Self> {
-        Self::parse(title.strip_prefix(CASE_TITLE)?.trim())
+    fn of_title(title: &str, prefix: &str) -> Option<Self> {
+        Self::parse(title.strip_prefix(prefix)?.trim())
     }
+}
+
+fn is_title_prefix(prefix: &str) -> bool {
+    prefix.len() <= MAX_CASE_TITLE_PREFIX
+        && !prefix.trim().is_empty()
+        && prefix.bytes().all(|b| matches!(b, b' '..=b'~'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +74,7 @@ pub struct GoalPolicy {
     input: GoalInput,
     allowed_issues: Option<BTreeSet<u64>>,
     case_ids: BTreeSet<CaseId>,
+    case_title_prefix: String,
     pub admission_check: Option<Url>,
 }
 
@@ -98,6 +108,14 @@ impl GoalPolicy {
         if case_ids.is_empty() {
             return Err(refuse("case_ids must name at least one case".into()));
         }
+        let case_title_prefix = file
+            .case_title_prefix
+            .unwrap_or_else(|| DEFAULT_CASE_TITLE_PREFIX.to_owned());
+        if !is_title_prefix(&case_title_prefix) {
+            return Err(refuse(format!(
+                "case_title_prefix must be 1 to {MAX_CASE_TITLE_PREFIX} printable ASCII characters and not blank"
+            )));
+        }
         let admission_check = file
             .admission_check_url
             .as_deref()
@@ -116,6 +134,7 @@ impl GoalPolicy {
             input: GoalInput { goal },
             allowed_issues: file.allowed_issues,
             case_ids,
+            case_title_prefix,
             admission_check,
         };
         if !policy.is_bounded() {
@@ -162,7 +181,7 @@ impl GoalPolicy {
         {
             return Err(OutOfScope::NotAllowed);
         }
-        CaseId::of_title(&issue.title)
+        CaseId::of_title(&issue.title, &self.case_title_prefix)
             .filter(|case| self.case_ids.contains(case))
             .ok_or(OutOfScope::UnknownCase)
     }
@@ -200,5 +219,62 @@ impl GoalPolicy {
             }
         }
         snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn goal(prefix: Option<&str>) -> CoordResult<GoalPolicy> {
+        let mut goal = json!({
+            "version": 1, "select": {"all": [{"type": "Bug"}]}, "allowed_issues": [1],
+            "case_ids": ["linux:linux-upgrade-doctor"],
+        });
+        if let Some(prefix) = prefix {
+            goal["case_title_prefix"] = json!(prefix);
+        }
+        GoalPolicy::from_json(goal.to_string().as_bytes())
+    }
+
+    #[test]
+    fn a_goal_admits_only_titles_with_its_prefix() {
+        for (prefix, admitted, refused) in [
+            (None, "Performance regression: ", "E2E failure: "),
+            (
+                Some("E2E failure: "),
+                "E2E failure: ",
+                "Performance regression: ",
+            ),
+        ] {
+            let policy = goal(prefix).unwrap();
+            let admit = |prefix: &str| {
+                let title = format!("{prefix}linux:linux-upgrade-doctor");
+                CaseId::of_title(&title, &policy.case_title_prefix)
+            };
+            assert_eq!(admit(admitted).as_ref(), policy.case_ids.first());
+            assert_eq!(admit(refused), None);
+        }
+    }
+
+    #[test]
+    fn a_title_prefix_is_bounded_printable_ascii() {
+        let longest = "x".repeat(128);
+        assert!(goal(Some(&longest)).is_ok());
+        let too_long = "x".repeat(129);
+        for prefix in [
+            "",
+            "  ",
+            &too_long,
+            "E2E\n",
+            "E2E\r",
+            "E2E\t",
+            "E2E\u{7f}",
+            "é: ",
+        ] {
+            assert!(goal(Some(prefix)).is_err(), "{prefix:?}");
+        }
+        let unknown = br#"{"version":1,"select":{"all":[{"type":"Bug"}]},"case_ids":["a"],"allowed_issues":[1],"title_prefix":"x"}"#;
+        assert!(GoalPolicy::from_json(unknown).is_err());
     }
 }

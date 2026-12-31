@@ -12,7 +12,7 @@ use foreman_coordinatord::engine::{Dependencies, Engine};
 use foreman_coordinatord::judge::{
     BoxFuture, JudgeError, JudgeOutput, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner,
 };
-use foreman_coordinatord::notify::TelegramSender;
+use foreman_coordinatord::notify::{Notifier, TelegramSender};
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_protocol::{ERR_INTERNAL, HarnessKind, RpcError};
 use foreman_runtime::ProcessIdentity;
@@ -645,6 +645,8 @@ pub struct World {
     pub goal: Value,
     pub budgets: Value,
     pub fallback: Value,
+    /// Replaces the `telegram` key if it is not null.
+    pub notifier: Value,
     pub protect_labels: Vec<String>,
     pub extra_checks: Value,
     web: MockServer,
@@ -723,6 +725,7 @@ impl World {
                 "max_review_rounds": 4, "wake_timeout_secs": 60, "max_lane_wall_secs": 3600,
             }),
             fallback: Value::Null,
+            notifier: Value::Null,
             protect_labels: Vec::new(),
             extra_checks: json!([]),
             web,
@@ -738,7 +741,7 @@ impl World {
 
     pub fn config_value(&self) -> Value {
         let path = |name: &str| self.dir.path().join(name);
-        json!({
+        let mut config = json!({
             "repo": REPO, "goal_path": path("goal.json"), "state_dir": self.dir.path(),
             "foremand_socket": path("foremand.sock"), "reviewer_socket": path("reviewer.sock"),
             "broker_socket": path("broker.sock"), "reviewer_app_id": REVIEWER_APP,
@@ -748,8 +751,17 @@ impl World {
             "judge": {"user": "foreman-judge", "home": "/home/foreman-judge", "harness": "claude",
                       "model": "opus", "exchange_dir": "/srv/foreman-judge"},
             "fallback_judge": self.fallback,
-            "telegram": {"token_file": path("token"), "chat_id": 9, "api_url": self.web.uri()},
-        })
+        });
+        if self.notifier.is_null() {
+            config["telegram"] = self.telegram();
+        } else {
+            config["notifier"] = self.notifier.clone();
+        }
+        config
+    }
+
+    pub fn telegram(&self) -> Value {
+        json!({"token_file": self.dir.path().join("token"), "chat_id": 9, "api_url": self.web.uri()})
     }
 
     pub fn config(&self) -> CoordinatorConfig {
@@ -768,11 +780,14 @@ impl World {
         let config = self.config();
         config.validate().unwrap();
         let goal = GoalPolicy::from_json(self.goal.to_string().as_bytes()).unwrap();
-        let telegram = TelegramSender::new(&config.telegram.api_url, "1:t".to_owned().into(), 9);
+        let notifier = config.telegram_sink().map_or(Notifier::None, |telegram| {
+            let token = "1:t".to_owned().into();
+            Notifier::Telegram(TelegramSender::new(telegram, token).unwrap())
+        });
         let dependencies = Dependencies {
             judge,
             clock: self.clock.clone(),
-            telegram: telegram.unwrap(),
+            notifier,
         };
         self.rt
             .block_on(async { Engine::new(config, goal, dependencies) })

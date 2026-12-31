@@ -10,6 +10,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::{CoordError, CoordResult};
+use crate::notify::AlertStatus;
 
 fn default_route() -> String {
     "default".to_owned()
@@ -101,7 +102,19 @@ pub struct CoordinatorConfig {
     #[serde(default)]
     pub fallback_judge: Option<JudgeOverride>,
     pub budgets: Budgets,
-    pub telegram: TelegramConfig,
+    /// Where alerts go. Without it and `telegram`, they are only recorded.
+    #[serde(default)]
+    pub notifier: Option<NotifierConfig>,
+    /// Alias of a `notifier` of the kind `telegram`. Only one of the two may be set.
+    #[serde(default)]
+    pub telegram: Option<TelegramConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NotifierConfig {
+    None {},
+    Telegram(TelegramConfig),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -177,6 +190,9 @@ pub struct TelegramConfig {
     pub chat_id: i64,
     #[serde(default = "default_telegram_api")]
     pub api_url: String,
+    /// The only statuses that are sent. Every status is sent without it.
+    #[serde(default)]
+    pub alert_filter: Option<BTreeSet<AlertStatus>>,
 }
 
 pub(crate) fn read_private(path: &Path) -> CoordResult<Vec<u8>> {
@@ -187,6 +203,15 @@ pub(crate) fn read_private(path: &Path) -> CoordResult<Vec<u8>> {
 }
 
 impl TelegramConfig {
+    fn validate(&self) -> CoordResult<()> {
+        if !self.token_file.is_absolute() {
+            return Err(CoordError::Config(
+                "telegram.token_file must be an absolute path".into(),
+            ));
+        }
+        require_http(&self.api_url).map(drop)
+    }
+
     pub fn read_token(&self) -> CoordResult<SecretString> {
         let policy = TrustedFilePolicy::private_secret(current_euid());
         let bytes = read_trusted_bytes(&self.token_file, &policy)
@@ -232,7 +257,6 @@ impl CoordinatorConfig {
             ("broker_socket", &self.broker_socket),
             ("judge.home", &self.judge.home),
             ("judge.exchange_dir", &self.judge.exchange_dir),
-            ("telegram.token_file", &self.telegram.token_file),
         ] {
             if !path.is_absolute() {
                 return refuse(format!("{key} must be an absolute path"));
@@ -266,14 +290,33 @@ impl CoordinatorConfig {
         if cycling.filter(|check| check.perf_cycles.is_some()).count() > 1 {
             return refuse("only one of extra_required_checks may set perf_cycles".into());
         }
-        for url in [&self.github_api_url, &self.telegram.api_url] {
-            require_http(url)?;
+        require_http(&self.github_api_url)?;
+        if self.notifier.is_some() && self.telegram.is_some() {
+            return refuse("set notifier or its alias telegram, not both".into());
+        }
+        if let Some(telegram) = self.telegram_sink() {
+            telegram.validate()?;
         }
         self.budgets.validate()?;
         if let Some(fallback) = &self.fallback_judge {
             fallback.validate("fallback_judge")?;
         }
         self.judge.validate()
+    }
+
+    /// The Telegram chat that gets the alerts, or `None` if they are only recorded.
+    pub fn telegram_sink(&self) -> Option<&TelegramConfig> {
+        match &self.notifier {
+            Some(NotifierConfig::Telegram(telegram)) => Some(telegram),
+            Some(NotifierConfig::None {}) => None,
+            None => self.telegram.as_ref(),
+        }
+    }
+
+    /// The statuses of the alerts that are sent, or `None` for all. Other alerts are only recorded.
+    pub(crate) fn sent_statuses(&self) -> Option<BTreeSet<AlertStatus>> {
+        self.telegram_sink()
+            .map_or_else(|| Some(BTreeSet::new()), |sink| sink.alert_filter.clone())
     }
 
     pub fn control_socket(&self) -> PathBuf {
@@ -406,5 +449,79 @@ impl JudgeConfig {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(sink: &str) -> CoordResult<CoordinatorConfig> {
+        let yaml = format!(
+            "
+repo: acme/app
+goal_path: /goal.json
+state_dir: /state
+foremand_socket: /foremand.sock
+reviewer_app_id: 1
+judge: {{ user: foreman-judge, home: /judge, harness: claude, model: opus, exchange_dir: /srv/judge }}
+budgets:
+  max_daily_wakes: 1
+  max_wakes_per_issue: 1
+  max_lane_attempts_per_issue: 1
+  max_review_rounds: 1
+  wake_timeout_secs: 1
+  max_lane_wall_secs: 1
+{sink}"
+        );
+        let config: CoordinatorConfig = serde_yaml_ng::from_str(&yaml)
+            .map_err(|error| CoordError::Config(error.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn alerts_go_to_telegram_only_if_one_key_names_it() {
+        for sink in ["", "notifier: { kind: none }"] {
+            assert!(load(sink).unwrap().telegram_sink().is_none(), "{sink}");
+        }
+        for sink in [
+            "telegram: { token_file: /token, chat_id: 9 }",
+            "notifier: { kind: telegram, token_file: /token, chat_id: 9 }",
+        ] {
+            let config = load(sink).unwrap();
+            let telegram = config.telegram_sink().unwrap();
+            assert_eq!(telegram.token_file, Path::new("/token"), "{sink}");
+            assert_eq!(telegram.chat_id, 9, "{sink}");
+            assert_eq!(telegram.api_url, default_telegram_api(), "{sink}");
+            assert_eq!(telegram.alert_filter, None, "{sink}");
+        }
+        let filtered = load(
+            "notifier: { kind: telegram, token_file: /token, chat_id: 9, alert_filter: [emergency_stop] }",
+        );
+        assert_eq!(
+            filtered.unwrap().telegram_sink().unwrap().alert_filter,
+            Some(BTreeSet::from([AlertStatus::EmergencyStop]))
+        );
+    }
+
+    #[test]
+    fn a_notifier_that_is_ambiguous_or_malformed_is_refused() {
+        for sink in [
+            "notifier: { kind: none }\ntelegram: { token_file: /token, chat_id: 9 }",
+            "notifier: { kind: none, token_file: /token }",
+            "notifier: { kind: none, alert_filter: [emergency_stop] }",
+            "notifier: { kind: telegram, token_file: /token, chat_id: 9, extra: 1 }",
+            "notifier: { kind: telegram, token_file: token, chat_id: 9 }",
+            "notifier: { kind: telegram, token_file: /token, chat_id: 9, api_url: 'ftp://host' }",
+            "notifier: { kind: telegram, token_file: /token, chat_id: 9, alert_filter: [unknown] }",
+            "notifier: { kind: telegram }",
+            "notifier: { kind: email }",
+            "notifier: {}",
+            "telegram: { token_file: token, chat_id: 9 }",
+            "telegram: { token_file: /token, chat_id: 9, api_url: 'ftp://host' }",
+        ] {
+            assert!(load(sink).is_err(), "{sink}");
+        }
     }
 }

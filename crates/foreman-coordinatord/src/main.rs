@@ -8,7 +8,7 @@ use foreman_coordinatord::config::CoordinatorConfig;
 use foreman_coordinatord::control::{self, ControlOp, InspectParams};
 use foreman_coordinatord::engine::{Dependencies, Engine, stop_offline};
 use foreman_coordinatord::judge::SudoJudge;
-use foreman_coordinatord::notify::TelegramSender;
+use foreman_coordinatord::notify::Notifier;
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_coordinatord::{CoordError, CoordResult};
 use foreman_ipc::{
@@ -128,7 +128,7 @@ fn engine(config: CoordinatorConfig) -> CoordResult<Engine> {
     let dependencies = Dependencies {
         judge: judge(&config),
         clock: Arc::new(SystemClock),
-        telegram: TelegramSender::from_config(&config.telegram)?,
+        notifier: Notifier::from_config(&config)?,
     };
     Engine::new(config, goal, dependencies)
 }

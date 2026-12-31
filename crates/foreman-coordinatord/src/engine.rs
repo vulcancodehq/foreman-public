@@ -29,7 +29,7 @@ use crate::inspect::MAX_OPEN;
 use crate::judge::{
     JudgeError, JudgeOutput, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn,
 };
-use crate::notify::{Alert, AlertReason, AlertStatus, Delivery, TelegramSender};
+use crate::notify::{Alert, AlertReason, AlertStatus, Delivery, Notifier};
 use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
 use crate::state::{Cap, CoordinatorState, HandoffState, Reservation, Work};
@@ -72,7 +72,7 @@ impl Mode {
 pub struct Dependencies {
     pub judge: Arc<dyn JudgeRunner>,
     pub clock: Arc<dyn Clock>,
-    pub telegram: TelegramSender,
+    pub notifier: Notifier,
 }
 
 pub struct Engine {
@@ -84,7 +84,7 @@ pub struct Engine {
     http: reqwest::Client,
     judge: Arc<dyn JudgeRunner>,
     clock: Arc<dyn Clock>,
-    telegram: Result<TelegramSender, String>,
+    notifier: Result<Notifier, String>,
     mode: watch::Sender<Mode>,
     /// Held while an action is requested, so a stop never overlooks one in flight.
     admission: Mutex<()>,
@@ -209,20 +209,20 @@ impl Engine {
         goal: GoalPolicy,
         dependencies: Dependencies,
     ) -> CoordResult<Self> {
-        let state = CoordinatorState::open(&config.database())?;
+        let state = CoordinatorState::open(&config.database(), config.sent_statuses())?;
         let Dependencies {
             judge,
             clock,
-            telegram,
+            notifier,
         } = dependencies;
-        Self::assemble((config, goal, state), judge, clock, Ok(telegram))
+        Self::assemble((config, goal, state), judge, clock, Ok(notifier))
     }
 
     fn assemble(
         (config, goal, state): (CoordinatorConfig, GoalPolicy, CoordinatorState),
         judge: Arc<dyn JudgeRunner>,
         clock: Arc<dyn Clock>,
-        telegram: Result<TelegramSender, String>,
+        notifier: Result<Notifier, String>,
     ) -> CoordResult<Self> {
         let services = Services::new(&config, goal.wire());
         let github = GitHubReader::new(
@@ -244,7 +244,7 @@ impl Engine {
             goal,
             judge,
             clock,
-            telegram,
+            notifier,
             mode: watch::Sender::new(Mode::Running),
             admission: Mutex::new(()),
             sync_at: watch::Sender::new(None),
@@ -589,12 +589,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Sends every pending alert. A refused one stays pending for the next pass.
+    /// Sends the pending alerts that the notifier wants. A refused one stays pending for the next pass.
     pub async fn deliver_alerts(&self) -> CoordResult<()> {
-        let telegram = self
-            .telegram
+        let notifier = self
+            .notifier
             .as_ref()
             .map_err(|error| CoordError::Config(error.clone()))?;
+        let Notifier::Telegram(telegram) = notifier else {
+            return Ok(());
+        };
         while let Some(alert) = self.state.begin_delivery(self.now()).await? {
             let outcome = match alert.render() {
                 Ok(text) => telegram.send(&text).await,
@@ -621,7 +624,8 @@ impl Engine {
 
     pub async fn health(&self) -> CoordResult<HealthReport> {
         let now = self.now();
-        let counters = self.state.counters(now).await?;
+        let mut counters = self.state.counters(now).await?;
+        counters.open_holds += u32::from(self.mode() == Mode::Stopped);
         let sync_at = *self.sync_at.borrow();
         let active_judge = *self.active_judge.borrow();
         Ok(HealthReport {

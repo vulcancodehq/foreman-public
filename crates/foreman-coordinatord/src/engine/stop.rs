@@ -10,7 +10,7 @@ use crate::config::CoordinatorConfig;
 use crate::error::{CoordError, CoordResult};
 use crate::health::write_atomic;
 use crate::judge::JudgeRunner;
-use crate::notify::{Alert, AlertStatus, TelegramSender};
+use crate::notify::{Alert, AlertStatus, Notifier};
 use crate::scope::GoalPolicy;
 use crate::state::CoordinatorState;
 
@@ -59,18 +59,19 @@ pub async fn stop_offline(
     let written = write_interlock(&config, &report);
     report.check("interlock", written);
 
-    let opened = CoordinatorState::open(&config.database()).map_err(CoordError::from);
+    let sent = config.sent_statuses();
+    let opened = CoordinatorState::open(&config.database(), sent.clone()).map_err(CoordError::from);
     let (state, scratch) = match report.check("state", opened) {
         Some(state) => (state, None),
         None => {
             let dir = tempfile::TempDir::new()?;
-            let state = CoordinatorState::open(&dir.path().join("state.db"))?;
+            let state = CoordinatorState::open(&dir.path().join("state.db"), sent)?;
             (state, Some(dir))
         }
     };
-    let telegram = TelegramSender::from_config(&config.telegram).map_err(|error| error.to_string());
+    let notifier = Notifier::from_config(&config).map_err(|error| error.to_string());
     let parts = (config.clone(), GoalPolicy::closed()?, state);
-    let engine = Engine::assemble(parts, judge, clock, telegram)?;
+    let engine = Engine::assemble(parts, judge, clock, notifier)?;
     Box::pin(engine.stop_everything(&mut report)).await;
     report.judge_killed &= scratch.is_none();
     let closed = engine.state().shutdown().await.map_err(CoordError::from);

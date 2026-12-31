@@ -1783,6 +1783,7 @@ fn a_lane_ends_at_its_wall_clock_and_an_issue_at_its_attempts() {
         .filter(|s| *s == "budget_exhausted")
         .count();
     assert_eq!(exhausted, 3);
+    assert_eq!(open_holds(&world, &engine), 1);
 }
 
 #[test]
@@ -1803,6 +1804,7 @@ fn wakes_end_at_their_caps() {
         assert_eq!(world.alerts(), ["budget_exhausted"], "{cap}");
         assert_eq!(live_applies(&world), 0);
         assert_eq!(work_state(&world, &engine, &revision), Some(state), "{cap}");
+        assert_eq!(open_holds(&world, &engine), 1, "{cap}");
     }
 }
 
@@ -3261,6 +3263,11 @@ fn a_judge_that_may_still_run_keeps_every_other_judge_away() {
 
 fn health_file(world: &World) -> Value {
     serde_json::from_slice(&std::fs::read(world.config().health_file()).unwrap()).unwrap()
+}
+
+fn open_holds(world: &World, engine: &Engine) -> u32 {
+    let health = world.rt.block_on(engine.health()).unwrap();
+    health.counters.open_holds
 }
 
 /// The number of open judges, and the judge that the health names.
@@ -5162,4 +5169,333 @@ fn transient_telegram_failures_during_mid_pass_flush_do_not_abort_refinement() {
             "HTTP {status}"
         );
     }
+}
+
+/// Every alert that is stored, oldest first, with its delivery state.
+fn ledger(world: &World) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(world.config().database()).unwrap();
+    let mut rows = conn
+        .prepare("SELECT source_id, state FROM delivery_ledger ORDER BY created_at, rowid")
+        .unwrap();
+    let rows = rows.query_map((), |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+fn store_alert(world: &World, source: &str, state: &str) {
+    let conn = rusqlite::Connection::open(world.config().database()).unwrap();
+    let alert = json!({"status": "circuit_breaker"}).to_string();
+    conn.execute(
+        "INSERT INTO delivery_ledger VALUES (?1, 'o', 'telegram', ?2, ?3, ?4, ?4)",
+        (source, alert, state, NOW - 1),
+    )
+    .unwrap();
+}
+
+fn telegram_only(world: &World, statuses: Value) -> Value {
+    let mut notifier = world.telegram();
+    notifier["kind"] = json!("telegram");
+    notifier["alert_filter"] = statuses;
+    notifier
+}
+
+#[test]
+fn a_host_without_a_notifier_counts_its_holds_and_stops_offline() {
+    let mut world = World::new();
+    world.goal["case_title_prefix"] = json!("E2E failure: ");
+    world.goal["case_ids"] = json!(["linux:linux-upgrade-doctor"]);
+    world.notifier = json!({"kind": "none"});
+    let refined = |touches: &str| {
+        let mut facts = world.facts();
+        facts.refined(touches);
+        facts.issues.get_mut(&ISSUE).unwrap()["title"] =
+            json!("E2E failure: linux:linux-upgrade-doctor");
+    };
+    refined("db/migrations/2.sql");
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    let engine = world.restart(engine);
+    assert_eq!(open_holds(&world, &engine), 1);
+    refined("web/server/listing.ts#readPage");
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 1);
+    assert_eq!(open_holds(&world, &engine), 0, "a lane works on it again");
+    world.rt.block_on(engine.state().shutdown()).unwrap();
+    drop(engine);
+
+    let stop = stop_offline(world.config(), world.judge.clone(), world.clock.clone());
+    let report = world.rt.block_on(stop).unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert!(world.facts().telegram.is_empty());
+    assert_eq!(health_file(&world)["open_holds"], 1);
+}
+
+#[test]
+fn an_alert_that_is_not_sent_is_settled_when_raised_and_leaves_earlier_ones_alone() {
+    let launch = format!("launch:{ISSUE}");
+    for (filter, wanted) in [
+        (None, None),
+        (Some(json!([])), None),
+        (Some(json!(["emergency_stop"])), None),
+        (Some(json!(["needs_decision"])), Some("needs_decision")),
+    ] {
+        let mut world = World::new();
+        let engine = world.started();
+        store_alert(&world, "refused", "pending");
+        store_alert(&world, "interrupted", "uncertain");
+        world.facts().telegram_status = [429].into();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().telegram.len(), 1);
+        world.facts().telegram.clear();
+
+        world.notifier = filter.clone().map_or_else(
+            || json!({"kind": "none"}),
+            |statuses| telegram_only(&world, statuses),
+        );
+        world.facts().refined("db/migrations/2.sql");
+        let engine = world.restart(engine);
+        world.rt.block_on(engine.pass()).unwrap();
+        let rows = |raised: &str, refused: &str| {
+            [
+                ("refused", refused),
+                ("interrupted", "uncertain"),
+                (&launch, raised),
+            ]
+            .map(|(source, state)| (source.to_owned(), state.to_owned()))
+        };
+        let raised = wanted.map_or("delivered", |_| "pending");
+        assert_eq!(ledger(&world), rows(raised, "pending"), "{filter:?}");
+        world.pass(&engine).unwrap();
+        assert_eq!(ledger(&world), rows("delivered", "pending"), "{filter:?}");
+        assert_eq!(world.alerts(), Vec::from_iter(wanted), "{filter:?}");
+        world.facts().telegram.clear();
+
+        world.notifier = Value::Null;
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(ledger(&world), rows("delivered", "delivered"), "{filter:?}");
+        assert_eq!(world.alerts(), ["circuit_breaker"], "{filter:?}");
+    }
+}
+
+#[test]
+fn an_alert_filter_hides_no_hold() {
+    let mut world = World::new();
+    world.extra_checks = json!([required_proof(600)]);
+    world.notifier = telegram_only(&world, json!(["ready_for_founder"]));
+    let engine = handed_back(&world);
+    world.facts().checks.push(proof(2, "failure"));
+    world.pass(&engine).unwrap();
+    assert!(held(&world, &engine));
+    assert!(world.alerts().is_empty());
+    assert_eq!(open_holds(&world, &engine), 1);
+
+    world.facts().checks.push(proof(3, "success"));
+    world.pass(&engine).unwrap();
+    assert_eq!(world.alerts(), ["ready_for_founder"]);
+    assert_eq!(open_holds(&world, &engine), 0);
+}
+
+#[test]
+fn a_hold_ends_when_its_announced_head_is_ready_again_and_stays_ended_after_the_merge() {
+    for (recovers_after, telegram) in [(0, 200), (60, 200), (0, 429), (60, 429)] {
+        let case = format!("after {recovers_after} s, HTTP {telegram}");
+        let world = World::new();
+        let engine = handed_back(&world);
+        world.facts().telegram_status = [telegram].into();
+        world.pass(&engine).unwrap();
+        world.clock.advance(60);
+        world.facts().checks[1] = check("check", 5, "failure");
+        report_failed_check(&world);
+        world.answer(|_| Ok(json!({"action": "escalate", "reason_code": "scope_change"})));
+        world.pass(&engine).unwrap();
+        let engine = world.restart(engine);
+        assert_eq!(open_holds(&world, &engine), 1, "{case}");
+
+        world.clock.advance(recovers_after);
+        world.facts().telegram_status = [telegram].into();
+        world.facts().checks[1] = check("check", 5, "success");
+        world.facts().reconcile.clear();
+        world.pass(&engine).unwrap();
+        let engine = world.restart(engine);
+        let state = || world.rt.block_on(engine.state().handoff(PR, HEAD)).unwrap();
+        assert_eq!(state(), Some(HandoffState::ReadyForFounder), "{case}");
+        assert_eq!(open_holds(&world, &engine), 0, "{case}");
+
+        world.facts().pulls.get_mut(&PR).unwrap()["state"] = json!("closed");
+        world.pass(&engine).unwrap();
+        assert_eq!(state(), Some(HandoffState::Invalidated), "{case}");
+        assert_eq!(open_holds(&world, &engine), 0, "{case}");
+    }
+}
+
+#[test]
+fn a_launch_ends_a_hold_once_its_lane_is_known_to_have_started() {
+    type Setup = fn(&mut Facts);
+    let cases: [(&str, Setup, u32); 3] = [
+        ("answered", |_| {}, 0),
+        ("refused and refunded", |facts| facts.refusals = 1, 1),
+        (
+            "started without an answer",
+            |facts| facts.launch = Launch::StartsSilently,
+            1,
+        ),
+    ];
+    for (name, setup, held_after_launch) in cases {
+        let world = World::new();
+        world.facts().refined("db/migrations/2.sql");
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(open_holds(&world, &engine), 1, "{name}");
+
+        world.facts().refined("web/server/listing.ts#readPage");
+        setup(&mut world.facts());
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1, "{name}");
+        assert_eq!(open_holds(&world, &engine), held_after_launch, "{name}");
+        world.pass(&engine).unwrap();
+        assert_eq!(open_holds(&world, &engine), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_granted_judge_ends_a_hold_and_a_refused_one_does_not() {
+    let world = World::new();
+    world.facts().refined("db/migrations/2.sql");
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    for (daily, holds) in [(0, 1), (1, 0)] {
+        let reserved = engine.state().reserve_judge(ISSUE, None, (daily, 1), NOW);
+        let reserved = world.rt.block_on(reserved).unwrap();
+        assert_eq!(matches!(reserved, Reservation::Granted(_)), daily == 1);
+        assert_eq!(open_holds(&world, &engine), holds);
+    }
+}
+
+#[test]
+fn a_hold_opens_again_when_the_same_admission_check_fails_again() {
+    let mut world = World::new();
+    world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+    world.facts().candidates = vec![ISSUE];
+    set_admission_active(&world);
+    world.facts().episode_status = 500;
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    assert_eq!((world.wakes(), open_holds(&world, &engine)), (0, 1));
+
+    set_admission_active(&world);
+    let (facts, path) = (Arc::clone(&world.facts), world.config().health_file());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let holds = Arc::clone(&seen);
+    world.answer(move |request| {
+        let health: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        holds.lock().unwrap().push(health["open_holds"].clone());
+        if request.role == JudgeRole::Drafter {
+            return Ok(json!({"draft_markdown": DRAFT}));
+        }
+        facts.lock().unwrap().episode_status = 500;
+        Ok(pass_verdict())
+    });
+    world.pass(&engine).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [0, 0], "a judge runs");
+    assert_eq!(open_holds(&world, &engine), 1);
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!((live_applies(&world), open_holds(&world, &engine)), (0, 1));
+    assert_eq!(world.alerts(), ["needs_decision"]);
+    let episode = (format!("episode:{ISSUE}"), "delivered".to_owned());
+    assert_eq!(ledger(&world), [episode]);
+}
+
+#[test]
+fn a_shared_daily_cap_holds_each_issue_with_one_alert() {
+    let (mut world, _) = two_candidate_world();
+    world.goal["admission_check_url"] = Value::Null;
+    world.budgets["max_daily_wakes"] = json!(1);
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    assert_eq!(open_holds(&world, &engine), 2);
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!(open_holds(&world, &engine), 2);
+    assert_eq!(world.alerts(), ["budget_exhausted"]);
+    let cap = ("budget:daily-wakes".to_owned(), "delivered".to_owned());
+    assert_eq!(ledger(&world), [cap]);
+}
+
+#[test]
+fn a_draft_that_waits_again_for_the_daily_cap_is_held_again() {
+    let mut world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    world.budgets["max_daily_wakes"] = json!(1);
+    scripted(&world, vec![DRAFT.to_owned()], vec![revise()]);
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    assert_eq!((world.wakes(), open_holds(&world, &engine)), (1, 1));
+
+    world.budgets["max_daily_wakes"] = json!(2);
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!(roles(&world), [JudgeRole::Drafter, JudgeRole::Verifier]);
+    assert_eq!(open_holds(&world, &engine), 1);
+    assert_eq!(world.alerts(), ["budget_exhausted"]);
+}
+
+#[test]
+fn an_old_lane_exit_does_not_hold_an_issue_that_is_refined_again() {
+    let world = World::new();
+    world.facts().refined("web/server/listing.ts#readPage");
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+    world.pass(&engine).unwrap();
+    assert_eq!(open_holds(&world, &engine), 1);
+
+    edit_issue_body(&world, "\nFounder answer.\n");
+    world.facts().batch.clear();
+    world.facts().candidates = vec![ISSUE];
+    failing(&world, JudgeRole::Drafter, FAULTS[0].1, 1);
+    world.pass(&engine).unwrap();
+    assert_eq!((world.wakes(), open_holds(&world, &engine)), (1, 0));
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!(open_holds(&world, &engine), 0);
+    assert_eq!((world.wakes(), world.facts().launches()), (1, 1));
+}
+
+#[test]
+fn a_lane_does_not_end_the_hold_that_it_raised_in_the_second_of_its_launch() {
+    let world = World::new();
+    world.facts().refined("web/server/listing.ts#readPage");
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+    world.pass(&engine).unwrap();
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 1);
+    assert_eq!(open_holds(&world, &engine), 1);
+
+    edit_issue_body(&world, "\nFounder answer.\n");
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 2);
+    assert_eq!(open_holds(&world, &engine), 0, "the next lane follows it");
+}
+
+#[test]
+fn an_escalated_wake_is_a_hold_until_its_pull_request_is_ready() {
+    let world = World::new();
+    let engine = handed_back(&world);
+    world.facts().checks[1] = check("check", 5, "failure");
+    report_failed_check(&world);
+    world.answer(|_| Ok(json!({"action": "escalate", "reason_code": "scope_change"})));
+    world.clock.advance(1);
+    world.pass(&engine).unwrap();
+    let engine = world.restart(engine);
+    assert_eq!(open_holds(&world, &engine), 1);
+
+    world.facts().checks[1] = check("check", 5, "success");
+    world.facts().reconcile.clear();
+    world.pass(&engine).unwrap();
+    assert_eq!(world.alerts(), ["needs_decision", "ready_for_founder"]);
+    assert_eq!(open_holds(&world, &engine), 0);
 }

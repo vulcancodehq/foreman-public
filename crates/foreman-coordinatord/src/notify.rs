@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::config::TelegramConfig;
+use crate::config::{CoordinatorConfig, TelegramConfig};
 use crate::error::{CoordError, CoordResult};
 use crate::scope::CaseId;
 
@@ -16,7 +16,9 @@ pub const TELEGRAM: &str = "telegram";
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 const SHORT_SHA: usize = 12;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum AlertStatus {
@@ -198,6 +200,21 @@ pub enum Delivery {
     Uncertain,
 }
 
+/// Where alerts go.
+pub enum Notifier {
+    None,
+    Telegram(TelegramSender),
+}
+
+impl Notifier {
+    pub fn from_config(config: &CoordinatorConfig) -> CoordResult<Self> {
+        config.telegram_sink().map_or(Ok(Self::None), |telegram| {
+            let sender = TelegramSender::new(telegram, telegram.read_token()?)?;
+            Ok(Self::Telegram(sender))
+        })
+    }
+}
+
 pub struct TelegramSender {
     http: reqwest::Client,
     api_url: String,
@@ -206,7 +223,7 @@ pub struct TelegramSender {
 }
 
 impl TelegramSender {
-    pub fn new(api_url: &str, token: SecretString, chat_id: i64) -> CoordResult<Self> {
+    pub fn new(config: &TelegramConfig, token: SecretString) -> CoordResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(SEND_TIMEOUT)
             .redirect(Policy::none())
@@ -214,14 +231,10 @@ impl TelegramSender {
             .map_err(|error| CoordError::Config(error.without_url().to_string()))?;
         Ok(Self {
             http,
-            api_url: api_url.trim_end_matches('/').to_owned(),
+            api_url: config.api_url.trim_end_matches('/').to_owned(),
             token,
-            chat_id,
+            chat_id: config.chat_id,
         })
-    }
-
-    pub fn from_config(config: &TelegramConfig) -> CoordResult<Self> {
-        Self::new(&config.api_url, config.read_token()?, config.chat_id)
     }
 
     pub async fn send(&self, text: &str) -> Delivery {

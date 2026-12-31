@@ -1,7 +1,9 @@
 //! Durable state. Every transition is one transaction, so a crash leaves the state before or after
 //! it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use foreman_runtime::ProcessIdentity;
 use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt, query_vec};
@@ -12,7 +14,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::inspect::Records;
-use crate::notify::{Alert, TELEGRAM};
+use crate::notify::{Alert, AlertStatus, TELEGRAM};
 
 const SCHEMA: Migration = Migration::from_static(
     200,
@@ -101,12 +103,18 @@ pub struct Counters {
     pub undelivered_alerts: u32,
     pub uncertain_alerts: u32,
     pub oldest_undelivered_at: Option<i64>,
+    /// Issues that wait for the founder. The health adds one for an emergency stop.
+    pub open_holds: u32,
 }
 
 #[derive(Clone)]
 pub struct CoordinatorState {
     store: Store,
+    sent: Arc<SentStatuses>,
 }
+
+/// The statuses of the alerts that are sent, or `None` for all.
+type SentStatuses = Option<BTreeSet<AlertStatus>>;
 
 fn meta(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
     query_opt(
@@ -126,7 +134,47 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> StoreResult<()> {
     Ok(())
 }
 
-fn enqueue(conn: &Connection, alert: &Alert, now: i64) -> StoreResult<bool> {
+fn hold_key(issue: impl std::fmt::Display) -> String {
+    format!("hold:{issue}")
+}
+
+/// Holds the issue of an alert that asks for the founder until a judge, a lane or a ready pull
+/// request follows. The alert may be an old one, because the issue can wait again for the same
+/// reason. The alerts of cycles hold nothing here, because `handoffs` holds their issues.
+fn open_hold(conn: &Connection, alert: &Alert, now: i64) -> StoreResult<()> {
+    let asks_founder = matches!(
+        alert.status,
+        AlertStatus::NeedsDecision | AlertStatus::BudgetExhausted | AlertStatus::UiQaRequired
+    );
+    let Some(issue) = alert.issue.filter(|_| asks_founder) else {
+        return Ok(());
+    };
+    if alert.source_id.starts_with("extra_check_cycle:") {
+        return Ok(());
+    }
+    let hold = Work {
+        key: hold_key(issue),
+        issue,
+        state: WorkState::Active,
+        payload: String::new(),
+    };
+    put_work(conn, &hold, now)
+}
+
+fn close_hold(conn: &Connection, issue: i64) -> StoreResult<()> {
+    conn.execute(
+        "DELETE FROM pending_work WHERE work_key = ?1",
+        (hold_key(issue),),
+    )?;
+    Ok(())
+}
+
+/// Records a new alert. One that is not sent counts as delivered at once.
+fn enqueue(conn: &Connection, sent: &SentStatuses, alert: &Alert, now: i64) -> StoreResult<bool> {
+    let is_sent = sent
+        .as_ref()
+        .is_none_or(|statuses| statuses.contains(&alert.status));
+    let state = if is_sent { "pending" } else { "delivered" };
     let json = serde_json::to_string(alert).map_err(|error| StoreError::InvalidValue {
         field: "alert",
         detail: error.to_string(),
@@ -134,9 +182,16 @@ fn enqueue(conn: &Connection, alert: &Alert, now: i64) -> StoreResult<bool> {
     let added = conn.execute(
         "INSERT INTO delivery_ledger
              (source_id, occurrence, channel, alert_json, state, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?5)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
          ON CONFLICT DO NOTHING",
-        (&alert.source_id, &alert.occurrence, TELEGRAM, json, now),
+        (
+            &alert.source_id,
+            &alert.occurrence,
+            TELEGRAM,
+            json,
+            state,
+            now,
+        ),
     )?;
     Ok(added == 1)
 }
@@ -268,7 +323,8 @@ fn release(conn: &Connection, job: i64, now: i64) -> StoreResult<()> {
 }
 
 impl CoordinatorState {
-    pub fn open(path: &Path) -> StoreResult<Self> {
+    /// Alerts with a status outside `sent` are only recorded.
+    pub fn open(path: &Path, sent: Option<BTreeSet<AlertStatus>>) -> StoreResult<Self> {
         let config = StoreConfig {
             extra_migrations: vec![SCHEMA],
             reader_pool_size: 1,
@@ -276,6 +332,7 @@ impl CoordinatorState {
         };
         Ok(Self {
             store: Store::open_with_config(path, config)?,
+            sent: Arc::new(sent),
         })
     }
 
@@ -381,13 +438,15 @@ impl CoordinatorState {
         now: i64,
     ) -> StoreResult<()> {
         let works: Vec<_> = works.into_iter().collect();
+        let sent = Arc::clone(&self.sent);
         self.store
             .write_tx(move |tx| {
                 for work in &works {
                     put_work(tx, work, now)?;
                 }
                 if let Some(alert) = &alert {
-                    enqueue(tx, alert, now)?;
+                    open_hold(tx, alert, now)?;
+                    enqueue(tx, sent.as_ref(), alert, now)?;
                 }
                 Ok(())
             })
@@ -395,8 +454,12 @@ impl CoordinatorState {
     }
 
     pub async fn raise(&self, alert: Alert, now: i64) -> StoreResult<bool> {
+        let sent = Arc::clone(&self.sent);
         self.store
-            .write_tx(move |tx| enqueue(tx, &alert, now))
+            .write_tx(move |tx| {
+                open_hold(tx, &alert, now)?;
+                enqueue(tx, sent.as_ref(), &alert, now)
+            })
             .await
     }
 
@@ -436,6 +499,7 @@ impl CoordinatorState {
                 if let Some(work) = &work {
                     put_work(tx, work, now)?;
                 }
+                close_hold(tx, u64_to_sql(issue, "issue")?)?;
                 insert_job(tx, ("judge", issue), (0, 0), now).map(Reservation::Granted)
             })
             .await
@@ -552,12 +616,15 @@ impl CoordinatorState {
     pub async fn lane_started(&self, job: i64, attempt_id: String, now: i64) -> StoreResult<()> {
         self.store
             .write_tx(move |tx| {
-                tx.execute(
+                let issue = query_opt(
+                    tx,
                     "UPDATE job_reservations
-                     SET state = 'running', attempt_id = ?2, updated_at = ?3 WHERE id = ?1",
+                     SET state = 'running', attempt_id = ?2, updated_at = ?3 WHERE id = ?1
+                     RETURNING issue",
                     (job, attempt_id, now),
+                    |row| Ok(row.get(0)?),
                 )?;
-                Ok(())
+                issue.map_or(Ok(()), |issue| close_hold(tx, issue))
             })
             .await
     }
@@ -587,7 +654,7 @@ impl CoordinatorState {
             .await
     }
 
-    /// Enqueues the lost-lane alert and, for a pre-upgrade attempt without a launch-time
+    /// Enqueues the lost-lane alert, whose hold opens only once because each pass sees the exit, and, for a pre-upgrade attempt without a launch-time
     /// revision row, records its observed hand-back revision if absent.
     pub async fn record_lost_lane(
         &self,
@@ -598,6 +665,7 @@ impl CoordinatorState {
     ) -> StoreResult<()> {
         let attempt_id = attempt_id.to_owned();
         let hand_back_revision = hand_back_revision.map(str::to_owned);
+        let sent = Arc::clone(&self.sent);
         self.store
             .write_tx(move |tx| {
                 if let Some(revision) = &hand_back_revision
@@ -616,7 +684,9 @@ impl CoordinatorState {
                         ),
                     )?;
                 }
-                enqueue(tx, &alert, now)?;
+                if enqueue(tx, sent.as_ref(), &alert, now)? {
+                    open_hold(tx, &alert, now)?;
+                }
                 Ok(())
             })
             .await
@@ -670,6 +740,7 @@ impl CoordinatorState {
     }
 
     /// Records the state of a head, invalidates the pull request's other heads and queues the alert.
+    /// A ready head ends the hold of its issue.
     pub async fn record_handoff(
         &self,
         (pr, issue, head_sha): (u64, u64, &str),
@@ -679,6 +750,7 @@ impl CoordinatorState {
     ) -> StoreResult<()> {
         let head_sha = head_sha.to_owned();
         let (pr, issue) = (u64_to_sql(pr, "pr")?, u64_to_sql(issue, "issue")?);
+        let sent = Arc::clone(&self.sent);
         self.store
             .write_tx(move |tx| {
                 tx.execute(
@@ -686,6 +758,9 @@ impl CoordinatorState {
                      WHERE pr = ?1 AND head_sha <> ?2 AND state <> 'invalidated'",
                     params![pr, head_sha, now],
                 )?;
+                if state == HandoffState::ReadyForFounder {
+                    close_hold(tx, issue)?;
+                }
                 tx.execute(
                     "INSERT INTO handoffs (pr, head_sha, issue, state, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -695,7 +770,7 @@ impl CoordinatorState {
                 )?;
                 drop_stale_ready_alerts(tx)?;
                 if let Some(alert) = &alert {
-                    enqueue(tx, alert, now)?;
+                    enqueue(tx, sent.as_ref(), alert, now)?;
                 }
                 Ok(())
             })
@@ -720,9 +795,11 @@ impl CoordinatorState {
             .await
     }
 
-    /// Takes the oldest pending alert for sending. A `ready_for_founder` alert is taken only while
+    /// Takes the oldest pending alert with a status that is sent. A `ready_for_founder` alert is taken only while
     /// its head is ready. Until [`Self::finish_delivery`] the alert counts as possibly sent.
     pub async fn begin_delivery(&self, now: i64) -> StoreResult<Option<Alert>> {
+        let sent = self.sent.as_ref().as_ref();
+        let sent = sent.map(|statuses| serde_json::json!(statuses).to_string());
         self.store
             .write_tx(move |tx| {
                 drop_stale_ready_alerts(tx)?;
@@ -730,9 +807,11 @@ impl CoordinatorState {
                     tx,
                     "UPDATE delivery_ledger SET state = 'sending', updated_at = ?1
                      WHERE rowid = (SELECT rowid FROM delivery_ledger WHERE state = 'pending'
+                                      AND (?2 IS NULL OR json_extract(alert_json, '$.status')
+                                          IN (SELECT value FROM json_each(?2)))
                                     ORDER BY created_at, rowid LIMIT 1)
                      RETURNING source_id, occurrence, alert_json",
-                    (now,),
+                    (now, sent),
                     |row| {
                         let alert: Alert = row.get_json(2)?;
                         Ok(Alert {
@@ -817,6 +896,13 @@ impl CoordinatorState {
                         |row| Ok(row.get(0)?),
                     )?
                     .flatten(),
+                    open_holds: count(
+                        "SELECT COUNT(*) FROM (
+                             SELECT issue FROM handoffs WHERE state = 'held'
+                             UNION
+                             SELECT issue FROM pending_work
+                             WHERE work_key GLOB 'hold:*' AND state = 'active')",
+                    )?,
                 })
             })
             .await

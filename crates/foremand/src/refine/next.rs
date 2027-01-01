@@ -50,7 +50,9 @@ fn adoption_repairs(
     }
     let planned: HashSet<u64> = plan.refinement.candidates.iter().copied().collect();
     let open: HashSet<u64> = snapshot.issues.iter().map(|i| i.number).collect();
-    let control_issue = config.and_then(|c| c.control_issue);
+    let exempt = config
+        .map(|c| c.exempt_issues(&snapshot.issues))
+        .unwrap_or_default();
 
     let mut out: Vec<u64> = snapshot
         .issues
@@ -60,7 +62,7 @@ fn adoption_repairs(
                 return false;
             };
             if planned.contains(&issue.number)
-                || Some(issue.number) == control_issue
+                || exempt.contains(&issue.number)
                 || !open.contains(&product)
                 || (trusted_design(issue) && lane_spec(issue).is_some())
             {

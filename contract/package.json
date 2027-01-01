@@ -51,6 +51,14 @@
       {
         "id": "foreman-confirmation-result",
         "schema": "schema/confirmation-result.schema.json"
+      },
+      {
+        "id": "foreman-check",
+        "schema": "schema/foreman-check.schema.json"
+      },
+      {
+        "id": "foreman-check-result",
+        "schema": "schema/foreman-check-result.schema.json"
       }
     ],
     "requires": []

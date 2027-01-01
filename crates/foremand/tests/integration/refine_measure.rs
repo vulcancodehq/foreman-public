@@ -1998,6 +1998,38 @@ async fn refinement_of_an_in_flight_issue_needs_its_one_unarmed_pull_at_the_name
 }
 
 #[tokio::test]
+async fn refinement_refuses_the_observations_issue_from_either_copy_of_its_body() {
+    let config = format!("{TEST_CONFIG_YAML}observations_issue: 60\n");
+    let marked = format!("{VISUAL_ISSUE_BODY}\n<!-- foreman: observations issue -->\n");
+    for (stored, live, refused) in [
+        (VISUAL_ISSUE_BODY, VISUAL_ISSUE_BODY, false),
+        (&marked, &marked, true),
+        (VISUAL_ISSUE_BODY, &marked, true),
+    ] {
+        let (_dir, core, writer) = open_pr_fixture(vec![]).await;
+        let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+        repo.config_yaml = Some(config.clone());
+        repo.config_sha = Some(sha256_hex(config.as_bytes()));
+        core.store.upsert_repo(repo).await.unwrap();
+        seed_repo_catalog(&core, "acme/app", "main", Some(&config));
+        writer.state().config_yaml = Some(config.clone());
+        seed_draft_issue(&core, &writer, "Task", stored).await;
+        writer.state().issues.get_mut("I_acme/app#60").unwrap().node["body"] = json!(live);
+
+        let mut request = open_pr_apply(false, None);
+        request.expect_revision = Some(sha256_hex(live.as_bytes()));
+        let result = apply_verified(&core, request).await.unwrap();
+        assert_eq!(
+            result.action == RefineAction::Refused,
+            refused,
+            "{result:?}"
+        );
+        assert_eq!(result.reasons.is_empty(), !refused, "{result:?}");
+        assert_eq!(writer.write_count() == 0, refused, "{result:?}");
+    }
+}
+
+#[tokio::test]
 async fn refinement_rejects_a_malformed_open_pull_target() {
     let (_dir, core, writer) = open_pr_fixture(vec![closing_pull(70)]).await;
     let uppercase = "A".repeat(40);

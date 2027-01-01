@@ -159,6 +159,9 @@ export function toForeman(manifest, snapshot, projection, liveBase = null) {
     ...(snapshot.config.control_issue
       ? { control_issue: snapshot.config.control_issue }
       : {}),
+    ...(snapshot.config.observations_issue
+      ? { observations_issue: snapshot.config.observations_issue }
+      : {}),
   };
   const labels = [
     ...new Set([

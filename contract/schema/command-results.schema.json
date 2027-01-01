@@ -1248,6 +1248,7 @@
             "implementer-fallback-duplicate",
             "control-issue-missing",
             "control-issue-unpinned",
+            "observations-issue-missing",
             "issue-types-missing",
             "milestone-unordered",
             "label-undefined",

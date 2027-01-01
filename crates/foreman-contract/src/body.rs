@@ -976,6 +976,18 @@ pub fn outside_fences(body: &str) -> String {
         .join("\n")
 }
 
+/// Anchor line that the configured `observations_issue` must carry to be exempt from backlog work.
+pub const OBSERVATIONS_ISSUE_MARKER: &str = "<!-- foreman: observations issue -->";
+
+/// Returns whether `body` has a line outside fenced code that is exactly
+/// [`OBSERVATIONS_ISSUE_MARKER`].
+pub fn has_observations_issue_marker(body: &str) -> bool {
+    let mut fences = FenceScanner::new(FenceIndent::CommonMark);
+    normalize_lines(body)
+        .iter()
+        .any(|line| !fences.is_fenced(line) && line == OBSERVATIONS_ISSUE_MARKER)
+}
+
 /// Returns the sorted, unique repository-relative `docs/rfcs/**/*.md` paths cited outside
 /// fenced code. A leading `./`, `#fragment` and `?query` are dropped; URLs, paths under
 /// another root, traversal and globs are ignored.

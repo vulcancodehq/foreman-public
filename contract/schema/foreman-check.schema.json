@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:check:1",
+  "title": "Scheduled observation check record (foreman-check:v1)",
+  "type": "object",
+  "$defs": {
+    "version": { "const": 1 },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "issue": {
+      "description": "The anchor: the repository's observations_issue.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "check_id": { "$ref": "#/$defs/identifier" },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+      "maxLength": 200
+    },
+    "text": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "sha": { "type": "string", "pattern": "^[a-f0-9]{7,40}$" },
+    "judge_mode": { "enum": ["never", "always"] },
+    "on_pass": { "enum": ["record_only", "notify", "comment_issue"] },
+    "on_fail": { "enum": ["notify_only", "file_issue"] },
+    "failure_key": {
+      "description": "Names the failure, to link an open Bug for it instead of filing a duplicate.",
+      "$ref": "#/$defs/identifier"
+    },
+    "spec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["probe", "judge_mode", "on_pass", "on_fail"],
+          "properties": {
+            "probe": { "const": "reminder" },
+            "judge_mode": { "$ref": "#/$defs/judge_mode" },
+            "on_pass": { "$ref": "#/$defs/on_pass" },
+            "on_fail": { "$ref": "#/$defs/on_fail" },
+            "failure_key": { "$ref": "#/$defs/failure_key" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "probe",
+            "judge_mode",
+            "on_pass",
+            "on_fail",
+            "target",
+            "assertions"
+          ],
+          "properties": {
+            "probe": { "const": "github" },
+            "judge_mode": { "$ref": "#/$defs/judge_mode" },
+            "on_pass": { "$ref": "#/$defs/on_pass" },
+            "on_fail": { "$ref": "#/$defs/on_fail" },
+            "failure_key": { "$ref": "#/$defs/failure_key" },
+            "target": { "$ref": "#/$defs/github_target" },
+            "ready_when": { "$ref": "#/$defs/ready_when" },
+            "assertions": { "$ref": "#/$defs/assertions" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "probe",
+            "judge_mode",
+            "on_pass",
+            "on_fail",
+            "view",
+            "assertions"
+          ],
+          "properties": {
+            "probe": { "const": "telemetry" },
+            "judge_mode": { "$ref": "#/$defs/judge_mode" },
+            "on_pass": { "$ref": "#/$defs/on_pass" },
+            "on_fail": { "$ref": "#/$defs/on_fail" },
+            "failure_key": { "$ref": "#/$defs/failure_key" },
+            "view": {
+              "description": "An allowlisted snapshot view, never a query.",
+              "$ref": "#/$defs/identifier"
+            },
+            "ready_when": { "$ref": "#/$defs/ready_when" },
+            "assertions": { "$ref": "#/$defs/assertions" }
+          }
+        }
+      ]
+    },
+    "github_target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "number"],
+          "properties": {
+            "kind": { "enum": ["pr", "issue"] },
+            "number": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "check_run" },
+            "name": { "$ref": "#/$defs/text" },
+            "ref": { "$ref": "#/$defs/text" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "sha"],
+          "properties": {
+            "kind": { "const": "commit" },
+            "sha": { "$ref": "#/$defs/sha" }
+          }
+        }
+      ]
+    },
+    "ready_when": {
+      "description": "Conditions that must all hold before the assertions are evaluated.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "min_finish_at": { "type": "string", "format": "date-time" },
+        "data_day": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "deployed_sha": { "$ref": "#/$defs/sha" },
+        "deployed_before_start": { "type": "string", "format": "date-time" },
+        "max_sample_age_secs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["metric", "op", "value"],
+            "properties": {
+              "metric": { "$ref": "#/$defs/identifier" },
+              "op": { "enum": ["eq", "ne"] },
+              "value": {
+                "type": ["number", "boolean", "string"],
+                "minLength": 1,
+                "maxLength": 100
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["metric", "op", "value"],
+            "properties": {
+              "metric": { "$ref": "#/$defs/identifier" },
+              "op": { "enum": ["lt", "lte", "gt", "gte"] },
+              "value": { "type": "number" }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "op",
+        "repo",
+        "issue",
+        "check_id",
+        "not_before",
+        "deadline",
+        "spec"
+      ],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "op": { "const": "schedule" },
+        "repo": { "$ref": "#/$defs/repo" },
+        "issue": { "$ref": "#/$defs/issue" },
+        "check_id": { "$ref": "#/$defs/check_id" },
+        "not_before": { "type": "string", "format": "date-time" },
+        "deadline": { "type": "string", "format": "date-time" },
+        "target_issue": {
+          "description": "Issue that receives a linked summary; never the control or observations issue.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "spec": { "$ref": "#/$defs/spec" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "op", "repo", "issue", "check_id"],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "op": { "const": "cancel" },
+        "repo": { "$ref": "#/$defs/repo" },
+        "issue": { "$ref": "#/$defs/issue" },
+        "check_id": { "$ref": "#/$defs/check_id" }
+      }
+    }
+  ]
+}

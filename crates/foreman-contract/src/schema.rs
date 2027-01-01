@@ -7,6 +7,8 @@ use jsonschema::error::ValidationErrorKind;
 use jsonschema::{Registry, Resource, Validator};
 use serde_json::Value;
 
+use crate::config::ForemanConfig;
+
 /// Contract schema documents embedded at compile time for offline use.
 pub const SCHEMA_FILES: &[(&str, &str)] = &[
     (
@@ -32,6 +34,14 @@ pub const SCHEMA_FILES: &[(&str, &str)] = &[
     (
         "confirmation-result",
         include_str!("../../../contract/schema/confirmation-result.schema.json"),
+    ),
+    (
+        "foreman-check",
+        include_str!("../../../contract/schema/foreman-check.schema.json"),
+    ),
+    (
+        "foreman-check-result",
+        include_str!("../../../contract/schema/foreman-check-result.schema.json"),
     ),
     (
         "watch-event",
@@ -261,6 +271,36 @@ pub fn validate_performance_decision(value: &Value) -> Result<(), String> {
 /// Validates a confirmation result JSON value against `confirmation-result.schema.json`.
 pub fn validate_confirmation_result(value: &Value) -> Result<(), String> {
     validate_schema("confirmation-result", value)
+}
+
+/// Validates a `foreman-check:v1` schedule or cancellation against `foreman-check.schema.json`.
+pub fn validate_check_record(value: &Value) -> Result<(), String> {
+    validate_schema("foreman-check", value)
+}
+
+/// Validates a `foreman-check-result:v1` record against `foreman-check-result.schema.json`.
+pub fn validate_check_result(value: &Value) -> Result<(), String> {
+    validate_schema("foreman-check-result", value)
+}
+
+/// Refuses a check record whose `target_issue` is the repository's control or observations issue.
+/// The record's shape is checked separately by [`validate_check_record`].
+pub fn validate_check_target_issue(value: &Value, config: &ForemanConfig) -> Result<(), String> {
+    let Some(target) = value.get("target_issue") else {
+        return Ok(());
+    };
+    let number = target
+        .as_u64()
+        .ok_or_else(|| format!("target_issue {target} is not an issue number"))?;
+    for (key, reserved) in [
+        ("control_issue", config.control_issue),
+        ("observations_issue", config.observations_issue),
+    ] {
+        if reserved == Some(number) {
+            return Err(format!("target_issue #{number} is the {key}"));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a v2 watch event payload with a `type` tag and Unix-second timestamp.

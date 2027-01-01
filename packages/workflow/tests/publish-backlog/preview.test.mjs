@@ -366,10 +366,30 @@ test("extra malformed and incompatible inputs fail closed", () => {
   );
 });
 
+test("observations_issue is an optional positive integer distinct from control_issue", () => {
+  const snapshot = read(join(fixtures, "mobile-snapshot.json"));
+
+  const errors = (observations_issue) =>
+    validateSnapshot(
+      { ...snapshot, config: { ...snapshot.config, observations_issue } },
+      mobile(),
+    ).map((error) => error.path);
+
+  assert.deepEqual(validateSnapshot(snapshot, mobile()), []);
+  assert.deepEqual(errors(7), []);
+  for (const invalid of [1, 0, -2, 2.5, "7", null])
+    assert.deepEqual(
+      errors(invalid),
+      ["snapshot.config.observations_issue"],
+      String(invalid),
+    );
+});
+
 test("Foreman projection respects merge config and existing closed milestones", () => {
   const m = mobile(),
     s = read(join(fixtures, "mobile-snapshot.json"));
   s.config.merge = { method: "rebase", auto: true, required_checks: ["ci"] };
+  s.config.observations_issue = 7;
   s.milestones.push({ title: "M2 Closed", state: "CLOSED" });
   s.issues.push({
     number: 42,
@@ -395,6 +415,8 @@ test("Foreman projection respects merge config and existing closed milestones", 
     "rebase",
   ]);
   assert.deepEqual(translated.snapshot.requiredChecks, ["ci"]);
+  assert.equal(JSON.parse(translated.snapshot.config).observations_issue, 7);
+  assert.deepEqual(translated.snapshot.pinnedIssues, [1]);
   assert.equal(translated.snapshot.formatVersion, 1);
   assert.equal(
     validateForemanSnapshot(translated.snapshot),

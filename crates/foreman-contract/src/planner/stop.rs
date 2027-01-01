@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::parse_config;
+use crate::config::ForemanConfig;
 use crate::goal::{ScopeInclusion, prerequisite_closure};
 use crate::health::BoundIncident;
 use crate::snapshot::{Issue, IssueState, Snapshot, is_local_blocker};
@@ -22,8 +22,13 @@ pub struct RecoveryEligibility {
     pub outside_goal: Option<Vec<ScopeInclusion>>,
 }
 
-/// Computes ordinary-admission stop state and eligible recovery issues.
-pub fn recovery_eligibility(snapshot: &Snapshot) -> RecoveryEligibility {
+/// Computes ordinary-admission stop state and eligible recovery issues. The `exempt` issues, from
+/// [`ForemanConfig::exempt_issues`], never stop admission.
+pub fn recovery_eligibility(
+    snapshot: &Snapshot,
+    config: &ForemanConfig,
+    exempt: &HashSet<u64>,
+) -> RecoveryEligibility {
     let mut stops: Vec<Issue> = snapshot
         .issues
         .iter()
@@ -34,6 +39,7 @@ pub fn recovery_eligibility(snapshot: &Snapshot) -> RecoveryEligibility {
                 .is_some_and(|t| t.eq_ignore_ascii_case("bug"))
                 && issue.has_label("priority: p0")
                 && !issue.has_label("foreman: hold")
+                && !exempt.contains(&issue.number)
         })
         .cloned()
         .collect();
@@ -51,8 +57,10 @@ pub fn recovery_eligibility(snapshot: &Snapshot) -> RecoveryEligibility {
         };
     }
 
+    let mut seeds = recovery_seeds(snapshot, &stops);
+    seeds.retain(|number, _| !exempt.contains(number));
     let (eligible, excluded) =
-        recovery_prerequisites(snapshot, recovery_seeds(snapshot, &stops)).unwrap_or_default();
+        recovery_prerequisites(snapshot, seeds, config, exempt).unwrap_or_default();
 
     RecoveryEligibility {
         stopped: true,
@@ -117,12 +125,9 @@ fn recovery_seeds(snapshot: &Snapshot, stops: &[Issue]) -> BTreeMap<u64, ScopeIn
 fn recovery_prerequisites(
     snapshot: &Snapshot,
     seeds: BTreeMap<u64, ScopeInclusion>,
+    config: &ForemanConfig,
+    exempt: &HashSet<u64>,
 ) -> Result<(Vec<ScopeInclusion>, Vec<ScopeInclusion>), crate::goal::GoalError> {
-    let control = snapshot
-        .config
-        .as_deref()
-        .and_then(|t| parse_config(t).ok())
-        .and_then(|c| c.control_issue);
     let seed_paths: Vec<Vec<u64>> = seeds.values().map(|s| s.path.clone()).collect();
     let seed_keys: HashSet<u64> = seeds.keys().copied().collect();
 
@@ -131,11 +136,9 @@ fn recovery_prerequisites(
         seed_paths,
         &seed_keys,
         |issue| {
-            if Some(issue.number) == control {
-                Some("control issue".to_owned())
-            } else {
-                None
-            }
+            exempt
+                .contains(&issue.number)
+                .then(|| config.exempt_role(issue.number).to_owned())
         },
         |_| Ok(()),
     )?;

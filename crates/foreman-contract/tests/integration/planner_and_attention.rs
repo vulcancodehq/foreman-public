@@ -18,6 +18,7 @@ use foreman_contract::health::{
     WatchCheck, WatchCommit, build_incident, classify_commit, classify_release, health_policy,
     main_health, main_incidents,
 };
+use foreman_contract::lint::lint_snapshot;
 use foreman_contract::planner::state::{
     DerivedState, derive_states, next_date_gate, stale_reasons,
 };
@@ -919,6 +920,163 @@ fn control_issue_cannot_be_a_goal_selector() {
             "{selectors:?}"
         );
     }
+}
+
+const OBSERVATIONS_MARKER: &str = "<!-- foreman: observations issue -->";
+
+fn observations_snapshot(anchor_body: Option<&str>) -> Snapshot {
+    let cfg = "contract: 2\nareas: [app]\ncontrol_issue: 1\nobservations_issue: 20\nmerge:\n  required_checks: [check]\n";
+    let labels = ["area: app", "priority: p1", "spec: ready"];
+    let mut child = ready_issue(21, "Anchor child", &labels, "src/child.rs");
+    child.parent = Some(20);
+    let mut outage = ready_issue(
+        30,
+        "Outage",
+        &["area: app", "priority: p0", "spec: ready"],
+        "src/outage.rs",
+    );
+    outage.issue_type = Some("Bug".to_owned());
+    outage.blocked_by.push(BlockerRef {
+        number: 20,
+        state: IssueState::Open,
+        repo: None,
+    });
+    let mut issues = vec![
+        child,
+        outage,
+        ready_issue(31, "Ordinary", &labels, "src/ordinary.rs"),
+    ];
+    if let Some(body) = anchor_body {
+        let mut anchor = ready_issue(20, "Observations", &["foreman: paused"], "src/anchor.rs");
+        anchor.body = body.to_owned();
+        anchor.sub_issues.push(IssueRef {
+            number: 21,
+            state: IssueState::Open,
+        });
+        issues.push(anchor);
+    }
+    base_snapshot(cfg, issues, vec![])
+}
+
+#[test]
+fn only_a_marked_open_observations_issue_is_exempt_from_backlog_work() {
+    for (name, body, exempt) in [
+        ("marked", OBSERVATIONS_MARKER.to_owned(), true),
+        (
+            "marked among CRLF prose",
+            format!("Ledger.\r\n{OBSERVATIONS_MARKER}\r\n"),
+            true,
+        ),
+        ("unmarked", "Ledger.".to_owned(), false),
+        ("fenced", format!("```\n{OBSERVATIONS_MARKER}\n```"), false),
+        (
+            "fenced after an indented delimiter",
+            format!("```\n    ```\n{OBSERVATIONS_MARKER}\n```"),
+            false,
+        ),
+        (
+            "marked after an indented code delimiter",
+            format!("Ledger.\n\n    ```\n\n{OBSERVATIONS_MARKER}"),
+            true,
+        ),
+        ("inline", format!("See {OBSERVATIONS_MARKER}"), false),
+        (
+            "near miss",
+            "<!-- foreman: observations-issue -->".to_owned(),
+            false,
+        ),
+    ] {
+        let snapshot = observations_snapshot(Some(&body));
+        let report = lint_snapshot(&snapshot, None);
+        let has_finding = |subject: &str, rule: &str| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.subject == subject && f.rule.as_str() == rule)
+        };
+        assert_eq!(!has_finding("#20", "area-missing"), exempt, "{name}");
+        assert_eq!(
+            !has_finding("repo", "observations-issue-missing"),
+            exempt,
+            "{name}"
+        );
+
+        let (plan, states) = plan_with_states(&snapshot, &PlanInputs::new("2026-09-27")).unwrap();
+        assert_eq!(!states.iter().any(|s| s.number == 20), exempt, "{name}");
+        assert!(!plan.paused, "{name}: only the control issue pauses all");
+        assert_eq!(plan.goal_pauses.is_empty(), exempt, "{name}");
+        for (items, listed) in [
+            (&plan.recovery.excluded, exempt),
+            (&plan.recovery.eligible, !exempt),
+        ] {
+            let found = items.iter().any(|item| item.issue == 20);
+            assert_eq!(found, listed, "{name}: {:?}", plan.recovery);
+        }
+
+        for selectors in [
+            GoalSelectors {
+                issues: vec![20],
+                ..Default::default()
+            },
+            GoalSelectors {
+                under: vec![20],
+                ..Default::default()
+            },
+        ] {
+            let goal = goal_from_selectors(&selectors).unwrap().unwrap();
+            let refused = resolve_goal(&snapshot, &goal).is_err();
+            assert_eq!(refused, exempt, "{name}: {selectors:?}");
+        }
+
+        let mut outage_anchor = snapshot.clone();
+        outage_anchor.issues.retain(|issue| issue.number != 30);
+        for issue in &mut outage_anchor.issues {
+            if issue.number == 20 {
+                issue.issue_type = Some("Bug".to_owned());
+                issue.labels = vec!["priority: p0".to_owned()];
+            }
+        }
+        let plan = plan_snapshot(&outage_anchor, &PlanInputs::new("2026-09-27")).unwrap();
+        assert_eq!(!plan.recovery.stopped, exempt, "{name}: p0 Bug anchor");
+    }
+}
+
+#[test]
+fn a_marker_on_an_unconfigured_issue_never_exempts_it() {
+    let mut snapshot = observations_snapshot(Some(OBSERVATIONS_MARKER));
+    for issue in &mut snapshot.issues {
+        if issue.number == 31 {
+            issue.body = OBSERVATIONS_MARKER.to_owned();
+        }
+    }
+    let states = derive_states(&snapshot, None, &HashSet::new(), "2026-09-27", None);
+    let states: HashMap<u64, DerivedState> = states.iter().map(|s| (s.number, s.state)).collect();
+    assert_eq!(states.get(&20), None);
+    assert_eq!(states.get(&31), Some(&DerivedState::Invalid));
+}
+
+#[test]
+fn a_missing_observations_issue_warns_without_stopping_admission() {
+    let mut snapshot = observations_snapshot(None);
+    snapshot.issues.retain(|issue| issue.number != 30);
+    let report = lint_snapshot(&snapshot, None);
+    assert!(!report.has_errors(), "{report:?}");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule.as_str() == "observations-issue-missing" && f.subject == "repo")
+    );
+
+    let goal = goal_from_selectors(&GoalSelectors {
+        issues: vec![31],
+        ..Default::default()
+    })
+    .unwrap()
+    .unwrap();
+    let mut inputs = PlanInputs::new("2026-09-27");
+    inputs.scope = Some(resolve_goal(&snapshot, &goal).unwrap());
+    assert_eq!(plan_snapshot(&snapshot, &inputs).unwrap().batch, vec![31]);
 }
 
 #[test]

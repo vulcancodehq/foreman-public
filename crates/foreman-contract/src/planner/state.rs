@@ -308,11 +308,14 @@ pub(super) fn derive_states_from_lint(
         continues,
         errors,
     };
-    let control_issue = state.config.and_then(|c| c.control_issue);
+    let exempt = state
+        .config
+        .map(|c| c.exempt_issues(&snapshot.issues))
+        .unwrap_or_default();
     let mut out: Vec<_> = snapshot
         .issues
         .iter()
-        .filter(|issue| Some(issue.number) != control_issue)
+        .filter(|issue| !exempt.contains(&issue.number))
         .map(|issue| state.derive_issue(issue))
         .collect();
     out.sort_by_key(|s| s.number);

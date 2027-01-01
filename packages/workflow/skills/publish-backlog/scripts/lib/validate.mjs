@@ -418,7 +418,7 @@ export function validateSnapshot(snapshot, manifest, options = {}) {
       snapshot.config,
       "snapshot.config",
       ["contract", "areas"],
-      ["milestones", "merge", "control_issue"],
+      ["milestones", "merge", "control_issue", "observations_issue"],
       errors,
     )
   )
@@ -431,6 +431,14 @@ export function validateSnapshot(snapshot, manifest, options = {}) {
       path: "snapshot.config.contract",
       message: "incompatible Foreman contract",
     });
+  if ("observations_issue" in snapshot.config)
+    value(
+      (v) =>
+        Number.isInteger(v) && v >= 1 && v !== snapshot.config.control_issue,
+      snapshot.config.observations_issue,
+      "snapshot.config.observations_issue",
+      errors,
+    );
   list(snapshot.config.areas, "snapshot.config.areas", errors, (area, p) =>
     value(nonempty, area, p, errors),
   );

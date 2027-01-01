@@ -508,7 +508,11 @@ fn check_resume_capacity(
     if plan.paused {
         return Err(conflict("repository is paused"));
     }
-    if let Some(&anc) = paused_by(&ctx.snapshot, settings.control_issue).get(&issue) {
+    let exempt = settings.exempt_issues(&ctx.snapshot.issues);
+    if exempt.contains(&issue) {
+        return Err(conflict(settings.exempt_refusal(issue)));
+    }
+    if let Some(&anc) = paused_by(&ctx.snapshot, &exempt).get(&issue) {
         return Err(conflict(format!("issue #{issue} is paused by #{anc}")));
     }
     if plan.recovery.stopped && !plan.recovery.eligible.iter().any(|e| e.issue == issue) {

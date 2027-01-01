@@ -22,10 +22,17 @@ fn record(number: u64, rank: usize, kind: &str, path: &str) -> IssueRecord {
         "\n## Foreman\n```yaml\nlane:\n  base: {head}\n  refreshed_at: 2026-12-10T00:00:00Z\n  touches: [{path}]\n```\n"
     );
     let (goal, foreman) = match kind.split_once(':') {
-        Some(("design", product)) => (
-            "Design it.".into(),
-            format!("\n## Foreman\n```yaml\ndesign:\n  for: {product}\n```\n"),
-        ),
+        Some((role @ ("design" | "anchor"), product)) => {
+            let marker = if role == "anchor" {
+                "\n<!-- foreman: observations issue -->"
+            } else {
+                ""
+            };
+            (
+                format!("Design it.{marker}"),
+                format!("\n## Foreman\n```yaml\ndesign:\n  for: {product}\n```\n"),
+            )
+        }
         _ if kind == "mentions" => (format!("Change `{path}`."), String::new()),
         _ => ("Ship it.".into(), lane),
     };
@@ -57,15 +64,23 @@ async fn insert_lane(core: &DaemonCore, number: u64, state: LaneState) {
 
 /// Seeds `work`, in priority order, as
 /// `<issue> <running|coding|parked|ready|draft|mentions|ahead:N> <path>` or
-/// `<issue> design:<product>`. A `running` issue has an open pull request; `coding` and `parked`
+/// `<issue> design:<product>`. `anchor:<product>` is a design that is also the configured
+/// observations issue. A `running` issue has an open pull request; `coding` and `parked`
 /// issues have a lane. `lanes` is `max_parallel` and `refine_ahead`.
 async fn seeded_core(
     dir: &TempDir,
     (max_parallel, refine_ahead): (usize, usize),
     work: &str,
 ) -> Arc<DaemonCore> {
+    let observations = work
+        .split(", ")
+        .find(|item| item.contains(" anchor:"))
+        .and_then(|item| item.split_once(' '))
+        .map_or_else(String::new, |(number, _)| {
+            format!("observations_issue: {number}\n")
+        });
     let config = format!(
-        "contract: 2\ncontrol_issue: 1\nareas: [core]\nmerge:\n  required_checks: [check]\ndesign:\n  skill: visual-design\nlanes:\n  max_parallel: {max_parallel}\n  refine_ahead: {refine_ahead}\nhotspots: ['hot/**']\n"
+        "contract: 2\ncontrol_issue: 1\n{observations}areas: [core]\nmerge:\n  required_checks: [check]\ndesign:\n  skill: visual-design\nlanes:\n  max_parallel: {max_parallel}\n  refine_ahead: {refine_ahead}\nhotspots: ['hot/**']\n"
     );
     let daemon = test_daemon_config(dir.path(), None);
     let store = Store::open_with_config(
@@ -168,6 +183,13 @@ async fn next_respects_live_capacity_and_active_footprints() {
             "10 running src/a.rs, 20 draft src/b.rs, 30 design:20",
             json!({}),
             Ok(&[30]),
+        ),
+        (
+            "the observations issue is never an adoption repair",
+            (1, 0),
+            "10 running src/a.rs, 20 draft src/b.rs, 30 anchor:20",
+            json!({}),
+            Err(NO_CAPACITY),
         ),
         (
             "full capacity returns no ordinary draft",

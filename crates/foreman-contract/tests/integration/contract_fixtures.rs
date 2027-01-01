@@ -1,5 +1,5 @@
 //! Contract fixture, schema, and example verification suite.
-//! Exercises all 66 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
+//! Exercises all 68 `contract/fixtures/*.yml`, all 11 `contract/schema/*.json`,
 //! all `contract/examples/*.json`, and every documented rule in `contract/CONTRACT.md`.
 
 use std::collections::HashSet;
@@ -7,9 +7,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use foreman_contract::config::{explain_config_rows, parse_config};
 use foreman_contract::lint::{RuleId, lint_snapshot};
 use foreman_contract::schema::{
-    SCHEMA_FILES, schema_document, validate_command_error, validate_command_result,
+    SCHEMA_FILES, schema_document, validate_check_record, validate_check_result,
+    validate_check_target_issue, validate_command_error, validate_command_result,
     validate_confirmation_result, validate_foreman_block, validate_measure_observation,
     validate_measure_observation_paths, validate_performance_decision, validate_snapshot,
     validate_watch_event, validate_watch_event_envelope,
@@ -52,7 +54,7 @@ fn lint_warns_about_each_retired_role_setting() {
 }
 
 #[test]
-fn all_66_contract_fixtures_match_expected_findings_and_schema() {
+fn all_68_contract_fixtures_match_expected_findings_and_schema() {
     let fixtures_dir = contract_dir().join("fixtures");
     let mut files: Vec<PathBuf> = fs::read_dir(&fixtures_dir)
         .expect("read contract/fixtures")
@@ -64,8 +66,8 @@ fn all_66_contract_fixtures_match_expected_findings_and_schema() {
     files.sort();
     assert_eq!(
         files.len(),
-        66,
-        "expected exactly 66 YAML fixtures in contract/fixtures"
+        68,
+        "expected exactly 68 YAML fixtures in contract/fixtures"
     );
 
     let loaded: Vec<(String, String)> = files
@@ -135,7 +137,7 @@ fn all_66_contract_fixtures_match_expected_findings_and_schema() {
 
     let elapsed = start.elapsed();
     eprintln!(
-        "67 contract fixtures parsed + schema-validated + linted in {:.2}ms",
+        "68 contract fixtures parsed + schema-validated + linted in {:.2}ms",
         elapsed.as_secs_f64() * 1000.0
     );
 
@@ -361,10 +363,297 @@ serial_resources:
 }
 
 #[test]
+fn observations_issue_accepts_only_a_positive_integer_other_than_the_control_issue() {
+    let fixture = parse_fixture_yaml(
+        "description: control only\nsnapshot:\n  issues:\n    - number: 1\n      title: Control\n",
+    )
+    .unwrap();
+    for (extra, valid) in [
+        ("", true),
+        ("observations_issue: 2", true),
+        ("observations_issue: 1", false),
+        ("observations_issue: 0", false),
+        ("observations_issue: -2", false),
+        ("observations_issue: 2.5", false),
+        ("observations_issue: '2'", false),
+        ("observations_issue: null", false),
+        ("observations_isue: 2", false),
+    ] {
+        let config = format!(
+            "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\n{extra}"
+        );
+        let report = lint_snapshot(&fixture.snapshot, Some(&config));
+        let invalid = report
+            .findings
+            .iter()
+            .any(|f| f.rule == RuleId::ConfigInvalid);
+        assert_eq!(invalid, !valid, "{extra:?}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn check_records_accept_only_the_closed_v1_vocabulary() {
+    let schedule = json!({
+        "version": 1, "op": "schedule", "repo": "acme/app", "issue": 2, "check_id": "slow-step.1",
+        "not_before": "2027-01-10T00:00:00Z", "deadline": "2027-01-12T00:00:00Z",
+        "target_issue": 7,
+        "spec": {
+            "probe": "reminder", "judge_mode": "never",
+            "on_pass": "record_only", "on_fail": "notify_only"
+        }
+    });
+    let cancel = json!({
+        "version": 1, "op": "cancel", "repo": "acme/app", "issue": 2, "check_id": "slow-step.1"
+    });
+    let result = json!({
+        "version": 1, "repo": "acme/app", "issue": 2, "check_id": "slow-step.1",
+        "schedule_digest": "a".repeat(64), "verdict": "passed",
+        "evaluated_at": "2027-01-11T00:00:00Z",
+        "observed": {"p95_ms": 41.5, "fresh": true}, "filed_issue": 9, "linked_issue": 8
+    });
+    type Validate = fn(&Value) -> Result<(), String>;
+    const CHECK: Validate = validate_check_record;
+    const RESULT: Validate = validate_check_result;
+    for (validate, record, optional) in [
+        (CHECK, &schedule, &["target_issue"][..]),
+        (CHECK, &cancel, &[]),
+        (RESULT, &result, &["filed_issue", "linked_issue"]),
+    ] {
+        validate(record).unwrap();
+        for key in record.as_object().unwrap().keys() {
+            let mut edited = record.clone();
+            edited.as_object_mut().unwrap().remove(key);
+            let is_optional = optional.contains(&key.as_str());
+            assert_eq!(validate(&edited).is_ok(), is_optional, "without {key}");
+            if is_optional {
+                edited[key] = json!(0);
+                assert!(validate(&edited).is_err(), "{key}: 0");
+            }
+        }
+    }
+
+    for (key, accepted) in [
+        ("probe", &["reminder"][..]),
+        ("judge_mode", &["never", "always"]),
+        ("on_pass", &["record_only", "notify", "comment_issue"]),
+        ("on_fail", &["notify_only", "file_issue"]),
+    ] {
+        let mut edited = schedule.clone();
+        for value in accepted {
+            edited["spec"][key] = json!(value);
+            CHECK(&edited).unwrap();
+        }
+        for value in ["comment_and_close", "shell", ""] {
+            edited["spec"][key] = json!(value);
+            assert!(CHECK(&edited).is_err(), "{key}: {value}");
+        }
+        edited["spec"].as_object_mut().unwrap().remove(key);
+        assert!(CHECK(&edited).is_err(), "without {key}");
+    }
+
+    for (validate, record, key, value) in [
+        (CHECK, &schedule, "version", json!(2)),
+        (CHECK, &schedule, "op", json!("close")),
+        (CHECK, &schedule, "repo", json!("acme")),
+        (CHECK, &schedule, "issue", json!(0)),
+        (CHECK, &schedule, "check_id", json!("a --> b")),
+        (CHECK, &schedule, "deadline", json!("soon")),
+        (CHECK, &schedule, "note", json!("prose")),
+        (CHECK, &cancel, "deadline", json!("2027-01-12T00:00:00Z")),
+        (RESULT, &result, "verdict", json!("maybe")),
+        (RESULT, &result, "schedule_digest", json!("abc")),
+        (
+            RESULT,
+            &result,
+            "observed",
+            json!({"summary": "looks fine"}),
+        ),
+        (RESULT, &result, "notes", json!("prose")),
+    ] {
+        let mut edited = record.clone();
+        edited[key] = value;
+        assert!(validate(&edited).is_err(), "{edited}");
+    }
+}
+
+#[test]
+fn check_specs_accept_only_the_typed_inputs_of_their_probe() {
+    let accepts = |spec: &Value| {
+        let record = json!({
+            "version": 1, "op": "schedule", "repo": "acme/app", "issue": 2, "check_id": "c",
+            "not_before": "2027-01-10T00:00:00Z", "deadline": "2027-01-12T00:00:00Z", "spec": spec
+        });
+        validate_check_record(&record).is_ok()
+    };
+    let with = |spec: &Value, edits: Value| {
+        let mut edited = spec.clone();
+        let object = edited.as_object_mut().unwrap();
+        for (key, value) in edits.as_object().unwrap() {
+            if value.is_null() {
+                object.remove(key);
+            } else {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        edited
+    };
+    let pr = json!({"kind": "pr", "number": 7});
+    let assertion = json!({"metric": "p95_ms", "op": "lte", "value": 50});
+    let reminder = json!({
+        "probe": "reminder", "judge_mode": "never", "on_pass": "notify", "on_fail": "notify_only"
+    });
+    let github = with(
+        &reminder,
+        json!({"probe": "github", "target": pr, "assertions": [assertion]}),
+    );
+    let telemetry = with(
+        &reminder,
+        json!({"probe": "telemetry", "view": "step.latency", "assertions": [assertion]}),
+    );
+    let sha = "a".repeat(40);
+
+    for (spec, edits, valid) in [
+        (&reminder, json!({}), true),
+        (&reminder, json!({"failure_key": "slow-step"}), true),
+        (&reminder, json!({"failure_key": "Slow step"}), false),
+        (&reminder, json!({"assertions": [assertion]}), false),
+        (
+            &reminder,
+            json!({"ready_when": {"data_day": "2027-01-10"}}),
+            false,
+        ),
+        (&github, json!({}), true),
+        (&github, json!({"failure_key": "slow-step"}), true),
+        (&github, json!({"target": null}), false),
+        (&github, json!({"assertions": null}), false),
+        (&github, json!({"view": "step.latency"}), false),
+        (&telemetry, json!({}), true),
+        (&telemetry, json!({"failure_key": "slow-step"}), true),
+        (&telemetry, json!({"view": null}), false),
+        (&telemetry, json!({"view": "sum(rate(x))"}), false),
+        (&telemetry, json!({"assertions": null}), false),
+        (&telemetry, json!({"target": pr}), false),
+    ] {
+        let edited = with(spec, edits);
+        assert_eq!(accepts(&edited), valid, "{edited}");
+    }
+
+    let mut edits: Vec<(Value, bool)> = [
+        (json!({"kind": "issue", "number": 7}), true),
+        (json!({"kind": "check_run", "name": "CI / check"}), true),
+        (
+            json!({"kind": "check_run", "name": "check", "ref": "main"}),
+            true,
+        ),
+        (json!({"kind": "commit", "sha": sha}), true),
+        (json!({"kind": "pr", "number": 0}), false),
+        (json!({"kind": "pr", "number": 7, "sha": sha}), false),
+        (json!({"kind": "issue"}), false),
+        (json!({"kind": "check_run", "name": ""}), false),
+        (
+            json!({"kind": "check_run", "name": "check", "ref": ""}),
+            false,
+        ),
+        (json!({"kind": "commit", "sha": "main"}), false),
+        (json!({"kind": "release", "number": 7}), false),
+    ]
+    .map(|(target, valid)| (json!({"target": target}), valid))
+    .into();
+    edits.extend(
+        [
+            (json!({"min_finish_at": "2027-01-10T00:00:00Z"}), true),
+            (json!({"data_day": "2027-01-10"}), true),
+            (json!({"deployed_sha": sha}), true),
+            (
+                json!({"deployed_before_start": "2027-01-10T00:00:00Z"}),
+                true,
+            ),
+            (json!({"max_sample_age_secs": 60}), true),
+            (json!({}), false),
+            (json!({"min_finish_at": "soon"}), false),
+            (json!({"data_day": "10 January"}), false),
+            (json!({"deployed_sha": "main"}), false),
+            (json!({"deployed_before_start": "soon"}), false),
+            (json!({"max_sample_age_secs": 0}), false),
+            (json!({"shell": "true"}), false),
+        ]
+        .map(|(ready_when, valid)| (json!({"ready_when": ready_when}), valid)),
+    );
+    edits.extend(
+        [
+            (json!(vec![&assertion; 32]), true),
+            (json!(vec![&assertion; 33]), false),
+            (json!([]), false),
+            (json!([{"metric": "P95 ms", "op": "eq", "value": 1}]), false),
+            (
+                json!([{"metric": "a", "op": "eq", "value": 1, "note": "x"}]),
+                false,
+            ),
+            (json!([{"metric": "a", "op": "eq"}]), false),
+        ]
+        .map(|(assertions, valid)| (json!({"assertions": assertions}), valid)),
+    );
+    for (op, number, scalar) in [
+        ("eq", true, true),
+        ("ne", true, true),
+        ("lt", true, false),
+        ("lte", true, false),
+        ("gt", true, false),
+        ("gte", true, false),
+        ("matches", false, false),
+    ] {
+        for (value, valid) in [
+            (json!(1.5), number),
+            (json!(true), scalar),
+            (json!("success"), scalar),
+            (json!(""), false),
+            (json!("x".repeat(101)), false),
+            (json!([1]), false),
+        ] {
+            let assertions = json!([{"metric": "state", "op": op, "value": value}]);
+            edits.push((json!({"assertions": assertions}), valid));
+        }
+    }
+    for (edit, valid) in edits {
+        let edited = with(&github, edit.clone());
+        assert_eq!(accepts(&edited), valid, "{edited}");
+        if edit.get("target").is_none() {
+            let edited = with(&telemetry, edit);
+            assert_eq!(accepts(&edited), valid, "{edited}");
+        }
+    }
+}
+
+#[test]
+fn check_targets_exclude_the_control_and_observations_issues() {
+    let text = "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\nobservations_issue: 2\n";
+    let config = parse_config(text).unwrap();
+    for (target, valid) in [
+        (None, true),
+        (Some(json!(7)), true),
+        (Some(json!(1)), false),
+        (Some(json!(2)), false),
+        (Some(json!(2.0)), false),
+        (Some(Value::Null), false),
+    ] {
+        let mut record = json!({"op": "schedule"});
+        if let Some(target) = target {
+            record["target_issue"] = target;
+        }
+        let checked = validate_check_target_issue(&record, &config);
+        assert_eq!(checked.is_ok(), valid, "{record}: {checked:?}");
+    }
+
+    let rows = explain_config_rows(&config, Some(text), "repo");
+    let row = rows.iter().find(|row| row.key == "observations_issue");
+    assert_eq!(row.map(|row| &row.value), Some(&json!(2)));
+}
+
+#[test]
 fn every_rule_is_documented_in_contract_md_with_matching_severity() {
     let contract_md =
         fs::read_to_string(contract_dir().join("CONTRACT.md")).expect("read contract/CONTRACT.md");
-    assert_eq!(RuleId::ALL.len(), 70);
+    assert_eq!(RuleId::ALL.len(), 71);
     for &(rule, severity) in RuleId::ALL {
         let pat = format!(
             r"\| `{}` +\| {} +\|",
@@ -402,7 +691,7 @@ fn finding_rule_schema_matches_lint_rule_ids() {
 
 #[test]
 fn contract_examples_validate_against_embedded_schemas() {
-    assert_eq!(SCHEMA_FILES.len(), 9);
+    assert_eq!(SCHEMA_FILES.len(), 11);
     jsonschema::meta::validate(&schema_document("command-results").unwrap()).unwrap();
 
     let examples_dir = contract_dir().join("examples");

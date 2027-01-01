@@ -1,16 +1,18 @@
 //! Typed `.github/foreman.yml` configuration model, YAML parsing, schema validation,
 //! and config-level policy helpers (`expected_pair_config`, `profile_conflicts`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use foreman_protocol::{ConfigExplainRow, HarnessKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
+use crate::body::has_observations_issue_marker;
 use crate::glob::matches_glob;
 use crate::lint::validate_soft_doc_touches;
 use crate::schema::{JsRegex, validate_config};
+use crate::snapshot::Issue;
 use crate::vocab::CONTRACT_VERSION;
 
 /// Error returned when parsing or validating `.github/foreman.yml`.
@@ -516,6 +518,8 @@ pub struct ForemanConfig {
     #[serde(default)]
     pub control_issue: Option<u64>,
     #[serde(default)]
+    pub observations_issue: Option<u64>,
+    #[serde(default)]
     pub visual_qa: Option<VisualQaPolicy>,
     #[serde(default)]
     pub design: Option<DesignConfig>,
@@ -528,6 +532,32 @@ pub struct ForemanConfig {
 }
 
 impl ForemanConfig {
+    /// Returns the permanent issues that are not backlog work: `control_issue`, and
+    /// `observations_issue` when it is in `issues` (the open issues) and carries
+    /// [`crate::body::OBSERVATIONS_ISSUE_MARKER`].
+    pub fn exempt_issues(&self, issues: &[Issue]) -> HashSet<u64> {
+        let observations = self.observations_issue.filter(|number| {
+            issues
+                .iter()
+                .any(|issue| issue.number == *number && has_observations_issue_marker(&issue.body))
+        });
+        self.control_issue.into_iter().chain(observations).collect()
+    }
+
+    /// Names the role of an issue returned by [`Self::exempt_issues`].
+    pub(crate) fn exempt_role(&self, number: u64) -> &'static str {
+        if self.control_issue == Some(number) {
+            "control issue"
+        } else {
+            "observations issue"
+        }
+    }
+
+    /// Explains why an issue returned by [`Self::exempt_issues`] is refused as work.
+    pub fn exempt_refusal(&self, number: u64) -> String {
+        format!("{} #{number} is not backlog work", self.exempt_role(number))
+    }
+
     pub(crate) fn is_soft_doc_touch(&self, entry: &str) -> bool {
         if self.lanes.soft_doc_touches.is_empty() {
             return false;
@@ -648,9 +678,9 @@ pub fn explain_config_rows(
             json!(lanes.stalled_alert_minutes),
         ),
     ];
-    if let Some(ctrl) = cfg.control_issue {
-        rows.push(explicit("control_issue", json!(ctrl)));
-    }
+    let issue_row = |key, number: Option<u64>| number.map(|n| explicit(key, json!(n)));
+    rows.extend(issue_row("control_issue", cfg.control_issue));
+    rows.extend(issue_row("observations_issue", cfg.observations_issue));
     if let Some(ref design) = cfg.design {
         rows.push(field("design", "skill", json!(design.skill)));
     }
@@ -855,6 +885,13 @@ pub fn parse_config(text: &str) -> Result<ForemanConfig, ConfigError> {
         serde_json::from_value(json).map_err(|e| ConfigError(e.to_string()))?;
     JsRegex::compile(&parsed.milestones.pattern)
         .map_err(|e| ConfigError(format!("invalid milestones.pattern: {e}")))?;
+    if let Some(number) = parsed.observations_issue
+        && parsed.control_issue == Some(number)
+    {
+        return Err(ConfigError(format!(
+            "observations_issue must differ from control_issue #{number}"
+        )));
+    }
     validate_soft_doc_touches(&parsed)?;
     validate_production_effect_paths(&parsed.lanes)?;
     Ok(parsed)

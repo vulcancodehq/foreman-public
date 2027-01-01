@@ -121,6 +121,13 @@ pub(super) fn issue_refusal(
     let Some(issue) = issue else {
         return vec!["issue is not open".to_owned()];
     };
+    if let Some(cfg) = config
+        && cfg
+            .exempt_issues(std::slice::from_ref(issue))
+            .contains(&issue.number)
+    {
+        return vec![cfg.exempt_refusal(issue.number)];
+    }
     if classify(issue) != ItemClass::Agent {
         return vec!["issue is not an agent item".to_owned()];
     }
@@ -138,7 +145,8 @@ pub(super) fn issue_refusal(
         )];
     }
     if let Some(cfg) = config
-        && let Some(&parent) = paused_by(snapshot, cfg.control_issue).get(&issue.number)
+        && let Some(&parent) =
+            paused_by(snapshot, &cfg.exempt_issues(&snapshot.issues)).get(&issue.number)
     {
         return vec![format!("paused by #{parent}")];
     }

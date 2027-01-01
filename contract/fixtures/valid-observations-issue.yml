@@ -1,0 +1,18 @@
+description: An open observations issue with the anchor marker is not backlog work
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  observations_issue: 2
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+    - number: 2
+      title: Observations
+      milestone: null
+      body: |
+        <!-- foreman: observations issue -->
+expect: []

@@ -1678,7 +1678,7 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
     resume_err(sock, &win_aid, "check_failed").await;
     p0.labels.push("foreman: hold".into());
     put_issue(&h, p0).await;
-    rpc_ok(sock, "resume", resume).await;
+    rpc_ok(sock, "resume", resume.clone()).await;
 
     let win_file = if win_issue == 1 {
         "src/a.rs"
@@ -1697,6 +1697,17 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
         put_issue(&h, gated).await;
         resume_err(sock, &win_aid, "manual").await;
     }
+    let mut anchor = ready_issue(win_issue, &base, &[win_file]);
+    anchor
+        .body
+        .push_str("\n<!-- foreman: observations issue -->\n");
+    put_issue(&h, anchor).await;
+    rpc_ok(sock, "resume", resume).await;
+    let cfg_anchor = format!("{CFG_ONE}observations_issue: {win_issue}\n");
+    register_repo(sock, None, &base, &cfg_anchor).await;
+    seed_repo_catalog(h.core(), "acme/app", "main", Some(&cfg_anchor));
+    resume_err(sock, &win_aid, "manual").await;
+    seed_repo_catalog(h.core(), "acme/app", "main", Some(CFG_ONE));
     put_issue(&h, ready_issue(win_issue, &base, &[win_file])).await;
 
     register_repo(sock, None, &base, CFG_YAML).await;

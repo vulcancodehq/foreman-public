@@ -613,6 +613,11 @@
       "type": "integer",
       "minimum": 1
     },
+    "observations_issue": {
+      "description": "Open issue, distinct from control_issue, that anchors scheduled observation checks (\u00a72). Its body must carry the line <!-- foreman: observations issue -->.",
+      "type": "integer",
+      "minimum": 1
+    },
     "pr_check": {
       "type": "object",
       "additionalProperties": false,

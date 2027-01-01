@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:check-result:1",
+  "title": "Scheduled observation check result (foreman-check-result:v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "repo",
+    "issue",
+    "check_id",
+    "schedule_digest",
+    "verdict",
+    "evaluated_at",
+    "observed"
+  ],
+  "properties": {
+    "version": { "const": 1 },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "issue": {
+      "description": "The anchor: the repository's observations_issue.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "check_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+      "maxLength": 200
+    },
+    "schedule_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "verdict": { "enum": ["passed", "failed", "expired", "inconclusive"] },
+    "evaluated_at": { "type": "string", "format": "date-time" },
+    "observed": {
+      "description": "Scalar metrics by name. Strings are refused so that a result carries no prose.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+        "maxLength": 200
+      },
+      "additionalProperties": { "type": ["number", "boolean"] }
+    },
+    "filed_issue": { "type": "integer", "minimum": 1 },
+    "linked_issue": { "type": "integer", "minimum": 1 }
+  }
+}

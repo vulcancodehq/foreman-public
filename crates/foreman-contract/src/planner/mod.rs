@@ -495,13 +495,14 @@ pub fn occupied_issues(snapshot: &Snapshot, running: &HashSet<u64>) -> HashSet<u
     occupied
 }
 
-/// Returns parent issues (excluding `control_issue`) carrying `foreman: paused`.
-pub fn goal_pauses(snapshot: &Snapshot, control_issue: Option<u64>) -> Vec<&Issue> {
+/// Returns parent issues carrying `foreman: paused`, without the `exempt` issues from
+/// [`ForemanConfig::exempt_issues`].
+pub fn goal_pauses<'a>(snapshot: &'a Snapshot, exempt: &HashSet<u64>) -> Vec<&'a Issue> {
     let mut out: Vec<&Issue> = snapshot
         .issues
         .iter()
         .filter(|issue| {
-            Some(issue.number) != control_issue
+            !exempt.contains(&issue.number)
                 && !issue.sub_issues.is_empty()
                 && issue.has_label("foreman: paused")
         })
@@ -510,10 +511,10 @@ pub fn goal_pauses(snapshot: &Snapshot, control_issue: Option<u64>) -> Vec<&Issu
     out
 }
 
-/// Maps each issue to its nearest paused ancestor issue number.
-pub fn paused_by(snapshot: &Snapshot, control_issue: Option<u64>) -> HashMap<u64, u64> {
+/// Maps each issue to its nearest paused ancestor issue number, ignoring the `exempt` issues.
+pub fn paused_by(snapshot: &Snapshot, exempt: &HashSet<u64>) -> HashMap<u64, u64> {
     let issues: HashMap<u64, &Issue> = snapshot.issues.iter().map(|i| (i.number, i)).collect();
-    let pauses: HashSet<u64> = goal_pauses(snapshot, control_issue)
+    let pauses: HashSet<u64> = goal_pauses(snapshot, exempt)
         .into_iter()
         .map(|i| i.number)
         .collect();
@@ -1007,6 +1008,7 @@ pub fn plan_with_config(
     };
     let group = |state| ranked_issues(state, &states, &issues, filter, &counts);
 
+    let exempt = settings.exempt_issues(&snapshot.issues);
     let paused = settings.control_issue.is_some_and(|ctrl| {
         snapshot
             .issues
@@ -1014,13 +1016,17 @@ pub fn plan_with_config(
             .find(|i| i.number == ctrl)
             .is_some_and(|i| i.has_label("foreman: paused"))
     });
-    let recovery = plan_recovery(snapshot, effective.as_ref(), &inputs.exclude_issues);
+    let recovery = plan_recovery(
+        recovery_eligibility(snapshot, settings, &exempt),
+        effective.as_ref(),
+        &inputs.exclude_issues,
+    );
 
     let context = PlanContext {
         inputs,
         settings,
         paused,
-        paused_ancestors: paused_by(snapshot, settings.control_issue),
+        paused_ancestors: paused_by(snapshot, &exempt),
         trust_errors,
         eligible: recovery.eligible.iter().map(|i| i.issue).collect(),
         stop_reason: recovery.stopped.then(|| recovery_stop_reason(&recovery)),
@@ -1039,7 +1045,7 @@ pub fn plan_with_config(
         repo: snapshot.repo.clone(),
         today: inputs.today.clone(),
         paused,
-        goal_pauses: goal_pauses(snapshot, settings.control_issue)
+        goal_pauses: goal_pauses(snapshot, &exempt)
             .into_iter()
             .map(plan_item)
             .collect(),
@@ -1062,11 +1068,10 @@ pub fn plan_with_config(
 }
 
 fn plan_recovery(
-    snapshot: &Snapshot,
+    mut recovery: RecoveryEligibility,
     effective: Option<&HashSet<u64>>,
     exclude_issues: &HashSet<u64>,
 ) -> RecoveryEligibility {
-    let mut recovery = recovery_eligibility(snapshot);
     if !exclude_issues.is_empty() {
         recovery
             .eligible

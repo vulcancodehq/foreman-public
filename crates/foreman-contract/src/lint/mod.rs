@@ -16,8 +16,9 @@ use strum::IntoStaticStr;
 pub(crate) use self::soft_doc_touches::validate_soft_doc_touches;
 use crate::body::{
     AbsentSection, DecisionProblemRule, DecisionRecord, ForemanBlockProblem, ForemanBlockRead,
-    ForemanLane, QuestionState, amendments, extract_rfc_paths, has_amendment_evidence,
-    parse_decisions, prose_dependencies, read_foreman_block, section, task_list_items,
+    ForemanLane, OBSERVATIONS_ISSUE_MARKER, QuestionState, amendments, extract_rfc_paths,
+    has_amendment_evidence, has_observations_issue_marker, parse_decisions, prose_dependencies,
+    read_foreman_block, section, task_list_items,
 };
 use crate::config::{
     CheckEntry, ConfigError, ForemanConfig, expected_pair_config, parse_config, profile_conflicts,
@@ -129,6 +130,7 @@ define_rules! {
     ImplementerFallbackDuplicate => "implementer-fallback-duplicate", Error,
     ControlIssueMissing => "control-issue-missing", Error,
     ControlIssueUnpinned => "control-issue-unpinned", Warning,
+    ObservationsIssueMissing => "observations-issue-missing", Warning,
     IssueTypesMissing => "issue-types-missing", Error,
     MilestoneUnordered => "milestone-unordered", Warning,
     LabelUndefined => "label-undefined", Error,
@@ -316,14 +318,17 @@ pub(crate) fn lint_snapshot_with_config(
         findings.extend(visual_qa::visual_qa_findings(vqa, evidence));
     }
 
-    let control_issue = config.as_ref().and_then(|c| c.control_issue);
+    let exempt = config
+        .as_ref()
+        .map(|c| c.exempt_issues(&snapshot.issues))
+        .unwrap_or_default();
     let areas: Vec<String> = match config.as_ref() {
         Some(c) => c.areas.clone(),
         None => repo_areas(snapshot),
     };
 
     for issue in &snapshot.issues {
-        if Some(issue.number) == control_issue {
+        if exempt.contains(&issue.number) {
             continue;
         }
         findings.extend(issue_rules(issue, config.as_ref(), &areas, snapshot));
@@ -331,18 +336,15 @@ pub(crate) fn lint_snapshot_with_config(
 
     findings.extend(dependency_cycles(&snapshot.issues, &snapshot.repo));
 
-    let non_control: Vec<&Issue> = snapshot
+    let backlog: Vec<&Issue> = snapshot
         .issues
         .iter()
-        .filter(|i| Some(i.number) != control_issue)
+        .filter(|i| !exempt.contains(&i.number))
         .collect();
-    findings.extend(filed_specs::filed_spec_findings(
-        &non_control,
-        &snapshot.repo,
-    ));
+    findings.extend(filed_specs::filed_spec_findings(&backlog, &snapshot.repo));
     if let Some(policy) = config.as_ref().and_then(|c| c.visual_qa.as_ref()) {
         findings.extend(filed_specs::synthetic_seed_findings(
-            &non_control,
+            &backlog,
             &snapshot.repo,
             policy,
         ));
@@ -383,6 +385,7 @@ fn repository_rules(snapshot: &Snapshot, config: Option<&ForemanConfig>) -> Vec<
         fallback_rules(cfg, &mut out);
         merge_settings_rules(snapshot, cfg, &mut out);
         control_issue_rules(snapshot, cfg, &mut out);
+        observations_issue_rules(snapshot, cfg, &mut out);
     }
     catalog_rules(snapshot, config, &mut out);
     label_vocabulary_rules(snapshot, config, &mut out);
@@ -623,6 +626,24 @@ fn control_issue_rules(snapshot: &Snapshot, cfg: &ForemanConfig, out: &mut Vec<F
             }
         }
     }
+}
+
+fn observations_issue_rules(snapshot: &Snapshot, cfg: &ForemanConfig, out: &mut Vec<Finding>) {
+    let Some(number) = cfg.observations_issue else {
+        return;
+    };
+    let problem = match snapshot.issues.iter().find(|i| i.number == number) {
+        None => "is not an open issue".to_owned(),
+        Some(issue) if !has_observations_issue_marker(&issue.body) => {
+            format!("lacks the marker line {OBSERVATIONS_ISSUE_MARKER}")
+        }
+        Some(_) => return,
+    };
+    out.push(finding(
+        RuleId::ObservationsIssueMissing,
+        "repo",
+        format!("observations issue #{number} {problem}"),
+    ));
 }
 
 fn catalog_rules(snapshot: &Snapshot, config: Option<&ForemanConfig>, out: &mut Vec<Finding>) {

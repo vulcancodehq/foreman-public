@@ -495,22 +495,28 @@ struct Selection {
     nodes: HashMap<u64, GoalIssue>,
     trees: HashMap<u64, HashSet<u64>>,
     explicit: HashSet<u64>,
-    control: Option<u64>,
+    exempt: HashSet<u64>,
 }
 
 fn select(
     snapshot: &Snapshot,
     input: &GoalInput,
-    control: Option<u64>,
+    config: Option<&ForemanConfig>,
 ) -> Result<Selection, GoalError> {
+    let exempt = config
+        .map(|c| c.exempt_issues(&snapshot.issues))
+        .unwrap_or_default();
     let nodes = selection_nodes(snapshot)?;
     let mut trees: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut explicit: HashSet<u64> = HashSet::new();
 
     for leaf in expression_leaves(&input.goal.select) {
         match leaf {
-            Expression::Issue(n) | Expression::Under(n) if Some(*n) == control => {
-                return Err(GoalError(format!("control issue #{n} is not backlog work")));
+            Expression::Issue(n) | Expression::Under(n)
+                if let Some(config) = config
+                    && exempt.contains(n) =>
+            {
+                return Err(GoalError(config.exempt_refusal(*n)));
             }
             Expression::Issue(n) => {
                 if !nodes.contains_key(n) {
@@ -572,7 +578,7 @@ fn select(
         nodes,
         trees,
         explicit,
-        control,
+        exempt,
     })
 }
 
@@ -621,11 +627,7 @@ fn selection_nodes(snapshot: &Snapshot) -> Result<HashMap<u64, GoalIssue>, GoalE
 /// Closed issues whose own fields match the goal's expression; [`resolve_goal`] keeps only
 /// explicitly named closed issues as targets.
 pub fn closed_goal_matches(snapshot: &Snapshot, input: &GoalInput) -> Result<Vec<u64>, GoalError> {
-    let selection = select(
-        snapshot,
-        input,
-        goal_config(snapshot).and_then(|c| c.control_issue),
-    )?;
+    let selection = select(snapshot, input, goal_config(snapshot).as_ref())?;
     let mut matches: Vec<_> = matching_closed(&selection, &input.goal.select).collect();
     matches.sort_unstable();
     Ok(matches)
@@ -637,7 +639,7 @@ fn matching_closed(selection: &Selection, expression: &Expression) -> impl Itera
         .values()
         .filter(move |node| {
             node.state == IssueState::Closed
-                && Some(node.issue.number) != selection.control
+                && !selection.exempt.contains(&node.issue.number)
                 && matches_expression(&node.issue, expression, &selection.trees)
         })
         .map(|node| node.issue.number)
@@ -698,7 +700,7 @@ pub struct ClosedGoalSelection<'a> {
     pub dimensions: Vec<&'a Expression>,
     expression: &'a Expression,
     trees: HashMap<u64, HashSet<u64>>,
-    control: Option<u64>,
+    exempt: HashSet<u64>,
 }
 
 impl<'a> ClosedGoalSelection<'a> {
@@ -707,11 +709,7 @@ impl<'a> ClosedGoalSelection<'a> {
         if !bounded(expression, false, true) {
             return Ok(None);
         }
-        let selection = select(
-            snapshot,
-            input,
-            goal_config(snapshot).and_then(|c| c.control_issue),
-        )?;
+        let selection = select(snapshot, input, goal_config(snapshot).as_ref())?;
         let numbers = matching_closed(&selection, expression).collect();
         let dimensions = positive_leaves(expression, false)
             .into_iter()
@@ -730,12 +728,12 @@ impl<'a> ClosedGoalSelection<'a> {
             dimensions,
             expression,
             trees: selection.trees,
-            control: selection.control,
+            exempt: selection.exempt,
         }))
     }
 
     pub fn matches(&self, issue: &Issue) -> bool {
-        Some(issue.number) != self.control
+        !self.exempt.contains(&issue.number)
             && matches_expression(issue, self.expression, &self.trees)
     }
 }
@@ -773,7 +771,7 @@ pub fn resolve_goal_including_closed(
     )
 }
 
-fn goal_config(snapshot: &Snapshot) -> Option<ForemanConfig> {
+pub(crate) fn goal_config(snapshot: &Snapshot) -> Option<ForemanConfig> {
     snapshot
         .config
         .as_deref()
@@ -786,10 +784,9 @@ fn resolve(
     candidates: GoalCandidates,
     config: Option<&ForemanConfig>,
 ) -> Result<Scope, GoalError> {
-    let selection = select(snapshot, input, config.and_then(|c| c.control_issue))?;
+    let selection = select(snapshot, input, config)?;
     let targets = matching_targets(&selection, input, candidates);
     let trees = &selection.trees;
-    let control = selection.control;
     let mut positive_trees: Vec<&HashSet<u64>> = Vec::new();
     let mut exclusions: Vec<&Expression> = Vec::new();
     collect_selectors(
@@ -804,8 +801,10 @@ fn resolve(
     let open_map: HashMap<u64, &Issue> = snapshot.issues.iter().map(|i| (i.number, i)).collect();
 
     let base_exclusion = |issue: &Issue| -> Option<String> {
-        if Some(issue.number) == control {
-            return Some("control issue".to_owned());
+        if let Some(config) = config
+            && selection.exempt.contains(&issue.number)
+        {
+            return Some(config.exempt_role(issue.number).to_owned());
         }
         if exclusions
             .iter()
@@ -881,7 +880,7 @@ fn matching_targets(
         .nodes
         .values()
         .filter(|gi| {
-            Some(gi.issue.number) != selection.control
+            !selection.exempt.contains(&gi.issue.number)
                 && (matches!(candidates, GoalCandidates::IncludeClosed)
                     || gi.state == IssueState::Open
                     || selection.explicit.contains(&gi.issue.number))

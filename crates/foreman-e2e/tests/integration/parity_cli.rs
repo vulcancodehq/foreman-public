@@ -1094,10 +1094,16 @@ fn entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries() {
                 }
                 "issue" => assert_eq!(entry["handoff_repo_only"], "--repo {repo} {request}"),
                 "investigate" => {
-                    let writes = entry["writes"].as_str().unwrap();
-                    for scope in ["none (Q&A)", "--rfc", "docs/rfcs/"] {
-                        assert!(writes.contains(scope), "{host}: {writes}");
-                    }
+                    assert_eq!(
+                        entry["summary"],
+                        "Produce a verified RFC (default) or answer a technical question (--qa)",
+                        "{host}"
+                    );
+                    assert_eq!(
+                        entry["writes"],
+                        "private run artifacts and founder-approved docs/rfcs/ PR (default); none in --qa / coordinator Q&A",
+                        "{host}"
+                    );
                 }
                 "product" => {
                     assert_eq!(entry["target"], "optional");

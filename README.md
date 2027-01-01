@@ -92,13 +92,13 @@ To investigate, design or file work, use the other skills. Codex spells each one
 
 ```text
 /foreman <request>                      # route any request to the right workflow
-/foreman-investigate <question>         # answer from pinned evidence, read-only
-/foreman-investigate --rfc <topic>      # draft an RFC and have other models verify it
+/foreman-investigate <topic>            # draft an RFC and have other models verify it
+/foreman-investigate --qa <question>    # answer from pinned evidence, read-only
 /foreman-file                           # file an Epic with leaves from work groomed in the session
 /foreman-issue                          # file one issue
 ```
 
-An RFC stays private until you approve checking it in. The session then opens a documentation-only PR for you to merge, and `/foreman-file` can file an Epic that cites it.
+`--rfc` is still accepted as an alias for the default. An RFC stays private until you approve checking it in. The session then opens a documentation-only PR for you to merge, and `/foreman-file` can file an Epic that cites it.
 
 See [skills and coordinator sessions](docs/skills.md) for options, delegation, and founder queues, and [architecture](docs/architecture.md) for how the control plane and sidecars fit together.
 

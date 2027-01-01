@@ -1,7 +1,7 @@
 ---
 name: foreman-investigate
-description: Answer a how/why, behaviour or critical-risk question about a Foreman-managed repository from pinned source, history and bounded executable evidence, or draft a grounded private RFC with a leading --rfc.
-argument-hint: "[--repo <owner/repo>] [--checkout <path>] [--rfc | [--issue <n>] [--question Q<n>] [--commit <sha>]] <question or RFC topic>"
+description: Draft a grounded private RFC about a Foreman-managed repository by default, or answer a how/why, behaviour or critical-risk question from pinned source, history and bounded executable evidence with a leading --qa.
+argument-hint: "[--repo <owner/repo>] [--checkout <path>] [[--rfc] | --qa | [--issue <n>] [--question Q<n>] [--commit <sha>]] <RFC topic or question>"
 ---
 
 # Foreman investigate
@@ -39,17 +39,17 @@ Context resolves leading `--repo` and `--checkout` from the argument file. Put t
 
 ## Choose the mode
 
-Read the leading options in `args_raw`, up to `--` or the first word of the question or topic. Skip `--repo`, `--checkout` and their values. The request is in RFC mode only when `--rfc` is the first option after them. Text after the options is never a mode switch, so a question that mentions `--rfc` stays in default Q&A mode.
+Read the leading options in `args_raw`, up to `--` or the first word of the question or topic. Skip `--repo`, `--checkout` and their values. Any of `--qa`, `--issue`, `--question` or `--commit` selects Q&A mode, and `--qa` can accompany the other three. Otherwise the request is in RFC mode, with or without `--rfc`, which is a compatible alias for the default. Do not ask the founder to confirm the mode. Text after the options is never a mode switch, so a topic that mentions `--qa` stays in RFC mode.
 
 Before reading an RFC reference or creating anything else, refuse and stop, naming the conflict, when the leading options:
 
-- combine `--rfc` with `--issue`, `--question` or `--commit`, in any order;
-- repeat `--rfc`, or include an option that the argument hint does not list.
+- combine `--rfc` with `--qa`, `--issue`, `--question` or `--commit`, in any order;
+- repeat an option, including `--repo` or `--checkout`, or include one that the argument hint does not list.
 
-RFC mode accepts a direct founder invocation or a handoff from `/foreman` that the founder confirmed. Refuse it for any other caller, including the coordinator.
+RFC mode accepts a direct founder invocation or a `/foreman` handoff of the founder's own request. Refuse it for any other caller, including the coordinator, before reading an RFC reference.
 
-- **With `--rfc`**: open [RFC workflow](references/rfc-workflow.md#rfc-workflow) and follow it to its end. The remaining sections of this file apply only where that workflow links to them.
-- **Without `--rfc`**: continue here in default Q&A mode. Leave the RFC references unopened.
+- **RFC mode**: open [RFC workflow](references/rfc-workflow.md#rfc-workflow) and follow it to its end. The remaining sections of this file apply only where that workflow links to them.
+- **Q&A mode**: continue here. Leave the RFC references unopened.
 
 ## Establish scope and pin evidence
 
@@ -70,7 +70,7 @@ Put every statement in exactly one class:
 
 Trace downstream behaviour beyond symbol references as relevant: string and key consumers with `git grep -F`; serialized formats including `--json` fields, schemas, snapshot, ledger and state files; async lifecycle including background processes, watch events, timeouts and cleanup; dependency versions from `package.json`, `pnpm-lock.yaml` and `.node-version` at the SHA. Cite only evidence actually inspected. Name anything not inspected as unchecked, never presumed safe or covered.
 
-Be proportionate: answer a trivial question from one cited read. Without `--rfc`, subagents and other models are optional and never required, and the skill reads nothing outside the repository, its tracker and its pinned dependency manifests. Record a needed external fact as an unavailable capability; this is not an external-data research service.
+Be proportionate: answer a trivial question from one cited read. In Q&A mode, subagents and other models are optional and never required, and the skill reads nothing outside the repository, its tracker and its pinned dependency manifests. Record a needed external fact as an unavailable capability; this is not an external-data research service.
 
 ## Test critical assumptions within bounds
 
@@ -89,6 +89,6 @@ Interpret the diagnostic's `job_id`, `exit_code`, `timed_out`, and `stdout_summa
 
 Return a classified answer to the caller. For each assumption record the exact SHA, method (argv or inspected publication citation), `job_id`, `exit_code`, `timed_out`, and verdict: confirmed, falsified, inconclusive, or unavailable. Use confirmed only for a positive observation establishing the stated fact, never for a clean diagnostic alone. Use explicit unavailable fields when a method produces no `job_id`. Never include logs, transcripts, or state paths in the result record. An unavailable or inconclusive check stays explicit and is never turned into an answer.
 
-Without `--rfc`, the skill itself makes no GitHub write, edits no file, branch or lane footprint, and never runs `foreman authority grant|update|revoke`. It returns evidence; it does not apply decisions. Under the coordinator, a technical answer uses the existing `decide --action <class>` path under the caller's grant, preserving its dry run and revision checks. Leave product choices to their owner as a founder call with options and a recommendation; use the caller's availability and authority rules.
+In Q&A mode, the skill itself makes no GitHub write, edits no file, branch or lane footprint, and never runs `foreman authority grant|update|revoke`. It returns evidence; it does not apply decisions. Under the coordinator, a technical answer uses the existing `decide --action <class>` path under the caller's grant, preserving its dry run and revision checks. Leave product choices to their owner as a founder call with options and a recommendation; use the caller's availability and authority rules.
 
 A finding outside the caller's scope becomes a proposal through `/foreman-issue` for a direct founder invocation, or the coordinator's existing follow-up intake under an `issue-intake` grant. Filing follows that workflow's authorization; discovering a finding does not authorize filing it. Never widen a running implementation lane. Report unchecked downstream behaviour and unavailable capabilities alongside conclusions so the caller can decide the next bounded step.

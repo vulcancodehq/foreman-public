@@ -157,7 +157,7 @@ Tests stop a later change from breaking a critical path. A test that restates th
   - Never disarm to rebase. Rebase only on a GitHub-reported conflict, or when the coordinator names a dependency PR.
   - `main` does not require an up-to-date branch.
   - Exception: `hc-coordinator` runs use that skill's `admin` policy. The founder has made this the standing choice for every run, so setup does not ask for a merge policy. Once every reviewer passes the same commit, the coordinator merges exactly that commit with administrator rights. It arms no auto-merge and does not wait for `Pair review`. All other rules for PRs still apply.
-  - Exception: a documentation-only RFC PR (`docs/rfcs/`, its index entry and its change fragment) opened from `foreman-investigate --rfc`. The session never merges it or arms auto-merge; the founder reviews and merges it. This is a standing rule.
+  - Exception: a documentation-only RFC PR (`docs/rfcs/`, its index entry and its change fragment) opened from `foreman-investigate` in RFC mode, by default or with `--rfc`. The session never merges it or arms auto-merge; the founder reviews and merges it. This is a standing rule.
 - **Scope.** Implement exactly the issue's scope. Report non-blocking out-of-scope findings in result `findings`; filing follows [Follow-ups, not scope creep](skills/foreman-coordinator/references/playbook-follow-ups-not-scope-creep.md#follow-ups-not-scope-creep). Stop and ask if the change needs scope the issue does not name. Regressions the change itself causes are in scope.
 - **This repository's tracker follows the foreman contract.** Every issue you file gets:
   - a type, an `area:` label, a `priority:` label and a milestone;

@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.345.0 — 2027-01-01
+
+### docs(rfcs): add RFC for post-divergence continuation, refinement parity, and admission SLO visibility
+
+#### What changed
+
+Added the independently verified canonical RFC `docs/rfcs/2027-01-01-post-divergence-refinement-and-slo-gaps.md` and indexed it under `## RFCs` in `docs/README.md`.
+
+#### Why
+
+Checking in the verified RFC gives upcoming implementation work a durable canonical specification on the default branch for `foreman lint` and `foreman refine` RFC grounding.
+
+#### Decisions
+
+- Adopt Option A across all three RFC decisions: align post-divergence review continuation with ordinary follow-ups plus base-ref fallback (PR 1), enforce `Callers:` parity on `architecture` drafts without a single-citation RFC gate (PR 2), and split `foreman activity --slo` into two exact observed buckets while keeping `.github/foreman.yml` at `refine_ahead: 0` (PR 3).
+- Defer `declaration_paths` disjoint open-PR lookahead, per-section RFC disposition gating, and cold-vs-inter-wave SLO attribution based on cross-model verification findings.
+- Leave this documentation-only RFC PR open and unarmed for founder review and merge.
+
+### feat(reviewerd): continue with a follow-up review after a divergence ruling
+
+#### What changed
+
+- After a coordinator rules on a divergence, Pair continues the loop with a follow-up review when the base branch and merge base are unchanged, and with a full review otherwise.
+- `foreman-reviewerd` reviews the whole diff when the base branch of a PR changed since the last round, even if the head and merge base did not.
+- Follow-up prompts tell the reviewer to judge open findings against the current Decisions of the linked issues, and to keep a deferred scope divergence open when its amendment authority cannot be verified.
+
+#### Why
+
+Resumed divergence lanes spent a whole-diff review on unchanged code, while a retargeted PR could get an incremental one.
+
+#### Decisions
+
+- Accepted code is not audited again after a ruling on an unchanged base (RFC `2027-01-01-post-divergence-refinement-and-slo-gaps`, Decision 1A).
+- The daemon does not reject a resolution that lacks authority. An unanswered divergence still carries over at `medium` or higher and hands back.
+
+### feat(refine): require cited callers on architecture drafts
+
+#### What changed
+
+An `architecture` refinement draft needs a `Callers:` bullet that cites `path#symbol` or says `none (<reason>)`, as `feature`, `bug` and `refactor` drafts do. `validate-draft`, `patch-draft` and apply refuse a missing, blank or bare `none` bullet as `callers-required`. `routine` drafts stay exempt.
+
+#### Why
+
+Architecture drafts have the widest effect, but any non-empty `Callers:` text passed.
+
+#### Decisions
+
+- `callers-required` replaces the weaker `architecture-callers` rule, so one rule covers validation, apply and the coordinator's mechanical retry.
+- The coordinator reads `architecture-callers` from a `foremand` that is not upgraded yet as `callers-required`, so the mechanical retry still works during an upgrade.
+
+### feat(activity): split zero-active eligible time into two buckets
+
+#### What changed
+
+`foreman activity --slo` reports `ready_unlaunched_minutes` and `awaiting_refinement_minutes`, which add up to `zero_active_eligible_minutes`. Human output shows them on one line. Both are absent unless the admission log was read. Existing values do not change.
+
+#### Why
+
+One idle total could not tell a slow launch of ready work from a wait for refinement.
+
+#### Decisions
+
+- Time is ready while any session of the repository has an unlaunched admitted issue, so that bucket wins when overlapping sessions disagree.
+- The split uses the existing admission records, so older logs work.
+
+### docs(rfcs): add RFC for streamlining foreman-investigate end-to-end flow
+
+#### What changed
+
+Added the independently verified canonical RFC `docs/rfcs/2027-01-01-investigate-e2e-flow.md` and indexed it under `## RFCs` in `docs/README.md`.
+
+#### Why
+
+Provide the committed canonical specification on `main` for the five-PR plan covering `declaration_paths` RFC exclusion, RFC-by-default routing in `foreman-investigate`, Filing table and host-portable handoff, head-bound standalone Pair landing and cleanup, and opt-in `--auto` mode.
+
 ## 0.344.0 — 2027-01-01
 
 ### feat(pane-bridge): emit OSC 2 terminal titles for hc coordinator panes

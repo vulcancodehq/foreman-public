@@ -44,6 +44,7 @@ export const allSuites = [
   "webhook-races-and-conflicts",
   "visual-qa-and-pr-check",
   "restart-and-catchup",
+  "workflow-publication",
 ];
 /** The suites a default live run selects, which leaves room to add or drop one. */
 export const someSuites = ["upgrade-doctor", "visual-qa-and-pr-check"];

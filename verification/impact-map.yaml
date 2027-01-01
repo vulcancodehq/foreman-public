@@ -6,6 +6,7 @@ suites:
   - webhook-races-and-conflicts
   - visual-qa-and-pr-check
   - restart-and-catchup
+  - workflow-publication
 default_unmapped_suites: all
 docs_only:
   exact:
@@ -58,21 +59,25 @@ crates:
     - upgrade-doctor
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
+    - workflow-publication
   foreman-relayd:
     - upgrade-doctor
     - launch-stop-reclaim
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
+    - workflow-publication
   foreman-brokerd:
     - upgrade-doctor
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
     - visual-qa-and-pr-check
     - restart-and-catchup
+    - workflow-publication
   pair-cli:
     - upgrade-doctor
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
+    - workflow-publication
   foreman-cli:
     - upgrade-doctor
     - launch-stop-reclaim
@@ -80,6 +85,7 @@ crates:
     - webhook-races-and-conflicts
     - visual-qa-and-pr-check
     - restart-and-catchup
+    - workflow-publication
   foremand:
     - upgrade-doctor
     - launch-stop-reclaim
@@ -87,6 +93,7 @@ crates:
     - webhook-races-and-conflicts
     - visual-qa-and-pr-check
     - restart-and-catchup
+    - workflow-publication
   foreman-e2e: []
   foreman-bench: []
   foreman-test-support: []
@@ -129,11 +136,13 @@ paths:
       - upgrade-doctor
       - lifecycle-clean-and-arm
       - webhook-races-and-conflicts
+      - workflow-publication
   - exact: packages/pair/skills/review-rubric.md
     suites:
       - upgrade-doctor
       - lifecycle-clean-and-arm
       - webhook-races-and-conflicts
+      - workflow-publication
   - prefix: packages/workflow/skills/
     suites: [upgrade-doctor]
   - prefix: skills/
@@ -146,3 +155,4 @@ paths:
       - webhook-races-and-conflicts
       - visual-qa-and-pr-check
       - restart-and-catchup
+      - workflow-publication

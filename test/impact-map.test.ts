@@ -28,9 +28,11 @@ const suites = [
   "webhook-races-and-conflicts",
   "visual-qa-and-pr-check",
   "restart-and-catchup",
+  "workflow-publication",
 ] as const;
-const [upgrade, , lifecycle, races, visual, restart] = suites;
+const [upgrade, , lifecycle, races, visual, restart, workflowPub] = suites;
 const qaSuites = [upgrade, visual];
+const pairSuites = [upgrade, lifecycle, races, workflowPub];
 const rawMap = fs.readFileSync(
   join(root, "verification/impact-map.yaml"),
   "utf8",
@@ -146,8 +148,8 @@ test("the floor classifies local and workspace paths", () => {
     "crates/foreman-protocol/src/lib.rs": suites,
     "scripts/launchd/foo.plist": [upgrade, visual, restart],
     "scripts/qa/capture-shim.mjs": [upgrade, visual],
-    "packages/pair/skills/land/SKILL.md": [upgrade, lifecycle, races],
-    "packages/pair/skills/review-rubric.md": [upgrade, lifecycle, races],
+    "packages/pair/skills/land/SKILL.md": pairSuites,
+    "packages/pair/skills/review-rubric.md": pairSuites,
     "packages/workflow/skills/foo/SKILL.md": [upgrade],
     "scripts/packaging/native-release.ts": [upgrade],
     "packaging/notices/inventory.json": [upgrade],

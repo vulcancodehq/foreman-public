@@ -112,13 +112,19 @@ fn slo_lines(slo: &ActivitySloSummary) -> Vec<String> {
             counts.join(", ")
         }
     };
-    let mut lines = vec![
-        format!(
-            "  zero-lane idle: {ratio} ({:.1} of {:.1} eligible minutes; {:.1} minutes unknown; {evidence})",
-            slo.zero_active_eligible_minutes,
-            slo.all_in_session_eligible_minutes,
-            slo.unknown_minutes
-        ),
+    let mut lines = vec![format!(
+        "  zero-lane idle: {ratio} ({:.1} of {:.1} eligible minutes; {:.1} minutes unknown; {evidence})",
+        slo.zero_active_eligible_minutes, slo.all_in_session_eligible_minutes, slo.unknown_minutes
+    )];
+    if let (Some(ready), Some(awaiting)) = (
+        slo.ready_unlaunched_minutes,
+        slo.awaiting_refinement_minutes,
+    ) {
+        lines.push(format!(
+            "  zero-lane breakdown: {ready:.1} minutes ready but unlaunched; {awaiting:.1} minutes awaiting refinement"
+        ));
+    }
+    lines.extend([
         format!(
             "  barrier delay: {:.1} minutes in {} event(s)",
             slo.barrier_delay_minutes, slo.barrier_delay_events
@@ -130,7 +136,7 @@ fn slo_lines(slo: &ActivitySloSummary) -> Vec<String> {
             counts(&work.outcomes),
             counts(&work.failure_codes)
         ),
-    ];
+    ]);
     for (stage, latency) in [
         ("preview", work.preview),
         ("apply", work.apply),

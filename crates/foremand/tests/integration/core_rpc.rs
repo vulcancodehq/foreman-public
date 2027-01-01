@@ -4485,7 +4485,7 @@ async fn activity_slo_joins_the_log_with_stored_history_of_the_requested_repo() 
         ("acme/web", 0),
     ];
     std::fs::write(&log, lines.map(|(repo, ago)| line(repo, ago)).concat()).unwrap();
-    let report = async |log: &Path| {
+    let report = async |log: Option<&Path>| {
         let params = json!({
             "repo": "acme/app", "since": foreman_store::format_rfc3339_utc(NOW - 3_600), "slo": true,
             "admission_log": log,
@@ -4496,12 +4496,14 @@ async fn activity_slo_joins_the_log_with_stored_history_of_the_requested_repo() 
         RpcPayload::Ok { result } => result["slo"].clone(),
         other => panic!("{other:?}"),
     };
-    let measured = slo(report(&log).await);
+    let measured = slo(report(Some(&log)).await);
     let field = |slo: &serde_json::Value, name: &str| slo[name].clone();
     for (name, expected) in [
         ("admission_log", json!("read")),
         ("admission_records", json!(2)),
         ("zero_active_eligible_minutes", json!(10.0)),
+        ("ready_unlaunched_minutes", json!(10.0)),
+        ("awaiting_refinement_minutes", json!(0.0)),
         ("all_in_session_eligible_minutes", json!(10.0)),
         ("zero_active_eligible_ratio", json!(1.0)),
         ("unknown_minutes", json!(50.0)),
@@ -4524,29 +4526,43 @@ async fn activity_slo_joins_the_log_with_stored_history_of_the_requested_repo() 
             "with_rfc": split(0), "without_rfc": split(2),
         })
     );
-    for (hold, unknown) in [("paused", 50.0), ("no free slot", 60.0)] {
+    for (hold, idle, ratio, unknown) in [
+        ("paused", 0.0, json!(null), 50.0),
+        ("no free slot", 0.0, json!(null), 60.0),
+        ("awaiting refinement", 10.0, json!(1.0), 50.0),
+    ] {
         let held = lines
             .map(|(repo, ago)| line(repo, ago).replace("\"none\"", &format!("{hold:?}")))
             .concat()
             .replace("[5]", "[]");
         std::fs::write(&log, held).unwrap();
-        let held = slo(report(&log).await);
+        let held = slo(report(Some(&log)).await);
         assert_eq!(
             field(&held, "all_in_session_eligible_minutes"),
-            0.0,
+            idle,
             "{hold}"
         );
-        assert_eq!(field(&held, "zero_active_eligible_minutes"), 0.0, "{hold}");
-        assert_eq!(field(&held, "zero_active_eligible_ratio"), json!(null));
+        assert_eq!(field(&held, "zero_active_eligible_minutes"), idle, "{hold}");
+        assert_eq!(field(&held, "ready_unlaunched_minutes"), 0.0, "{hold}");
+        assert_eq!(field(&held, "awaiting_refinement_minutes"), idle, "{hold}");
+        assert_eq!(field(&held, "zero_active_eligible_ratio"), ratio, "{hold}");
         assert_eq!(field(&held, "unknown_minutes"), unknown, "{hold}");
     }
-    for unreadable in [tmp.path().join("missing.log"), tmp.path().to_owned()] {
-        let unknown = slo(report(&unreadable).await);
-        assert_eq!(field(&unknown, "admission_log"), "unreadable");
+    let missing = tmp.path().join("missing.log");
+    for (log, status) in [
+        (Some(missing.as_path()), "unreadable"),
+        (Some(tmp.path()), "unreadable"),
+        (None, "not_given"),
+    ] {
+        let unknown = slo(report(log).await);
+        assert_eq!(field(&unknown, "admission_log"), status);
+        for bucket in ["ready_unlaunched_minutes", "awaiting_refinement_minutes"] {
+            assert_eq!(unknown.get(bucket), None, "{status}: {bucket}");
+        }
         assert_eq!(field(&unknown, "zero_active_eligible_ratio"), json!(null));
         assert_eq!(field(&unknown, "unknown_minutes"), 60.0);
     }
-    let relative = report(Path::new("foremand.out.log")).await;
+    let relative = report(Some(Path::new("foremand.out.log"))).await;
     assert_eq!(relative.error().unwrap().code, ERR_INVALID_PARAMS);
     h.shutdown().await.unwrap();
 }

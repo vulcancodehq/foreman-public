@@ -2240,7 +2240,8 @@ fn activity_slo_sends_an_absolute_log_and_never_shows_an_unknown_ratio_as_zero()
             "total_events": 0, "repos": [], "events": [],
         });
         if params["slo"] == true {
-            assert!(Path::new(params["admission_log"].as_str().unwrap()).is_absolute());
+            let log = Path::new(params["admission_log"].as_str().unwrap());
+            assert!(log.is_absolute());
             report["slo"] = json!({
                 "admission_log": "unreadable", "admission_records": 0, "malformed_records": 0,
                 "zero_active_eligible_minutes": 0.0, "all_in_session_eligible_minutes": 0.0,
@@ -2251,6 +2252,11 @@ fn activity_slo_sends_an_absolute_log_and_never_shows_an_unknown_ratio_as_zero()
                     "preview": null, "apply": null, "total": null,
                 },
             });
+            if log.ends_with("read.log") {
+                report["slo"]["admission_log"] = json!("read");
+                report["slo"]["ready_unlaunched_minutes"] = json!(7.5);
+                report["slo"]["awaiting_refinement_minutes"] = json!(2.5);
+            }
         } else {
             assert_eq!(params, &json!({}));
         }
@@ -2270,9 +2276,20 @@ fn activity_slo_sends_an_absolute_log_and_never_shows_an_unknown_ratio_as_zero()
     let (status, text) = run(&["--slo", "--admission-log", "relative.log"]);
     assert_eq!(status, Some(EXIT_OK));
     assert!(text.contains("unknown") && !text.contains('%'), "{text}");
+    let read_log = ["--slo", "--admission-log", "read.log"];
+    let (status, split) = run(&read_log);
+    assert_eq!(status, Some(EXIT_OK));
+    assert!(split.contains("7.5") && split.contains("2.5"), "{split}");
+    assert_eq!(split.lines().count(), text.lines().count() + 1, "{split}");
+    let (_, split) = run(&[&read_log[..], &["--json"]].concat());
+    let split: Value = serde_json::from_str(&split).unwrap();
+    assert_eq!(split["slo"]["ready_unlaunched_minutes"], 7.5);
+    assert_eq!(split["slo"]["awaiting_refinement_minutes"], 2.5);
     let (_, json) = run(&["--slo", "--json"]);
     let json: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["slo"]["zero_active_eligible_ratio"], Value::Null);
+    assert_eq!(json["slo"].get("ready_unlaunched_minutes"), None);
+    assert_eq!(json["slo"].get("awaiting_refinement_minutes"), None);
     let (_, plain) = run(&["--json"]);
     let plain: Value = serde_json::from_str(&plain).unwrap();
     assert_eq!(plain.get("slo"), None);

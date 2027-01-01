@@ -381,6 +381,7 @@ struct RepoHistory {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SloSeconds {
     idle: i64,
+    ready_unlaunched: i64,
     eligible: i64,
     unknown: i64,
     barrier: i64,
@@ -416,6 +417,20 @@ impl Span<'_> {
         self.evidence.active_lanes > ended || history.lanes.iter().any(runs)
     }
 
+    /// Whether an admitted issue has had no lane since its admission.
+    fn unlaunched_at(&self, at: i64, history: &RepoHistory) -> bool {
+        let Evidence {
+            at: from, batch, ..
+        } = self.evidence;
+        let launched = |issue: &u64| {
+            (history.lanes.iter()).any(|lane| {
+                let ran = lane.from >= *from || lane.to.is_some_and(|to| to > *from);
+                lane.issue == *issue && lane.from <= at && ran
+            })
+        };
+        batch.iter().any(|issue| !launched(issue))
+    }
+
     /// Whether an admitted issue has no lane yet while the refinement of another one goes on.
     fn barrier_at(&self, at: i64, history: &RepoHistory) -> bool {
         let Evidence {
@@ -424,17 +439,11 @@ impl Span<'_> {
             in_flight,
             ..
         } = self.evidence;
-        let launched = |issue: &u64| {
-            (history.lanes.iter()).any(|lane| {
-                let ran = lane.from >= *from || lane.to.is_some_and(|to| to > *from);
-                lane.issue == *issue && lane.from <= at && ran
-            })
-        };
         let refined = |issue: &u64| {
             (history.refined.iter())
                 .any(|(number, done)| number == issue && done >= from && *done <= at)
         };
-        batch.iter().any(|issue| !launched(issue))
+        self.unlaunched_at(at, history)
             && (in_flight.iter()).any(|issue| !batch.contains(issue) && !refined(issue))
     }
 }
@@ -496,6 +505,9 @@ fn measure(
                 seconds.eligible += length;
                 if !newest.lane_active_at(at, history) {
                     seconds.idle += length;
+                    if open.iter().any(|span| span.unlaunched_at(at, history)) {
+                        seconds.ready_unlaunched += length;
+                    }
                 }
             }
             (Some(false), _) => {}
@@ -620,6 +632,7 @@ async fn activity_slo(
         let history = histories.remove(repo).unwrap_or_default();
         let part = measure((since, until), &records, &history);
         sum.idle += part.idle;
+        sum.ready_unlaunched += part.ready_unlaunched;
         sum.eligible += part.eligible;
         sum.unknown += part.unknown;
         sum.barrier += part.barrier;
@@ -629,11 +642,14 @@ async fn activity_slo(
         sum.unknown = until - since;
     }
     let minutes = |seconds: i64| seconds as f64 / 60.0;
+    let bucket = |seconds| (admission_log == AdmissionLogStatus::Read).then(|| minutes(seconds));
     Ok(ActivitySloSummary {
         admission_log,
         admission_records: evidence.len() as u64,
         malformed_records,
         zero_active_eligible_minutes: minutes(sum.idle),
+        ready_unlaunched_minutes: bucket(sum.ready_unlaunched),
+        awaiting_refinement_minutes: bucket(sum.idle - sum.ready_unlaunched),
         all_in_session_eligible_minutes: minutes(sum.eligible),
         zero_active_eligible_ratio: (sum.eligible > 0)
             .then(|| sum.idle as f64 / sum.eligible as f64),
@@ -981,6 +997,93 @@ mod tests {
         ];
         let (.., measured, count) = minutes((0, 20), &apart, &none());
         assert_eq!((measured, count), (15, 2));
+    }
+
+    #[test]
+    fn idle_time_is_ready_while_any_session_has_an_unlaunched_admission() {
+        let ran = |from, to| RepoHistory {
+            lanes: vec![lane(5, from, Some(to))],
+            ..RepoHistory::default()
+        };
+        let none = RepoHistory::default;
+        let other = |minute, batch: &[u64]| Evidence {
+            session: "a/b {}".into(),
+            ..admitting(minute, batch, &[])
+        };
+        let superseded = Evidence {
+            superseded: true,
+            ..admitting(0, &[5], &[])
+        };
+        let admitted = |to| vec![admitting(0, &[5], &[]), admitting(to, &[], &[])];
+        for (name, window, records, history, idle, ready) in [
+            ("never launched", (0, 20), admitted(20), none(), 20, 20),
+            (
+                "nothing admitted",
+                (0, 20),
+                vec![admitting(0, &[], &[4]), admitting(20, &[], &[])],
+                none(),
+                20,
+                0,
+            ),
+            (
+                "launched and finished",
+                (0, 20),
+                admitted(20),
+                ran(5, 12),
+                13,
+                5,
+            ),
+            (
+                "one of two launched and finished",
+                (0, 20),
+                vec![admitting(0, &[5, 6], &[]), admitting(20, &[], &[])],
+                ran(5, 12),
+                13,
+                13,
+            ),
+            ("longest valid gap", (0, 60), admitted(31), none(), 31, 31),
+            ("longer gap", (0, 60), admitted(32), none(), 0, 0),
+            ("clipped", (10, 15), admitted(20), ran(12, 13), 4, 2),
+            (
+                "after a malformed record",
+                (0, 30),
+                vec![superseded, admitting(10, &[], &[]), admitting(30, &[], &[])],
+                none(),
+                20,
+                0,
+            ),
+            (
+                "overlapping sessions disagree",
+                (0, 30),
+                vec![
+                    admitting(0, &[], &[]),
+                    admitting(30, &[], &[]),
+                    other(10, &[5]),
+                    other(20, &[]),
+                ],
+                none(),
+                30,
+                10,
+            ),
+            (
+                "the newest session admits nothing",
+                (0, 30),
+                vec![
+                    admitting(0, &[5], &[]),
+                    admitting(20, &[], &[]),
+                    other(10, &[]),
+                    other(30, &[]),
+                ],
+                none(),
+                30,
+                20,
+            ),
+        ] {
+            let window = (window.0 * MINUTE, window.1 * MINUTE);
+            let sum = measure(window, &Vec::from_iter(&records), &history);
+            let measured = (sum.idle / MINUTE, sum.ready_unlaunched / MINUTE);
+            assert_eq!(measured, (idle, ready), "{name}");
+        }
     }
 
     fn text_line(at: i64, session: &str, hold: &str) -> String {

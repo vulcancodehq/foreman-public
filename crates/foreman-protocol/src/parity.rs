@@ -268,6 +268,13 @@ pub struct ActivitySloSummary {
     pub admission_records: u64,
     pub malformed_records: u64,
     pub zero_active_eligible_minutes: f64,
+    /// Part of the zero-active time in which an admitted issue had no lane yet. `None` if no
+    /// admission log was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_unlaunched_minutes: Option<f64>,
+    /// The rest of the zero-active time. `None` if no admission log was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_refinement_minutes: Option<f64>,
     pub all_in_session_eligible_minutes: f64,
     /// `None` if no eligible minute is known.
     pub zero_active_eligible_ratio: Option<f64>,

@@ -932,6 +932,8 @@ fn validate_draft_checks_offline_and_defers_live_checks() -> Result<(), Box<dyn 
         plan,
         "docs, docs/a.md, docs/deep/b.md, new.md, ':notes'",
     );
+    let architecture = offline_draft(&main, ARCHITECTURE_PLAN, "docs/a.md")
+        .replace("path: bug", "path: architecture");
     let flawed = offline_draft(
         &main,
         "- Run docker build.\n",
@@ -962,6 +964,14 @@ fn validate_draft_checks_offline_and_defers_live_checks() -> Result<(), Box<dyn 
             &[],
         ),
         ("no commit", &unknown, valid, &[], &["lane-path-unverified"]),
+        ("architecture", &context, architecture.clone(), &[], &[]),
+        (
+            "architecture with bare callers",
+            &context,
+            architecture.replace(REASONED_CALLERS, BARE_CALLERS),
+            &["architecture needs Callers:"],
+            &[],
+        ),
     ] {
         fs::write(&draft, text)?;
         let output = run(context, &draft, checkout)?;
@@ -1012,6 +1022,9 @@ fn validate_draft_checks_offline_and_defers_live_checks() -> Result<(), Box<dyn 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const DRAFT_PLAN: &str = "- Evidence plan (bug): the loader test fails first\n";
+const ARCHITECTURE_PLAN: &str = "- Evidence plan (bug): the loader test fails first\n- Evidence plan (risky change): the loader test\n- Usage sketch:\n  ```\n  load()\n  ```\n- Settled by: AGENTS.md\n- Commit boundary: none (read-only)\n";
+const REASONED_CALLERS: &str = "- Callers: none (isolated loader)\n";
+const BARE_CALLERS: &str = "- Callers: none\n";
 
 struct BoundDraft {
     repo: TestGitRepo,
@@ -1225,6 +1238,11 @@ fn patch_draft_publishes_only_a_valid_edit_of_the_expected_draft() -> TestResult
     }
 
     let read_only = draft_edit("## Foreman", "## Goal\nFaster.\n\n## Foreman");
+    let bare_architecture = json!({"edits": [
+        {"old": "path: bug", "new": "path: architecture"},
+        {"old": REASONED_CALLERS, "new": BARE_CALLERS},
+        {"old": DRAFT_PLAN, "new": ARCHITECTURE_PLAN}
+    ]});
     for (name, edits, finding) in [
         (
             "plan removed",
@@ -1232,6 +1250,11 @@ fn patch_draft_publishes_only_a_valid_edit_of_the_expected_draft() -> TestResult
             "Evidence plan (bug)",
         ),
         ("read-only section", read_only, "Goal"),
+        (
+            "architecture with bare callers",
+            bare_architecture.to_string(),
+            "architecture needs Callers:",
+        ),
         (
             "open question",
             draft_edit("## Foreman", "## Open questions\nWhich?\n\n## Foreman"),

@@ -1133,11 +1133,13 @@ async fn refine_apply_requires_a_scope_rationale_beyond_the_fanout_limits() {
 async fn refine_apply_requires_callers_on_non_routine_paths() {
     let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
     seed_visual_apply_issue(&core, &writer).await;
-    for (path, evidence) in [
-        ("routine", "other"),
-        ("feature", "other"),
-        ("bug", "bug"),
-        ("refactor", "refactor"),
+    let shape = "- Usage sketch:\n  ```rust\n  engine.run();\n  ```\n- Settled by: AGENTS.md\n- Commit boundary: none (read-only)\n";
+    for (path, evidence, extra) in [
+        ("routine", "other", ""),
+        ("feature", "other", ""),
+        ("bug", "bug", ""),
+        ("refactor", "refactor", ""),
+        ("architecture", "risky change", shape),
     ] {
         for (callers, accepted) in [
             ("", false),
@@ -1145,7 +1147,8 @@ async fn refine_apply_requires_callers_on_non_routine_paths() {
             ("- Callers: none (isolated new module)\n", true),
             ("- Callers: src/foo.rs#bar\n", true),
         ] {
-            let mut request = visual_apply_request_with_choices(true, "src/core/a.rs", callers);
+            let choices = format!("{callers}{extra}");
+            let mut request = visual_apply_request_with_choices(true, "src/core/a.rs", &choices);
             request.draft_body = request
                 .draft_body
                 .replace("path: routine", &format!("path: {path}"))

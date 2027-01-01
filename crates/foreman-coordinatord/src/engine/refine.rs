@@ -29,14 +29,13 @@ use crate::notify::{AlertReason, AlertStatus};
 use crate::state::{Cap, VerifiedDraft, Work, WorkState};
 
 /// Rules of `foremand` that the drafter can satisfy without a decision.
-const MECHANICAL_RULES: [&str; 19] = [
+const MECHANICAL_RULES: [&str; 18] = [
     "refinement-path",
     "evidence-plan",
     "bug-evidence-plan",
     "intermittent-evidence",
     "scope-fanout",
     "callers-required",
-    "architecture-callers",
     "architecture-usage",
     "architecture-alternatives",
     "architecture-commit-boundary",

@@ -615,7 +615,7 @@ fn names_callers_or_reasoned_absence(value: &str) -> bool {
 }
 
 fn callers_gap(list: &Bullets<'_>, path: Option<&str>, add: &mut GapSink<'_>) {
-    let Some(path @ ("feature" | "bug" | "refactor")) = path else {
+    let Some(path @ ("feature" | "bug" | "refactor" | "architecture")) = path else {
         return;
     };
     if !list
@@ -635,12 +635,6 @@ fn callers_gap(list: &Bullets<'_>, path: Option<&str>, add: &mut GapSink<'_>) {
 
 fn architecture_gaps(list: &Bullets<'_>, path: Option<&str>, add: &mut GapSink<'_>) {
     if path == Some("architecture") {
-        if !list.has("Callers") {
-            add(
-                "architecture-callers",
-                "architecture needs Callers:".to_owned(),
-            );
-        }
         if !list
             .named("Usage sketch")
             .iter()

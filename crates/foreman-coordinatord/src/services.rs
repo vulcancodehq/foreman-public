@@ -30,6 +30,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const LANE_TIMEOUT: Duration = Duration::from_secs(180);
 const EVENT_BATCH_MS: u64 = 500;
 const STREAM_SLACK: Duration = Duration::from_secs(30);
+const OLDER_FOREMAND_CALLERS_RULE: &str = "architecture-callers";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StatusLane {
@@ -335,7 +336,13 @@ impl Services {
             today: None,
             open_pr: open_pr.cloned(),
         };
-        self.act("refine.apply", json!(params)).await
+        let mut result: RefineResult = self.act("refine.apply", json!(params)).await?;
+        for gap in &mut result.gaps {
+            if gap.rule == OLDER_FOREMAND_CALLERS_RULE {
+                "callers-required".clone_into(&mut gap.rule);
+            }
+        }
+        Ok(result)
     }
 
     pub async fn refine_refresh(&self, issue: u64, revision: &str) -> CoordResult<RefineResult> {

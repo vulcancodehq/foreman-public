@@ -546,6 +546,12 @@ fn mechanical_refusals_are_repaired_before_one_verifier_sees_the_passing_bytes()
             vec![Drafter, Drafter, Verifier],
         ),
         (
+            "missing callers from an older foremand",
+            vec![gaps(&["architecture-callers"])],
+            None,
+            vec![Drafter, Drafter, Verifier],
+        ),
+        (
             "two in a row",
             vec![
                 gaps(&["refinement-path"]),
@@ -962,6 +968,7 @@ fn other_preview_refusals_spend_no_repair() {
         gaps(&["done-when-decision"]),
         gaps(&["production-effects-undeclared"]),
         gaps(&["evidence-plan", "production-effects-undeclared"]),
+        gaps(&["callers-required", "production-effects-undeclared"]),
         gaps(&["evidence-plan", "unheard-of"]),
         gaps(&["draft-stale", "unheard-of"]),
         findings("open questions: record a decision"),

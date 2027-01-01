@@ -488,7 +488,7 @@ mod tests {
                 ("bug", "bug", Some("callers-required")),
                 ("refactor", "refactor", Some("callers-required")),
                 ("routine", "other", None),
-                ("architecture", "risky change", Some("architecture-callers")),
+                ("architecture", "risky change", Some("callers-required")),
             ] {
                 let text = draft("", "")
                     .replace(filed, callers)
@@ -504,12 +504,7 @@ mod tests {
                     .map(|gap| gap.rule.as_str())
                     .filter(|rule| rule.contains("callers"))
                     .collect();
-                let refused = if path == "architecture" {
-                    matches!(callers, "" | "- Callers:\n")
-                } else {
-                    !accepted
-                };
-                let expected: Vec<_> = rule.into_iter().filter(|_| refused).collect();
+                let expected: Vec<_> = rule.into_iter().filter(|_| !accepted).collect();
                 assert_eq!(found, expected, "{path} {callers:?}: {result:?}");
                 if path != "architecture" {
                     assert_eq!(result.valid, expected.is_empty(), "{path}: {result:?}");

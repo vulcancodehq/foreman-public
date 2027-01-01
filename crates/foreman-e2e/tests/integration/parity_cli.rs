@@ -1028,6 +1028,7 @@ fn entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries() {
         "audit",
         "investigate",
         "verify",
+        "schedule",
         "lessons",
     ];
     for (host, prefix, local, roots) in [
@@ -1106,6 +1107,11 @@ fn entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries() {
                     row["fix"],
                     "node <release>/install.mjs link-skills --skill publish-backlog"
                 ),
+                "schedule" => {
+                    assert_eq!(entry["workflow"], "foreman-schedule");
+                    assert_eq!(entry["target"], "required");
+                    assert_eq!(row["fix"], "foreman skills install");
+                }
                 "review" => {
                     assert_eq!(
                         row["fix"],

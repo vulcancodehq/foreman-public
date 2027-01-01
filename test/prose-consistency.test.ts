@@ -34,6 +34,7 @@ for (const skill of [
   "foreman-investigate",
   "foreman-issue",
   "foreman-file",
+  "foreman-schedule",
   "foreman-setup",
 ])
   for (const file of readdirSync(`skills/${skill}`, {
@@ -208,6 +209,11 @@ test("single-word fields used by skill handoffs exist in their command result", 
     ["foreman-file", "v2-context", ["repo", "checkout", "sources", "args_raw"]],
     ["foreman-file", "Finding", ["subject"]],
     ["foreman-issue", "Finding", ["subject"]],
+    [
+      "foreman-schedule",
+      "v2-context",
+      ["repo", "checkout", "sources", "args_raw"],
+    ],
     ["foreman-setup", "v2-context", ["repo", "checkout", "sources"]],
     ["foreman-setup", "v2-doctor", ["checks"]],
   ];

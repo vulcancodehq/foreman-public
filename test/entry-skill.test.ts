@@ -39,6 +39,7 @@ test("all entry skills pass host-written argument files and leave grammar to con
     ["foreman-issue", "issue"],
     ["foreman-file", "file"],
     ["foreman-investigate", "investigate"],
+    ["foreman-schedule", "schedule"],
     ["foreman-setup", "setup"],
   ]) {
     const source = readRendered(directory!);
@@ -51,5 +52,10 @@ test("all entry skills pass host-written argument files and leave grammar to con
       source,
       /foreman context[^\n]*<<|FOREMAN_ARGS|\$ARGUMENTS\n/,
     );
+    for (const [, span = ""] of source.matchAll(/`(foreman [^`\n]+)`/g))
+      assert.doesNotThrow(
+        () => rustCliSpanFlags(span),
+        `${directory}: ${span}`,
+      );
   }
 });

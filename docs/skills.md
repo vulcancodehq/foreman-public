@@ -74,6 +74,16 @@ Approving the plan writes nothing. To check the RFC in, say so in a later messag
 
 It never merges that PR or arms auto-merge: you review and merge it, and the worktree stays while the PR is open. The session then offers to pass the groomed scope, the RFC path and the PR URL to `/foreman-file`, or to `/foreman-issue` for a single issue. Merge the RFC before the coordinator refines the new issues. Until then, `foreman refine <repo> <issue> --json` reports `rfc-path-missing` for the cited path.
 
+To schedule an observation that a merged change still owes, invoke the schedule skill with your follow-up notes:
+
+```text
+/foreman-schedule confirm on 10 January that the nightly step stays under 50 ms   # Claude Code or Antigravity
+$foreman-schedule remind me on 1 March to compare the backtest   # Codex
+/foreman schedule check next Monday that the new job skipped   # unified entry
+```
+
+It splits the notes into one check per observation and due date, and uses only the `reminder`, `github` and `telemetry` probes. It validates each draft offline, reads the observations issue, signs a dry run, and shows one summary with the source of every baseline. It publishes only after you approve that summary. An invalid draft, an unusable observations issue or a missing signing key stops it with the repair to make, and it never posts an unsigned comment instead. It needs a matching checkout and the [scheduled observation checks setup](setup.md#scheduled-observation-checks). A published check stays pending until a coordinator host that runs checks observes it. The `verify` route still audits verification recipes.
+
 Use the unified entry for a request in any host:
 
 ```text

@@ -152,6 +152,15 @@ const ROUTES: &[Route] = &[
         writes: "Local app runs and evidence outside the checkout",
     },
     Route {
+        id: "schedule",
+        provider: Provider::Foreman("foreman-schedule"),
+        target: "required",
+        summary: "Schedule signed observation checks after a change",
+        handoff: Some(REQUEST),
+        handoff_repo_only: None,
+        writes: "Signed check comments on observations_issue after dry run and founder approval",
+    },
+    Route {
         id: "lessons",
         provider: Provider::Workflow("learn-from-failures"),
         target: "required",

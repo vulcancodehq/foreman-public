@@ -311,16 +311,17 @@ Missing flag values, unterminated quotes in target arguments and conflicting tar
 foreman routes [--cwd <PATH>] [--host <claude|codex|agy>] [--route <ID>] [--json]
 ```
 
-With `--host`, the offline report lists the twelve entry routes in order. Use `--route` to confirm one logical ID or a raw name such as `foreman-coordinator` or `pair:review`. Without `--host`, discovery retains the raw inventory of local and user skills and plugins. Listing exits `0` even with missing capabilities. A single unavailable or unknown route exits `1` with `available: false` and `source: "not-found"`. An invalid host exits `2`.
+With `--host`, the offline report lists the thirteen entry routes in order. Use `--route` to confirm one logical ID or a raw name such as `foreman-coordinator` or `pair:review`. Without `--host`, discovery retains the raw inventory of local and user skills and plugins. Listing exits `0` even with missing capabilities. A single unavailable or unknown route exits `1` with `available: false` and `source: "not-found"`. An invalid host exits `2`.
 
 | ID           | Workflow              | ID            | Workflow                     |
 | ------------ | --------------------- | ------------- | ---------------------------- |
-| `coordinate` | `foreman-coordinator` | `publish`     | `publish-backlog`            |
-| `status`     | Built-in CLI          | `review`      | `pair:review`                |
-| `setup`      | `foreman-setup`       | `audit`       | `audit-comments`             |
-| `issue`      | `foreman-issue`       | `investigate` | `foreman-investigate`        |
-| `file`       | `foreman-file`        | `verify`      | `create-verification-recipe` |
+| `coordinate` | `foreman-coordinator` | `review`      | `pair:review`                |
+| `status`     | Built-in CLI          | `audit`       | `audit-comments`             |
+| `setup`      | `foreman-setup`       | `investigate` | `foreman-investigate`        |
+| `issue`      | `foreman-issue`       | `verify`      | `create-verification-recipe` |
+| `file`       | `foreman-file`        | `schedule`    | `foreman-schedule`           |
 | `product`    | `develop-product`     | `lessons`     | `learn-from-failures`        |
+| `publish`    | `publish-backlog`     |               |                              |
 
 JSON returns `cwd`, the selected `host` when supplied and `routes[]`. Every row has `id`, `kind`, `available` and `source`. With `--host`, listing rows also include `summary` and include `fix` only for an unavailable route. Confirming a logical route with `--host` and `--route` returns its full entry, including `workflow`, `owner`, `target`, `summary`, `handoff`, `writes`, `invoke` and `fix`. Only the full `issue` entry includes `handoff_repo_only`. Only `product` has an optional target. Invocation uses `/` on Claude Code and Antigravity and `$` on Codex. The built-in `status` route has source `cli` and null workflow and handoff. A missing capability supplies an install or repair command in `fix`.
 

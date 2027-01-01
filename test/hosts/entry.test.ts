@@ -264,6 +264,7 @@ test("installed entry routes, target guards, no tracker access and host discover
           "audit",
           "investigate",
           "verify",
+          "schedule",
           "lessons",
         ],
         host,

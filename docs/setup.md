@@ -249,7 +249,7 @@ See [portable distributions](distributions.md#replacement-and-rollback) for roll
 
 Workflow skills (`shape-product`, `plan-release`, `publish-backlog`, `develop-product`, `assess-business-idea`, `audit-comments`, `create-verification-recipe`, `learn-from-failures`) are linked into `~/.agents/skills/` and `~/.claude/skills/` by `node <release>/install.mjs link-skills`.
 
-Packaged Foreman skills (`foreman`, `foreman-coordinator`, `foreman-setup`, `foreman-issue`, `foreman-file`, `foreman-investigate`) ship under `share/foreman/skills/` in the native bundle. Run these commands as the founder. Subsequent upgrades refresh these skills immediately after installing the binaries.
+Packaged Foreman skills (`foreman`, `foreman-coordinator`, `foreman-setup`, `foreman-issue`, `foreman-file`, `foreman-investigate`, `foreman-schedule`) ship under `share/foreman/skills/` in the native bundle. Run these commands as the founder. Subsequent upgrades refresh these skills immediately after installing the binaries.
 
 ```sh
 foreman skills install --dry-run
@@ -884,11 +884,13 @@ A host can prepare pull requests and leave every merge to the founder. It can al
 
 Optional. A check is a signed comment on one permanent issue that asks for one observation after a change.
 
-1. Upgrade Foreman on every host. Open an issue whose body has the line `<!-- foreman: observations issue -->`, and set its number as `observations_issue` in `.github/foreman.yml`.
-2. Run `foreman check keygen` on your workstation. Keep `~/.config/foreman/check-signing.key` there; no other host needs it.
-3. Set the printed `check_founder_public_key` in `foremand.yml` on every host that publishes, reads or records checks, and restart `foremand`. `foremand` refuses every check operation without this key, and also needs [Foreman App credentials](#4-create-and-install-the-github-app-identity), because it accepts results only from that App.
+1. Upgrade Foreman on every workstation and unattended host first. Older binaries accept no unknown configuration key, so they refuse the whole `.github/foreman.yml` as `config-invalid` once it has `observations_issue`.
+2. Open an issue whose body has the line `<!-- foreman: observations issue -->`. Pin it and add the `foreman: hold` label, so that nothing launches it before the configuration names it.
+3. Commit its number as `observations_issue` in `.github/foreman.yml` on the default branch. The marker and the setting together then [exempt the issue from backlog work](../contract/CONTRACT.md#2-repository-configuration).
+4. Run `foreman check keygen` on your workstation. It creates a private Ed25519 key. Keep `~/.config/foreman/check-signing.key` there; no other host needs it.
+5. Set the printed `check_founder_public_key` in `foremand.yml` on every host that publishes, reads or records checks, and restart `foremand`. `foremand` refuses every check operation without this key, and also needs [Foreman App credentials](#4-create-and-install-the-github-app-identity), because it accepts results only from that App.
 
-Checks signed with another key no longer verify once you change the setting. See [foreman check](commands.md#foreman-check).
+Checks signed with another key no longer verify once you change the setting. To write and publish checks from follow-up notes, use [`/foreman-schedule`](skills.md#skills-and-coordinator-sessions). See [foreman check](commands.md#foreman-check) for the commands.
 
 ## 13. Delegated authority
 

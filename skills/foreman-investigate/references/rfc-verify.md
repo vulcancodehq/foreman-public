@@ -125,6 +125,8 @@ Before the handoff, and whenever the run stops early, run `hc kill <address>` an
 
 ## Founder Handoff
 
+Before presenting the plan, correct every hygiene `fail`, and mark each option that the final round's Option coverage did not cover: choosing it needs another round or the unverified exception. Read the target's contribution rules at the pinned SHA to learn whether its PRs must close an issue.
+
 Present these four parts in the session, with the plan's path, its SHA-256 digest from `shasum -a 256 <run-dir>/plan.md`, the pinned SHA and the status:
 
 ```markdown
@@ -143,9 +145,19 @@ Present these four parts in the session, with the plan's path, its SHA-256 diges
 ### Decisions Needed From You
 
 <Each open decision, with options and a recommendation.>
+
+<The complete Filing table, with the number of any existing blocker. Then, for each option that would change it, the exact rows, fields and relations it adds, changes or removes.>
+
+<The approval scope, as one of these three:>
+
+1. **Choices only**: settle the decisions in the private plan. Nothing is written outside the run directory.
+2. **RFC PR only**: open the documentation PR, then stop with the PR open and its worktree intact. <Either "This includes filing the closing documentation issue in the Filing table, which this repository requires", or "No closing issue is needed", with the reason.> No implementation issue is filed.
+3. **Full bundle**: <file the closing documentation issue, when required,> open the documentation PR and, after you merge it, file the implementation issues and relations in the Filing table.
 ```
 
-Then stop. The plan stays private in `<run-dir>`, and the repository and GitHub remain unchanged. Approving the plan alone does not authorize any repository or GitHub write. When the founder asks in a later turn to check in the RFC, including a draft kept unverified, follow [RFC check-in and filing](rfc-handoff.md#rfc-check-in-and-filing).
+With the scopes, state the limit of the plan's status. For `Verified (same-family only)`, say that no model from another family checked it. For `Research-only (unverified)`, say that the RFC PR and full bundle scopes also need an explicit unverified exception in the founder's reply.
+
+Then stop. The plan stays private in `<run-dir>`, and the repository and GitHub remain unchanged until the founder replies. Approval of the plan without a scope means choices only. When the founder picks a scope, answers the decisions or asks in a later turn to check in the RFC, including a draft kept unverified, follow [RFC check-in and filing](rfc-handoff.md#rfc-check-in-and-filing).
 
 ## Same-family fallback
 

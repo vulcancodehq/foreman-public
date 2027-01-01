@@ -59,20 +59,32 @@ For a technical how/why, behaviour or critical-risk question, invoke `/foreman-i
 
 To research a plan or design, give only the topic, after any `--repo` and `--checkout`: `/foreman-investigate <topic>`. This is RFC mode, the default; a leading `--rfc` is a compatible alias. RFC mode pins the default branch and completes six grounding checks: full context, blast radius and siblings, cross-language and multi-host parity, binding docs with config and open work, numbers and absolutes, and proposal grounding. It then writes a `Research-only (unverified)` draft to a private run directory under `$XDG_STATE_HOME`, or `~/.local/state` when that is unset, and continues with cross-model verification. It changes nothing in the repository or on GitHub. `--rfc` cannot be combined with `--qa`, `--issue`, `--question` or `--commit`. An invalid combination, a repeated or unknown leading option, or RFC mode requested by the coordinator is refused before anything is drafted.
 
-Verification runs models from other families in interactive `hc` terminals, which you can watch and steer. Start the session inside `hc` to use it. Defaults come from the other harnesses' verifier roles in `foreman roles show --json`; name other models or efforts in the request to override them, including versioned Claude IDs. Each verifier gets its own directory in the run directory and checks the draft against the pinned commit. The author checks and reconciles the findings, with a second round for material changes, and removes the terminals. The run ends with a private plan, its SHA-256 digest and four parts: the recommended first change, what verification changed, the complexity trade-offs held and the decisions you need to make.
+Verification runs models from other families in interactive `hc` terminals, which you can watch and steer. Start the session inside `hc` to use it. Defaults come from the other harnesses' verifier roles in `foreman roles show --json`; name other models or efforts in the request to override them, including versioned Claude IDs. Each verifier gets its own directory in the run directory and checks the draft against the pinned commit. The author checks and reconciles the findings, with a second round for material changes, and removes the terminals. Every round reports public-mirror hygiene as `pass` or `fail` and says which options of each open decision it covered. The run ends with a private plan, its SHA-256 digest and four parts: the recommended first change, what verification changed, the complexity trade-offs held and the decisions you need to make. The last part includes the Filing table, which lists the type, area, priority, milestone or approved omission, and native blockers of every issue the plan would file, and shows how each option would change it.
 
 Codex verifiers run in a sandbox that confines their writes to their own directory and the system temporary directories. Claude and Antigravity verifiers skip permission prompts, so only their instructions keep them read-only; the session compares the checkout's status, `HEAD`, branch and stash count before and after each round and reports any difference. The setup summary states which applies.
 
 Outside `hc`, the session launches no verifier until you choose to restart inside `hc`, keep the draft `Research-only (unverified)`, or use a subagent from the author's own model family. The last option is labelled `Verified (same-family only)`.
 
-Approving the plan writes nothing. To check the RFC in, say so in a later message of the same session. The session then:
+Reply in the same session with one of three scopes:
+
+| Scope        | What the session does                                                                                                                                                                           |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Choices only | Settles your decisions in the private run directory and writes nothing else. Approving the plan without naming a scope means this.                                                              |
+| RFC PR only  | Opens the documentation PR and stops, with the worktree intact. The handoff says whether this includes filing a closing documentation issue, which some repositories, such as Foreman, require. |
+| Full bundle  | Files the closing documentation issue when one is required, opens the PR and, after you merge it, files the Epic with its leaves, or the single issue, exactly as the Filing table lists them.  |
+
+For the last two scopes, the session:
 
 - confirms that the plan is the revision you approved, and refuses a `Research-only (unverified)` text until another model has verified the final proposals or you state an explicit exception;
+- applies the options you selected to every section, so that no conditional wording reaches the RFC. An option the verifiers did not cover makes the text `Research-only (unverified)`;
 - repeats the public-mirror hygiene and link checks;
-- follows the target repository's PR rules. Where a PR must close an issue, as in Foreman, it needs a documentation issue for the check-in and asks before filing one. The implementation Epic is never used;
-- adds `docs/rfcs/YYYY-MM-DD-<slug>.md` in a worktree under `.worktrees/`, runs the repository's checks and opens a documentation-only PR.
+- follows the target repository's PR rules. When a closing issue is required and none fits, it stops before creating anything if your scope excludes that issue or `foremand` is unavailable. The implementation Epic is never used;
+- adds `docs/rfcs/YYYY-MM-DD-<slug>.md` in a worktree under `.worktrees/` and runs the repository's own formatter and checks. A formatting-only difference needs no new approval; any other content change does;
+- compares the committed file with the approved, formatted text before every push, then opens a documentation-only PR.
 
-It never merges that PR or arms auto-merge: you review and merge it, and the worktree stays while the PR is open. The session then offers to pass the groomed scope, the RFC path and the PR URL to `/foreman-file`, or to `/foreman-issue` for a single issue. Merge the RFC before the coordinator refines the new issues. Until then, `foreman refine <repo> <issue> --json` reports `rfc-path-missing` for the cited path.
+It never merges that PR or arms auto-merge: you review and merge it, and the worktree stays while the PR is open. Under a full bundle, tell the session once you have merged it. The session checks that the merged file is the approved one, then finds the filing skill with `foreman routes` and passes it the RFC path and the Filing table, so you type no second command on any host. Your approval carries over to the listed issues and relations. The filing skills still show every complete payload, run each dry run and stop for likely duplicates, p0 Bugs, dependency cycles, unresolved milestones and refusals. Filing an Epic also needs a managed checkout.
+
+Under the other scopes, ask for filing when you want it. Merge the RFC before the coordinator refines the new issues. Until then, `foreman refine <repo> <issue> --json` reports `rfc-path-missing` for the cited path.
 
 To schedule an observation that a merged change still owes, invoke the schedule skill with your follow-up notes:
 

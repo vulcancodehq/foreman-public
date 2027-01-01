@@ -42,6 +42,9 @@ You are an independent reviewer. Try to disprove this RFC before the founder rel
 4. Numbers and absolutes: recompute figures and look for counterexamples to words such as only, all and guarantees.
 5. Proposals: would each one work, land as a single PR and deliver its stated outcome? Is there a simpler one?
 6. Gaps: what should be listed as unverified but is not?
+7. Public-mirror hygiene: the RFC may be published. Search all of it, code blocks included, for private repository slugs, tracker URLs and issue or PR numbers; names of local skills the repository does not ship; hostnames, account names and personal data; credentials, tokens and keys; and absolute home, temporary or local-state paths.
+8. Option coverage: for each open decision, would the proposals still be sound and complete under every option offered? Name the sections each option changes.
+9. Filing table: does it match the proposals, with fields the repository accepts, every needed native dependency and no cycle?
 
 ## Report
 
@@ -50,6 +53,8 @@ Use these headings:
 - Verdict: sound, sound with corrections, or unsound, with one sentence of reasoning.
 - Findings: number them <LETTER>1, <LETTER>2 and so on, most serious first. Give each a severity (blocking, material or minor), the RFC section, the evidence as path:line at the pinned commit, and the correction.
 - Simpler alternatives: each with the trade-off it makes.
+- Public-mirror hygiene: `pass`, or `fail` with the RFC section and line of each item to remove.
+- Option coverage: each open decision and option, marked covered or not covered with the reason. Write "None" when no decision is open.
 - Data requests: only facts that could change a decision, and which decision.
 - Coverage: what you checked, and what you did not check.
 
@@ -95,6 +100,12 @@ Source access for this round: <direct checkout reads, or only git show and git g
 2. Check every material change as strictly as the original text.
 3. Challenge a disposition only with new evidence or a flaw in its reasoning.
 4. State whether the final proposals are sound, and list any remaining blocking finding.
+5. Recheck the whole revised plan for public-mirror hygiene, every option of each open decision, and the Filing table. An earlier result does not carry over.
+
+Include these headings in the report, even when nothing changed:
+
+- Public-mirror hygiene: `pass`, or `fail` with the plan section and line of each item to remove.
+- Option coverage: each open decision and option, marked covered or not covered with the reason. Write "None" when no decision is open.
 
 Deliver the report the way brief.md describes, as round <k>.
 ```

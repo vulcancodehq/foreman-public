@@ -1101,7 +1101,7 @@ fn entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries() {
                     );
                     assert_eq!(
                         entry["writes"],
-                        "private run artifacts and founder-approved docs/rfcs/ PR (default); none in --qa / coordinator Q&A",
+                        "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing (default); none in --qa / coordinator Q&A",
                         "{host}"
                     );
                 }

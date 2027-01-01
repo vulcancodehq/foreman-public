@@ -681,9 +681,10 @@ Repeat the audit after any change to Apps, rulesets or runners. Then configure t
    }
    ```
 
-2. Name every allowed file in `relayd.json`. Paths are exact, `deny` wins over both allowlists, and `allow_tier1` needs `allowed_hosted_runners`. Use `allow_tier2` only on a [PR-only host](#pr-only-and-backend-only-hosts), and only once every host that shares the lanes App for that repository runs a relay with the landing guard:
+2. Map the founder with `"founder_user"` in `relayd.json` (so `foremand` and `foreman doctor` can call `relay.policy`, `relay.classify_workflow_pr`, and `relay.workflow_land`) and name every allowed file in `workflows`. Paths are exact, `deny` wins over both allowlists, and `allow_tier1` needs `allowed_hosted_runners`. Use `allow_tier2` only on a [PR-only host](#pr-only-and-backend-only-hosts), and only once every host that shares the lanes App for that repository runs a relay with the landing guard:
 
    ```json
+   "founder_user": "founder",
    "workflows": {
      "enabled": true,
      "repos": {

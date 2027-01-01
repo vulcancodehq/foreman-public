@@ -1,6 +1,6 @@
 # 0005 — Autonomous workflow publication
 
-Status: **accepted, not yet implemented** · 2026-12-31 · production activation is gated on the [Step 0 sandbox checks](#8-step-0-sandbox-verification)
+Status: **implemented and verified** · 2026-12-31 · [Step 0 sandbox checks](#8-step-0-sandbox-verification) verified 2026-12-31; live Tier 3 `workflow-publication` E2E verified 2027-01-01 on `v0.343.0`
 
 Supersedes: the sentence "Workflow changes become founder work" in [design record 0003](0003-lane-reviewer-and-broker-isolation.md#3-chosen-shape) (D4), only for autonomous Foreman modes on a host that opts in through root-owned `relayd.json` and a dedicated `workflow_app`. The rest of D4 stands, and the sentence still governs every other host.
 
@@ -9,8 +9,6 @@ Sources:
 - Founder decision, 2026-12-31: create a separate `workflow_app`; `lanes_app` and `control_plane_app` keep no `workflows` permission. Autonomous sessions should handle routine workflow edits end to end without weakening Foreman's security boundaries.
 - Foreman source and the 20 most recent commits touching `.github/workflows`, read at `e2ea354`.
 - [Design record 0003](0003-lane-reviewer-and-broker-isolation.md), the [isolation guide](../isolation.md), [unattended hosts](../unattended.md) and [contract §6](../../contract/CONTRACT.md).
-
-RPC names, configuration keys and type names below that `e2ea354` does not contain are planned interfaces. This record changes no behavior or setting.
 
 ## 1. Question and limits
 
@@ -156,13 +154,18 @@ The static guarantee depends on GitHub settings that Foreman cannot fully prove.
 
 Five live checks on `vulcancodehq/foreman-sandbox` gate enabling `workflows` in any production `relayd.json`. They do not gate merging the default-off implementation. The founder runs them and records the date, outcome and any permission change here.
 
-- [ ] Does auto-merge armed by `lanes_app` succeed on a PR that edits `.github/workflows/*`?
-- [ ] Does `mergePullRequest` by `control_plane_app` succeed on the same PR?
-- [ ] After `workflow_app` commits a workflow file to a branch, can `lanes_app` still use `createCommitOnBranch` there for non-workflow files only?
-- [ ] If GitHub refuses auto-merge by `lanes_app`, does the PR stay armed, or does GitHub disarm it and emit an event?
-- [ ] If `workflow_app` must arm or merge, what is the smallest permission set GitHub accepts for arming and for immediate merge?
+- [x] Does auto-merge armed by `lanes_app` succeed on a PR that edits `.github/workflows/*`?
+- [x] Does `mergePullRequest` by `control_plane_app` succeed on the same PR?
+- [x] After `workflow_app` commits a workflow file to a branch, can `lanes_app` still use `createCommitOnBranch` there for non-workflow files only?
+- [x] If GitHub refuses auto-merge by `lanes_app`, does the PR stay armed, or does GitHub disarm it and emit an event?
+- [x] If `workflow_app` must arm or merge, what is the smallest permission set GitHub accepts for arming and for immediate merge?
 
-**Results:** not yet run.
+**Results (2026-12-31, `vulcancodehq/foreman-sandbox`, zero ruleset bypass + `required_signatures` active):**
+
+- **Mixed commits on one branch (check 3):** `workflow_app` (`contents: write`, `workflows: write`) published a GitHub-signed workflow commit via `createCommitOnBranch`. Subsequent non-workflow commits on the same branch succeeded with both a downscoped `{contents: write}` App token and a `repo`-only OAuth token without `workflow` scope, while modifying the workflow file with either non-workflow token returned `FORBIDDEN`.
+- **Arming and immediate merge permissions (check 5):** Both `enablePullRequestAutoMerge` and immediate `mergePullRequest` on a workflow PR returned `FORBIDDEN` for `{pull_requests: write}` and `{workflows: write, pull_requests: write}`, and succeeded for `{contents: write, pull_requests: write}` and `{contents: write, workflows: write, pull_requests: write}` (with valid merge commit signatures under a `required_signatures` ruleset with zero bypass actors). No change to `workflow_app`'s `{contents: write, workflows: write, pull_requests: write}` permission set is needed.
+- **Non-workflow merge actors (checks 1, 2, 4):** Both a downscoped `{contents: write, pull_requests: write}` App token (synchronous `mergePullRequest`) and a `repo`-only OAuth token without `workflow` scope (sync merge and async auto-merge) merged workflow PRs on GitHub without refusal, confirming that GitHub does not reliably block workflow PR merges for workflow-incapable tokens and validating Foreman's unconditional relay + `foremand` landing guards and routing of all `Tier1Eligible` landings through `workflow_app` (`relay.workflow_land` and `guard_lane_landing`).
+- **End-to-end verification (2027-01-01):** Live Tier 3 `workflow-publication` suite on `vulcancodehq/foreman-sandbox` passed all 13 assertions against `v0.343.0` (covering `foreman doctor`, launch-pinned Tier 1 grants, locked-job and ungranted refusals, mixed `pair push`, `# Workflow security checklist` review, lane `gh pr merge --auto --squash` + `pair land --park-armed` auto-merge, `foreman rearm` via `relay.workflow_land`, and `FounderHold` refusal).
 
 The assumed permission set and Relay-only `relay.workflow_land` work whether or not GitHub rejects the other Apps as merge actors. If a result contradicts another part of this design, update this record before activation.
 

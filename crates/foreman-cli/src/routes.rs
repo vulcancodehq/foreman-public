@@ -137,10 +137,10 @@ const ROUTES: &[Route] = &[
         id: "investigate",
         provider: Provider::Foreman("foreman-investigate"),
         target: "required",
-        summary: "Produce a verified RFC (default) or answer a technical question (--qa)",
+        summary: "Produce a verified RFC (default), also land and file it without a second prompt (--auto), or answer a technical question (--qa)",
         handoff: Some(REQUEST),
         handoff_repo_only: None,
-        writes: "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing, plus Pair review, head-bound auto-merge and cleanup of that PR on authorized full-bundle runs (default); none in --qa / coordinator Q&A",
+        writes: "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing, plus Pair review, head-bound auto-merge and cleanup of that PR on authorized full-bundle runs (default); opt-in --auto authorizes that full bundle up front, gated by verifier reports before any outside write and by a worktree hygiene check before push and auto-merge; none in --qa / coordinator Q&A",
     },
     Route {
         id: "verify",

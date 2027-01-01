@@ -1096,12 +1096,12 @@ fn entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries() {
                 "investigate" => {
                     assert_eq!(
                         entry["summary"],
-                        "Produce a verified RFC (default) or answer a technical question (--qa)",
+                        "Produce a verified RFC (default), also land and file it without a second prompt (--auto), or answer a technical question (--qa)",
                         "{host}"
                     );
                     assert_eq!(
                         entry["writes"],
-                        "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing, plus Pair review, head-bound auto-merge and cleanup of that PR on authorized full-bundle runs (default); none in --qa / coordinator Q&A",
+                        "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing, plus Pair review, head-bound auto-merge and cleanup of that PR on authorized full-bundle runs (default); opt-in --auto authorizes that full bundle up front, gated by verifier reports before any outside write and by a worktree hygiene check before push and auto-merge; none in --qa / coordinator Q&A",
                         "{host}"
                     );
                 }

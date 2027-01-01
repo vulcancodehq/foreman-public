@@ -1,6 +1,6 @@
 # RFC workflow
 
-Turn the topic into a private RFC grounded in pinned source, then have other models verify it. This workflow writes only inside its run directory. It leaves the checkout's files, branches and index, GitHub and Foreman authority unchanged, and ends with a private plan for the founder, or with an unverified draft when the founder chooses that.
+Turn the topic into a private RFC grounded in pinned source, then have other models verify it. The research phase, up to the end of verification, writes only inside its run directory. It leaves the checkout's files, branches and index, GitHub and Foreman authority unchanged, and ends with a private plan for the founder, or with an unverified draft when the founder chooses that. Only under `--auto`, and only after every [entry gate](rfc-verify.md#check-the-entry-gates) passes, does the run continue into check-in, landing and filing in the same turn.
 
 ## Settle the setup
 
@@ -9,6 +9,7 @@ Settle these values from the request. Ask once, in a single message, only when t
 - **Target**: the resolved repo, checkout and topic.
 - **Posture**: `balanced` by default; `strict` or `light` when the founder asks. Posture weighs the trade-offs between proposals: `strict` favours safety gates, `light` favours the smallest change. Every grounding check applies in all three.
 - **Limits**: at most five data requests to the founder, for decision-changing facts that the repository and tracker cannot supply. At most two verification rounds, or one for `light`, unless the founder sets another limit.
+- **Mode**: interactive, unless the founder gave `--auto` or `/foreman` inferred it from the founder's own message. `--auto` needs at least two verifiers from outside the author's model family. When fewer are available, treat that as a verifier choice for the founder.
 - **Verifiers**: [choose them](rfc-verify.md#choose-the-verifiers) and [check the runtime](rfc-verify.md#check-the-runtime) now, so that a missing verifier or `hc` session surfaces before the research.
 - **Run directory**: a fresh private directory outside Git. When the request names a run directory left by this workflow that contains a draft, reuse it instead: keep the SHA in its draft, confirm that the commit is readable locally, and start verification afresh at round 1 of [Independent verification](rfc-verify.md#independent-verification) after the summary. Reports and plans from the interrupted run count for nothing.
 
@@ -17,7 +18,7 @@ Create a fresh run directory as `foreman-investigate/<date>-<slug>` under `$XDG_
 Print a four-line summary, then continue:
 
 1. target;
-2. posture and limits;
+2. posture and limits. Under `--auto`, also say whether it was explicit or inferred, and what it authorizes once every gate passes: adopting the verified recommendations, filing the closing documentation issue when the repository requires one, opening the RFC PR, Pair review with one round of repairs outside the RFC, auto-merge locked to the reviewed head and disarmed if a required check fails, cleanup after the merge, and creating the issues and relations in the Filing table;
 3. run directory;
 4. each verifier's CLI, model and effort, and how it is kept read-only: sandboxed writes for Codex; skipped permission prompts with brief-enforced discipline for Claude and Antigravity. State the fallback instead when the founder chose one.
 

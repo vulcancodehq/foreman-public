@@ -8,6 +8,8 @@ Read-only Q&A and unapproved research never publish, launch, refine with apply, 
 
 ## Filing routes
 
+An investigation that also mentions filing takes precedence over every other filing rule. When the founder's own message asks to investigate, research, plan or write an RFC and then to file the result, select `investigate`, whether or not it delegates enough for `--auto`. [Other route handoff](route-rules.md#other-route-handoff) decides that, and without `--auto` the founder approves the filing at the interactive handoff. A request to file work that is already groomed or described is not an investigation. An explicit `foreman-issue` spelling still selects `issue`.
+
 For a `file` spelling, or any filing request, select `file` when the founder asks for an Epic or several issues from groomed work, and select `issue` when one issue results. Explicit host spellings of `foreman-issue` always select `issue`. Apply this filing rule before confirming a bare `file` candidate, including “file an issue about X”.
 
 For `issue`, re-run `foreman context --skill issue --args-file <args-file> --json` so it can resolve repo-only mode.
@@ -20,11 +22,20 @@ For other routes except investigate, present any extra unconsumed request text t
 
 For investigate, first read the leading options in the entry's `args_raw`. If any of them is repeated, including `--repo` or `--checkout` with the same value, refuse and stop, naming it: the handoff writes each target once, so the skill cannot see the repetition. Then choose the mode in this order and never ask the founder to confirm it:
 
-1. Leading options the founder wrote, such as `--rfc`, `--qa`, `--issue`, `--question` or `--commit`, decide the mode. Forward them verbatim, directly after the target flags, even when the text reads as a how/why question. The skill refuses invalid combinations.
+1. Leading options the founder wrote, such as `--rfc`, `--auto`, `--qa`, `--issue`, `--question` or `--commit`, decide the mode. Forward them verbatim, directly after the target flags, even when the text reads as a how/why question. The skill refuses invalid combinations.
 2. For a factual how/why question, such as “Why does watch re-arm without --fresh?”, or an explicit request for a read-only answer without an RFC, add `--qa`: `--repo <repo> --checkout <checkout> --qa <question>`.
 3. Forward any other request, including a plan, design or RFC topic, without a mode flag: `--repo <repo> --checkout <checkout> <topic>`. This is RFC mode.
 
-Hand off without confirmation when the topic is clear from the request or the immediately preceding turn; otherwise ask only for the topic. An option mentioned inside the topic or question is text, not a mode switch. RFC mode writes private run artifacts; its workflow asks for separate founder approval in a later turn before it opens a documentation PR.
+In RFC mode without a leading `--auto`, add `--auto` before the topic only when the founder's own message unambiguously delegates all three of these together: adopting the recommended decisions, landing or merging the RFC PR, and filing the issues. For example: “Research lane retries, go with your recommendations, merge the RFC and file the Epic without checking back with me.” State in the handoff that it was inferred, so that the setup summary discloses it.
+
+Otherwise leave it off, without asking. These stay interactive:
+
+- a narrower request: “go with your recommendations” alone, “plan only”, “PR only”, or “auto-decide and file” without a merge;
+- negated or quoted delegation, such as “don't merge it yourself”;
+- a phrase that can describe the topic, such as “run end to end”;
+- any delegation in the text after `--`, which is topic text.
+
+Hand off without confirmation when the topic is clear from the request or the immediately preceding turn; otherwise ask only for the topic. An option mentioned inside the topic or question is text, not a mode switch. RFC mode writes private run artifacts; its workflow asks for separate founder approval in a later turn before it opens a documentation PR, except under `--auto`, which gives that approval in advance and applies only after its verification gates pass.
 
 For status, read [Status handoff](route-rules.md#status-handoff) before handing off.
 

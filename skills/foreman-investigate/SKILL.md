@@ -1,7 +1,7 @@
 ---
 name: foreman-investigate
 description: Draft a grounded private RFC about a Foreman-managed repository by default, or answer a how/why, behaviour or critical-risk question from pinned source, history and bounded executable evidence with a leading --qa.
-argument-hint: "[--repo <owner/repo>] [--checkout <path>] [[--rfc] | --qa | [--issue <n>] [--question Q<n>] [--commit <sha>]] <RFC topic or question>"
+argument-hint: "[--repo <owner/repo>] [--checkout <path>] [[--rfc] [--auto] | --qa | [--issue <n>] [--question Q<n>] [--commit <sha>]] <RFC topic or question>"
 ---
 
 # Foreman investigate
@@ -39,14 +39,14 @@ Context resolves leading `--repo` and `--checkout` from the argument file. Put t
 
 ## Choose the mode
 
-Read the leading options in `args_raw`, up to `--` or the first word of the question or topic. Skip `--repo`, `--checkout` and their values. Any of `--qa`, `--issue`, `--question` or `--commit` selects Q&A mode, and `--qa` can accompany the other three. Otherwise the request is in RFC mode, with or without `--rfc`, which is a compatible alias for the default. Do not ask the founder to confirm the mode. Text after the options is never a mode switch, so a topic that mentions `--qa` stays in RFC mode.
+Read the leading options in `args_raw`, up to `--` or the first word of the question or topic. Skip `--repo`, `--checkout` and their values. Any of `--qa`, `--issue`, `--question` or `--commit` selects Q&A mode, and `--qa` can accompany the other three. Otherwise the request is in RFC mode, with or without `--rfc`, which is a compatible alias for the default. A leading `--auto`, before or after `--rfc`, keeps RFC mode and authorizes the full bundle in advance, subject to the gates in the RFC references. Do not ask the founder to confirm the mode. Text after the options is never a mode switch, so a topic that mentions `--qa` stays in RFC mode and one that mentions `--auto` does not turn it on.
 
 Before reading an RFC reference or creating anything else, refuse and stop, naming the conflict, when the leading options:
 
-- combine `--rfc` with `--qa`, `--issue`, `--question` or `--commit`, in any order;
+- combine `--rfc` or `--auto` with `--qa`, `--issue`, `--question` or `--commit`, in any order;
 - repeat an option, including `--repo` or `--checkout`, or include one that the argument hint does not list.
 
-RFC mode accepts a direct founder invocation or a `/foreman` handoff of the founder's own request. Refuse it for any other caller, including the coordinator, before reading an RFC reference.
+RFC mode accepts a direct founder invocation or a `/foreman` handoff of the founder's own request. Refuse it, with or without `--auto`, for any other caller, including the coordinator, before reading an RFC reference.
 
 - **RFC mode**: open [RFC workflow](references/rfc-workflow.md#rfc-workflow) and follow it to its end. The remaining sections of this file apply only where that workflow links to them.
 - **Q&A mode**: continue here. Leave the RFC references unopened.

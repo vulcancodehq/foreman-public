@@ -93,12 +93,15 @@ To investigate, design or file work, use the other skills. Codex spells each one
 ```text
 /foreman <request>                      # route any request to the right workflow
 /foreman-investigate <topic>            # draft an RFC and have other models verify it
+/foreman-investigate --auto <topic>     # also land the RFC and file its issues when every gate passes
 /foreman-investigate --qa <question>    # answer from pinned evidence, read-only
 /foreman-file                           # file an Epic with leaves from work groomed in the session
 /foreman-issue                          # file one issue
 ```
 
 `--rfc` is still accepted as an alias for the default. An RFC stays private until you approve checking it in. The session then opens a documentation-only PR. If you approve the full bundle for a verified RFC, it also runs Pair review, lands the PR through auto-merge where the repository supports it, and files the Epic or issue that cites it. Otherwise you merge the PR, and `/foreman-file` can file the Epic.
+
+`--auto` approves the full bundle in advance. The session goes ahead only after at least two verifiers from other model families pass the exact final text, and it pushes and lands the PR only after the repository's RFC hygiene check passes. If a verification gate fails, it stops and asks you as usual; if the repository has no such check, you merge the PR.
 
 See [skills and coordinator sessions](docs/skills.md) for options, delegation, and founder queues, and [architecture](docs/architecture.md) for how the control plane and sidecars fit together.
 

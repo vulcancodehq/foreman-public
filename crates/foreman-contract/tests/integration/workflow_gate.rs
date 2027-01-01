@@ -619,3 +619,127 @@ fn a_pr_lands_unattended_only_when_every_workflow_change_is_tier1() {
         assert_eq!(name, expected, "{paths:?}");
     }
 }
+
+#[test]
+fn repository_ci_and_tracker_workflows_classify_as_tier1_for_unprivileged_edits() {
+    let real_ci = include_str!("../../../../.github/workflows/ci.yml");
+    let real_tracker = include_str!("../../../../.github/workflows/tracker.yml");
+    let tracker_path = ".github/workflows/tracker.yml";
+    let real_policy = WorkflowHostRepoPolicy {
+        allow_tier1: vec![PATH.to_owned(), tracker_path.to_owned()],
+        allow_tier2: vec![],
+        deny: vec![
+            ".github/workflows/release.yml".to_owned(),
+            ".github/workflows/release-binaries.yml".to_owned(),
+            ".github/workflows/pr-title.yml".to_owned(),
+            ".github/workflows/pr-body.yml".to_owned(),
+        ],
+        allowed_hosted_runners: vec![
+            "ubuntu-24.04".to_owned(),
+            "ubuntu-latest".to_owned(),
+            "macos-15".to_owned(),
+        ],
+    };
+    let grants = vec![
+        WorkflowFileGrant {
+            path: PATH.to_owned(),
+            tier: WorkflowTier::Tier1SafeCi,
+        },
+        WorkflowFileGrant {
+            path: tracker_path.to_owned(),
+            tier: WorkflowTier::Tier1SafeCi,
+        },
+    ];
+    let check_case = |path: &str, base: &str, head: &str| {
+        let diff = WorkflowFileDiff {
+            path,
+            base: WorkflowBlob::Bytes(base.as_bytes()),
+            head: WorkflowBlob::Bytes(head.as_bytes()),
+        };
+        let commit_verdict = classify_workflow_commit(&WorkflowCommitInput {
+            files: &[diff],
+            grants: &grants,
+            policy: &real_policy,
+            pr_only: false,
+            default_branch: "main",
+        });
+        let pr_verdict = classify_workflow_pr(&WorkflowPrInput {
+            pr_files_complete: true,
+            changed_paths: &[path],
+            workflow_diffs: &[diff],
+            policy: &real_policy,
+            default_branch: "main",
+        });
+        (commit_verdict, pr_verdict)
+    };
+
+    let mutate = |base: &str, find: &str, replacement: &str| {
+        let updated = edited(base, find, replacement);
+        assert_ne!(
+            updated, base,
+            "expected fixture needle {find:?} to exist in real workflow"
+        );
+        updated
+    };
+
+    let safe_ci = mutate(real_ci, "run: pnpm test:repo", "run: pnpm test:repo --bail");
+    assert_eq!(
+        check_case(PATH, real_ci, &safe_ci),
+        (
+            WorkflowCommitVerdict::Accepted {
+                tier: WorkflowTier::Tier1SafeCi,
+            },
+            WorkflowPrLandingVerdict::Tier1Eligible,
+        ),
+        "benign edit to unprivileged job in real ci.yml must pass Tier 1"
+    );
+
+    let locked_ci = mutate(
+        real_ci,
+        "node scripts/mirror-ci.ts sync-ci",
+        "node scripts/mirror-ci.ts sync-ci --verbose",
+    );
+    let (locked_commit, locked_pr) = check_case(PATH, real_ci, &locked_ci);
+    assert!(
+        matches!(locked_commit, WorkflowCommitVerdict::Refused { .. }),
+        "editing locked mirror-ci job must be refused, got {locked_commit:?}"
+    );
+    assert!(
+        matches!(locked_pr, WorkflowPrLandingVerdict::FounderHold { .. }),
+        "editing locked mirror-ci job must hold PR, got {locked_pr:?}"
+    );
+
+    let top_level_ci = mutate(real_ci, "name: CI\n", "name: CI\nenv:\n  FOO: bar\n");
+    let (top_commit, top_pr) = check_case(PATH, real_ci, &top_level_ci);
+    assert!(
+        matches!(top_commit, WorkflowCommitVerdict::Refused { .. }),
+        "adding top-level env beside locked mirror-ci must be refused, got {top_commit:?}"
+    );
+    assert!(
+        matches!(top_pr, WorkflowPrLandingVerdict::FounderHold { .. }),
+        "adding top-level env beside locked mirror-ci must hold PR, got {top_pr:?}"
+    );
+
+    let safe_tracker = mutate(real_tracker, "timeout-minutes: 10", "timeout-minutes: 15");
+    assert_eq!(
+        check_case(tracker_path, real_tracker, &safe_tracker),
+        (
+            WorkflowCommitVerdict::Accepted {
+                tier: WorkflowTier::Tier1SafeCi,
+            },
+            WorkflowPrLandingVerdict::Tier1Eligible,
+        ),
+        "benign edit to lint job in real tracker.yml must pass Tier 1"
+    );
+
+    let widened_tracker = mutate(real_tracker, "contents: read", "contents: write");
+    let (widened_commit, widened_pr) = check_case(tracker_path, real_tracker, &widened_tracker);
+    assert!(
+        matches!(widened_commit, WorkflowCommitVerdict::Refused { .. }),
+        "widening permissions in real tracker.yml must be refused, got {widened_commit:?}"
+    );
+    assert!(
+        matches!(widened_pr, WorkflowPrLandingVerdict::FounderHold { .. }),
+        "widening permissions in real tracker.yml must hold PR, got {widened_pr:?}"
+    );
+}

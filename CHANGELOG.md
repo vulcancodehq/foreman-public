@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.346.0 — 2027-01-01
+
+### fix(contract): exclude RFC citations from draft path overlap
+
+#### What changed
+
+A backticked token that is entirely one canonical `docs/rfcs/**/*.md` citation no longer counts as a draft path. This covers an optional leading `./` and a trailing `?query`, `#fragment` or `:<lines>` suffix, including comma-separated lines and ranges. Drafts that share only an RFC citation no longer trigger `sibling-leaves-unlinked` or get reordered by refinement selection, and a synthetic seed leaf that cites an RFC is no longer taken for a UI leaf under a broad `docs/**` glob.
+
+#### Why
+
+Leaves of one Epic usually cite the same RFC, which merged lanes do not edit. Treating the citation as a shared path forced needless body repairs while filing.
+
+#### Decisions
+
+- Composite tokens, non-numeric `:suffix` tokens and suffixes containing `/`, `;`, `,` or `|` still count as draft paths.
+- Declared `lane.touches` on an RFC path still overlap between two refined leaves.
+- The contract version stays at 2 because the rule is a warning.
+
+### feat(investigate): default founder investigations to RFC mode
+
+#### What changed
+
+- `/foreman-investigate <topic>` and `/foreman investigate <topic>` draft an RFC without asking which mode to use. `--rfc` still works as an alias.
+- `--qa`, `--issue`, `--question` and `--commit` select read-only Q&A. `/foreman` adds `--qa` to factual how/why questions, unless you wrote a mode flag yourself.
+- Conflicting, repeated or unknown leading options are refused before drafting, and so is RFC mode for the coordinator.
+- `foreman routes` reports the new default and `--qa` for `investigate`.
+
+#### Why
+
+Plan and design requests stopped on a question about `--rfc` before any work started. Coordinator questions always carry `--issue`, `--question` and `--commit`, so they stay read-only.
+
+#### Decisions
+
+- The standing rule in `AGENTS.md` that only the founder merges RFC PRs covers both the default and `--rfc`.
+
+### feat(investigate): carry approved RFC scope through check-in and filing
+
+#### What changed
+
+RFCs include a Filing table with the metadata and native dependencies of every issue they would create. Verifiers report public-mirror hygiene and option coverage in every round. The Founder Handoff offers three scopes: choices only, RFC PR only, or the full bundle.
+
+The RFC check-in settles the selected options in one place, runs the repository's own formatter, and compares the committed text before every push. It opens `foreman-issue` or `foreman-file` itself on every host, and those skills accept the approved closing issue, single issue or Epic without asking again. `foreman routes` discloses these writes.
+
+#### Why
+
+After approving an RFC, the founder still had to authorize the closing issue, approve formatter-only changes and start filing by hand. Conditional decision text could also reach the committed RFC.
+
+#### Decisions
+
+Agreement that names no scope means choices only. The founder still merges the RFC PR, and filing resumes after the merged text is verified. Payload previews, dry runs and safety stops are unchanged.
+
+### feat(investigate): land approved full-bundle RFC PRs through Pair review
+
+#### What changed
+
+An approved full bundle for a `Verified (findings and proposals)` RFC now runs Pair review, arms auto-merge for exactly the reviewed commit, watches the merge, verifies the merged text, removes its worktree and branch, and continues to filing. The Founder Handoff lists these steps before the founder consents, and `foreman routes` discloses them.
+
+The skill's static checks validate `pair` commands and allow only head-locked `gh pr merge`, `gh pr merge --disable-auto` and `gh pr edit --body-file`, in the RFC handoff reference alone.
+
+#### Why
+
+The founder had to review, merge and clean up each verified documentation PR by hand before the filed work could be refined without missing-RFC warnings.
+
+#### Decisions
+
+Landing needs positive evidence of repository, Pair and host policy and of enforced protections. Without it, the PR stays open for the founder. Repairs never touch the RFC and are limited to one follow-up review. RFC PR only, unverified exceptions and same-family verification keep the founder merge.
+
+### feat(investigate): add opt-in auto mode and end-to-end delegation routing
+
+#### What changed
+
+`foreman-investigate` accepts `--auto` in RFC mode. It approves the full bundle in advance: the session settles its recommendations before the final verification round, then opens, lands and files the RFC without another prompt. `/foreman` adds `--auto` only when the founder's message delegates the decisions, the merge and the filing together. `foreman routes` and the docs disclose the mode and its gates.
+
+#### Why
+
+A founder who wants well-verified recommendations to land and file on their own still had to answer the handoff on every run.
+
+#### Decisions
+
+Five gates over the final verifier reports must pass before any write outside the run directory. Afterwards only the status line, one log line and formatter output may change the RFC. The repository's deterministic hygiene check must pass before the push and before auto-merge is armed. A failed gate falls back to the usual handoff, and a repository without that check leaves the merge to the founder.
+
+### docs(agents): align the RFC merge exception with auto mode
+
+#### What changed
+
+The standing RFC PR merge exception in `AGENTS.md` now also covers opt-in `--auto` runs of `foreman-investigate`. They may land a `Verified (findings and proposals)` RFC when all five entry gates and the worktree hygiene landing gate pass and the committed RFC still matches the digest that passed. A missing deterministic RFC hygiene check joins the cases that keep the founder merge.
+
+#### Why
+
+The `--auto` handoff follows the standing rules in `AGENTS.md`, which allowed automated landing only for a founder-approved displayed full bundle. Auto runs on this repository therefore met contradictory instructions.
+
 ## 0.345.0 — 2027-01-01
 
 ### docs(rfcs): add RFC for post-divergence continuation, refinement parity, and admission SLO visibility

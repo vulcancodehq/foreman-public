@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.343.0 — 2027-01-01
+
+### feat(contract): add observations issue config and check schemas
+
+#### What changed
+
+`.github/foreman.yml` accepts an optional `observations_issue`, a positive integer other than `control_issue`. The open issue it names is exempt from backlog work when its body has the line `<!-- foreman: observations issue -->`. If the issue is missing, closed or unmarked, lint reports the warning `observations-issue-missing`. The offline `publish-backlog` snapshot accepts the key too.
+
+The contract adds the `foreman-check:v1` and `foreman-check-result:v1` schemas with Rust validators. A schedule carries typed GitHub or telemetry probe inputs, readiness conditions and assertions. The contract also defines the filing authority of a founder-signed check.
+
+#### Why
+
+Scheduled observation checks need a permanent ledger that is not the repository's pause switch. An optional key keeps existing Contract v2 repositories valid.
+
+#### Decisions
+
+- Upgrade every Foreman host before committing `observations_issue`: older releases refuse unknown configuration keys.
+- Check results accept only numbers and booleans as metrics, so they cannot carry prose.
+
+### feat(check): add signed checks, the foreman check CLI and check RPCs
+
+#### What changed
+
+`foreman check` creates the founder's Ed25519 key, validates check drafts offline, and signs schedules and cancellations. `--publish` posts them to the repository's `observations_issue` through `foremand`. `foreman check list` and `show` report one state per check, plus every check comment that was ignored.
+
+`foremand` serves `check.list`, `check.show`, `check.publish` and `check.record_outcome` on the founder socket. It verifies each record against the new `check_founder_public_key` setting in `foremand.yml`. Each comment is posted at most once, and its delivery is reported as `delivered`, `failed`, `uncertain` or `skipped`.
+
+#### Why
+
+Foreman publishes checks as its GitHub App, and comments can be edited, so neither the author nor the text proves that the founder approved a check. A signature over the whole record does.
+
+#### Decisions
+
+- `check.publish` and `check.record_outcome` read the ledger before writing. They refuse a reused `check_id`, a check that is no longer pending, and a target-only retry whose anchor comment is not the accepted result.
+- A delivery reports GitHub's status as `http_status`, because `status` names the outcome.
+- Checks stay off until `check_founder_public_key` is set.
+
+### feat(coordinator): add the scheduled observation check loop
+
+#### What changed
+
+`foreman-coordinatord` runs the checks that the founder signs with `foreman check schedule`. It polls the repository's `observations_issue`, evaluates each check in its window against GitHub or one telemetry endpoint, and posts one result through `foremand`. A new `checks` block in `coordinatord.yml` turns it on.
+
+Alerts have new `check_*` statuses, and `inspect` and `health.json` have a `checks` section.
+
+#### Why
+
+Some changes can only be judged days after they merge. Until now the founder had to remember to look.
+
+#### Decisions
+
+- Assertions decide. A judge sees only checks that passed and can only confirm or downgrade them. Its wakes have their own daily cap and also count in `max_daily_wakes`.
+- If the observations issue cannot be read in full, every check is suspended with one alert.
+- The result is always posted before the summary on the target issue. A result whose answer was lost is posted again only after a full read shows that it is missing. Such a summary is never repeated.
+- A failed check only raises an alert. `allow_issue_filing` accepts only `false`.
+
+### feat(routes): add the schedule route and foreman-schedule skill
+
+#### What changed
+
+`foreman routes` lists a `schedule` route that opens the new packaged `foreman-schedule` skill on Claude Code, Codex and Antigravity. The skill turns follow-up notes into observation check drafts, validates and signs them offline, and publishes them after the founder approves one summary. The setup guide covers pinning and holding the observations issue, the signing key and the upgrade that must come before `observations_issue` is committed.
+
+#### Why
+
+Founders had to write check drafts by hand and run several commands to schedule an observation after a merge.
+
+#### Decisions
+
+- The `verify` route keeps its recipe audit workflow, so scheduling has its own route.
+- The skill runs `foreman check list` before asking for approval, so a reused check ID, a missing public key or a different configured issue stops it early.
+
+### feat(coordinator): file a Bug for a failed observation check
+
+#### What changed
+
+A failed scheduled check can file a Bug if its signed schedule says `on_fail: file_issue` and `coordinatord.yml` sets `checks.allow_issue_filing: true`. The new keys `filing_area`, `filing_priority` and `filing_milestone` supply what the check's `target_issue` does not.
+
+`check.record_outcome` has the modes `file_failure` and `reconcile_failure`. `inspect`, `health.json` and the alerts show how a filing ended.
+
+#### Why
+
+The founder had to open an issue by hand for every failed check.
+
+#### Decisions
+
+- A telemetry failure is filed only after a second failed read on the next run. A telemetry failure that only a judge saw is not filed, because a read cannot confirm it.
+- A Bug is requested again only after a proven refusal, at most three times. After a lost answer or a crash the daemon only searches open and closed issues, and tells the founder if it finds nothing.
+- The result waits for the filing, so that it can name the filed or linked issue.
+- A filed Bug is titled after its check and not with the goal's `case_title_prefix`, so that filing alone never admits it as work of the goal.
+
 ## 0.342.0 — 2026-12-31
 
 ### feat(pane-bridge): show harness and DeepSeek logos in hc panes

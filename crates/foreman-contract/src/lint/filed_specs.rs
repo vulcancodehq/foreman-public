@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::body::{
-    FenceIndent, FenceScanner, ForemanLane, issue_hash_references, outside_fences, section,
-    valid_foreman_block,
+    FenceIndent, FenceScanner, ForemanLane, extract_rfc_paths, issue_hash_references,
+    outside_fences, section, valid_foreman_block,
 };
 use crate::config::VisualQaPolicy;
 use crate::glob::matches_glob;
@@ -162,6 +162,14 @@ fn shared_lane_entry<'a>(writer: &'a ForemanLane, other: &ForemanLane) -> Option
     })
 }
 
+fn is_rfc_citation(token: &str) -> bool {
+    static_regex!(
+        r"^(?:\./)?(docs/rfcs/[^:?#]+)(?::[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*|(?:\?[^#/;,|]*)?(?:#[^/;,|]*)?)$"
+    )
+    .captures(token)
+    .is_some_and(|caps| extract_rfc_paths(&caps[1]) == [&caps[1]])
+}
+
 pub(crate) fn declaration_paths(issue: &Issue) -> Vec<String> {
     let combined = DECLARATION_SECTIONS
         .iter()
@@ -176,7 +184,7 @@ pub(crate) fn declaration_paths(issue: &Issue) -> Vec<String> {
     static_regex!(r"`([^`\s]*/[^`\s]*)`")
         .captures_iter(&clean)
         .filter_map(|caps| caps.get(1).map(|m| m.as_str()))
-        .filter(|token| !token.starts_with('@'))
+        .filter(|token| !token.starts_with('@') && !is_rfc_citation(token))
         .map(str::to_owned)
         .collect()
 }

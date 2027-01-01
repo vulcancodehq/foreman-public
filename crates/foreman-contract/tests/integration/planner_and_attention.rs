@@ -24,8 +24,8 @@ use foreman_contract::planner::state::{
 };
 use foreman_contract::planner::{
     AttemptBudget, GoalOutcome, LaneFootprint, PlanInputs, PlanLoad, ReadyItem,
-    allocate_sequential_resources, needs_sequential_allocation, plan_snapshot, plan_with_states,
-    resource_maximum,
+    RefinementSelection, allocate_sequential_resources, needs_sequential_allocation, plan_snapshot,
+    plan_with_states, resource_maximum,
 };
 use foreman_contract::pr_attention::{
     AttentionInput, LaneView, LaneViewState, LateConflictDisarm, OwnerLaneState, PrAttentionDetail,
@@ -627,6 +627,50 @@ serial_resources:
 
     let plan_val = serde_json::to_value(&plan).expect("serialize plan");
     validate_command_result("plan", &plan_val).expect("plan matches command-results schema");
+}
+
+#[test]
+fn refinement_selection_defers_drafts_sharing_paths_but_not_rfc_citations() {
+    let config = "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1";
+    for (shared, expected) in [
+        ("src/clock.rs", [10, 12]),
+        ("docs/rfcs/scheduling.md", [10, 11]),
+        ("./docs/rfcs/scheduling.md?plain=1#clock", [10, 11]),
+        ("docs/rfcs/scheduling.md:70-80", [10, 11]),
+    ] {
+        let draft = |number: u64, path: &str| {
+            let labels = ["area: app", "priority: p1", "spec: draft"];
+            let mut issue = ready_issue(number, "Draft", &labels, "");
+            issue.body = format!("## Goal\nFollow `{path}`.\n");
+            issue
+        };
+        let snapshot = base_snapshot(
+            config,
+            vec![
+                draft(10, shared),
+                draft(11, shared),
+                draft(12, "src/other.rs"),
+            ],
+            vec![],
+        );
+        let plan = plan_with_states(&snapshot, &PlanInputs::new("2026-09-27"))
+            .unwrap()
+            .0;
+        let none = HashSet::new();
+        let selection = RefinementSelection {
+            snapshot: &snapshot,
+            config: &parse_config(config).unwrap(),
+            plan: &plan,
+            running: &none,
+            written: &none,
+            in_progress: &none,
+        };
+        assert_eq!(
+            selection.select(&[], &[10, 11, 12], &[], 2),
+            expected,
+            "{shared}"
+        );
+    }
 }
 
 #[test]

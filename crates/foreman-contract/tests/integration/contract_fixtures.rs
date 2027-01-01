@@ -274,6 +274,24 @@ fn lint_reports_ui_leaves_without_native_seed_ordering() {
         assert_eq!(named_ui_leaves, expected, "{name}");
     }
 
+    let config_with_docs_ui = "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\nvisual_qa:\n  scenario_dir: qa/scenarios\n  ui_paths:\n    - paths: [app/**/*.ts, docs/**]\n      recipes: [qa/browser#home]\n";
+    for (citation, expected) in [
+        ("docs/rfcs/task-history.md", &["#3"][..]),
+        ("docs/history.md", &[][..]),
+    ] {
+        let mut snapshot = fixture.snapshot.clone();
+        let seed = snapshot.issues.iter_mut().find(|i| i.number == 3).unwrap();
+        seed.body.push_str(&format!("- Follow `{citation}`.\n"));
+        let report = lint_snapshot(&snapshot, Some(config_with_docs_ui));
+        let subjects: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule.as_str() == "synthetic-seed-unordered")
+            .map(|f| f.subject.as_str())
+            .collect();
+        assert_eq!(subjects, expected, "{citation}");
+    }
+
     let config_without_qa =
         "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1";
     let report = lint_snapshot(&fixture.snapshot, Some(config_without_qa));

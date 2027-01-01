@@ -1,4 +1,4 @@
-description: Synthetic interacting sibling specs need an issue reference or native ordering; read-only entries, disjoint symbols and scoped package names do not interact.
+description: Synthetic interacting sibling specs need an issue reference or native ordering; read-only entries, disjoint symbols, scoped package names and canonical RFC citations do not interact.
 config: |
   contract: 2
   areas: [app]
@@ -726,6 +726,236 @@ snapshot:
         Unrelated behaviour.
         ## Choices made
         - Use synthetic inputs.
+    - number: 170
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [171, 172]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 171
+      labels: *a1
+      body: |
+        ## Goal
+        Follow `docs/rfcs/nested/scheduling.md`, `./docs/rfcs/nested/scheduling.md`, `docs/rfcs/nested/scheduling.md#clock`, `docs/rfcs/nested/scheduling.md?plain=1`, `docs/rfcs/nested/scheduling.md:70`, `docs/rfcs/nested/scheduling.md:70-80`, `docs/rfcs/nested/scheduling.md:70-80,91-93,100`, `./docs/rfcs/nested/scheduling.md?plain=1#L70`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 172
+      labels: *a1
+      body: |
+        ## Goal
+        Follow `docs/rfcs/nested/scheduling.md`, `./docs/rfcs/nested/scheduling.md`, `docs/rfcs/nested/scheduling.md#clock`, `docs/rfcs/nested/scheduling.md?plain=1`, `docs/rfcs/nested/scheduling.md:70`, `docs/rfcs/nested/scheduling.md:70-80`, `docs/rfcs/nested/scheduling.md:70-80,91-93,100`, `./docs/rfcs/nested/scheduling.md?plain=1#L70`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 180
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [181, 182]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 181
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["docs/rfcs/scheduling.md"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 182
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["docs/rfcs/scheduling.md"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 190
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [191, 192]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 191
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md;src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 192
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md;src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 200
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [201, 202]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 201
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md:draft`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 202
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md:draft`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 210
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [211, 212]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 211
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md#clock;src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 212
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md#clock;src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 220
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [221, 222]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 221
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.yml`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 222
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.yml`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 230
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [231, 232]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        Canonical RFC: `docs/rfcs/scheduling.md`.
+    - number: 231
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md:70,src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 232
+      labels: *a1
+      body: |
+        ## Goal
+        Update `docs/rfcs/scheduling.md:70,src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
 expect:
   - rule: sibling-leaves-unlinked
     subject: "#4"
@@ -743,3 +973,15 @@ expect:
     subject: "#102"
   - rule: sibling-leaves-unlinked
     subject: "#112"
+  - rule: sibling-leaves-unlinked
+    subject: "#182"
+  - rule: sibling-leaves-unlinked
+    subject: "#192"
+  - rule: sibling-leaves-unlinked
+    subject: "#202"
+  - rule: sibling-leaves-unlinked
+    subject: "#212"
+  - rule: sibling-leaves-unlinked
+    subject: "#222"
+  - rule: sibling-leaves-unlinked
+    subject: "#232"

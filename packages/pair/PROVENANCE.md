@@ -266,3 +266,5 @@ Delegated reviewer (#774): `bin/pair.mjs` gains `serve` and the lane-side client
 - 2026-12-31 (#2289): `config.schema.json` and `hosts/claude/README.md` describe split reviews with two concern reviewers. `hosts/claude/README.md` documents `incomplete_review` and that a `new-loop` review runs single under `auto`.
 
 - 2026-12-31 (#2290): `skills/review-rubric.md` requires a `medium` defect to show a real producer or caller path and material or lasting harm. Rare gaps in fail-closed best-effort heuristics and transients that heal by the next poll are `low` or no finding. Repeated wording elsewhere in the rubric is shortened to keep the embedded prompt within its byte budget.
+
+- 2027-01-01 (#2388): `skills/implement/references/review-loop.md` and `README.md` drop the full-review exception after a divergence ruling. The loop continues with a follow-up when the base branch and merge base are unchanged, and with a full review otherwise.

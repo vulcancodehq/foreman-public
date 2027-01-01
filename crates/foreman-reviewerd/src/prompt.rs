@@ -874,6 +874,11 @@ fn later_round_question(scope: ReviewScope, earlier: &EarlierRounds<'_>) -> Stri
         }
         _ => " Review the whole diff again, including unchanged code that you already accepted.",
     });
+    if scope == ReviewScope::FollowUp && !matches!(earlier.range, ChangedRange::NotShown) {
+        question.push_str(
+            " Judge open findings against the current linked-issue Decisions in `PR and linked issues`. Keep a deferred scope divergence open when you cannot verify the amendment authority for it there, including when that context is missing, unreadable or cut.",
+        );
+    }
     let _ = write!(
         question,
         " Earlier findings marked open: {}.",
@@ -1389,6 +1394,8 @@ mod tests {
         const SETTLE: &str = "Only settle the findings marked open";
         const WHOLE: &str =
             "Review the whole diff again, including unchanged code that you already accepted";
+        const DECISIONS: &str = "current linked-issue Decisions";
+        const AUTHORITY: &str = "Keep a deferred scope divergence open";
         let latest = crate::history::tests::round(3, ReviewVerdict::RequestChanges, vec![], vec![]);
         let (mut params, anchor) = review_request();
         params.notes = Some("n".repeat(MAX_INLINE_TEXT_BYTES));
@@ -1449,6 +1456,10 @@ mod tests {
                 for instruction in [CHANGES, SETTLE, WHOLE] {
                     let shown = question.contains(instruction);
                     assert_eq!(shown, instruction == expected, "{question}");
+                }
+                for instruction in [DECISIONS, AUTHORITY] {
+                    let shown = question.contains(instruction);
+                    assert_eq!(shown, expected != WHOLE, "{question}");
                 }
                 assert!(question.contains(" Earlier findings marked open: 47."));
             }

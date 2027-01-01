@@ -447,7 +447,10 @@ impl ReviewRun<'_> {
         else {
             return Ok(None);
         };
-        let range = if history.latest_is_lost || latest.merge_base_sha != anchor.merge_base_sha {
+        let range = if history.latest_is_lost
+            || latest.merge_base_sha != anchor.merge_base_sha
+            || latest.base_ref_name != anchor.base_ref_name
+        {
             ChangedRange::NotShown
         } else if latest.head_sha == anchor.head_sha {
             ChangedRange::SameHead

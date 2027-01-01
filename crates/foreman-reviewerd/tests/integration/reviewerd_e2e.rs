@@ -2118,7 +2118,7 @@ impl LoopHarness {
         let (head, base) = self.pull.lock().unwrap().clone();
         let mut params = json!({
             "repo": "acme/loop", "pr": 5, "scope": scope,
-            "head_sha": head, "base_sha": base, "base_ref_name": "main"
+            "head_sha": head, "base_sha": base, "base_ref_name": *self.base_ref.lock().unwrap()
         });
         if scope == "ci_fix" {
             params["failed_check"] = json!("check");
@@ -3832,6 +3832,98 @@ async fn changes_too_large_to_show_are_reviewed_with_the_whole_diff() {
     assert!(!prompt.contains("[begin changes since the last round"));
     assert!(block(&prompt, "diff").len() > large.len());
     h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retargeted_pr_is_reviewed_whole_even_on_the_same_merge_base() {
+    for pushed in [false, true] {
+        let h = LoopHarness::start().await;
+        let approve = || Some(reviewed(ReviewVerdict::Approve, "s", vec![]));
+        let first = h.review("full", approve()).await;
+        let base = h.pull.lock().unwrap().1.clone();
+        h.retarget(&("release", base));
+        if pushed {
+            h.pull.lock().unwrap().0 =
+                h.repo
+                    .commit_on_branch("feat/review", "fix.txt", b"the-fix\n", "fix");
+        }
+
+        let second = h.review("follow_up", approve()).await;
+        assert_eq!(second["loop_id"], first["loop_id"]);
+        let prompt = h.last_prompt();
+        assert!(
+            prompt.contains("Review the whole diff again"),
+            "pushed: {pushed}"
+        );
+        assert!(!prompt.contains("[begin changes since the last round"));
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_after_a_ruling_reads_the_current_issue_and_keeps_an_unanswered_divergence() {
+    let decision = "### Decision, 2026-02-01 (founder)\nOnly the first source";
+    let issue = json!({
+        "number": 7, "title": "Every source", "body": decision,
+        "repository": { "nameWithOwner": "acme/loop" }, "parent": null,
+        "userContentEdits": { "nodes": [] }
+    });
+    for (name, nodes, body) in [
+        ("readable", json!([issue]), json!(decision)),
+        ("unreadable", json!([null]), Value::Null),
+    ] {
+        let h = LoopHarness::start().await;
+        let diverging = ReviewFinding {
+            category: FindingCategory::Divergence,
+            severity: FindingSeverity::Medium,
+            ..blocking("Other intent")
+        };
+        let raised = reviewed(ReviewVerdict::RequestChanges, "s", vec![diverging]);
+        let first = h.review("full", Some(raised)).await;
+        assert_eq!(first["loop"]["divergence"], json!(["1.1"]), "{name}");
+        h.respond(&first, "1.1", "maintained").await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pull_context("t", "b", 1, nodes)),
+            )
+            .with_priority(1)
+            .mount(&h.gh_mock)
+            .await;
+
+        for (open, pushed) in [("2.1", false), ("3.1", true)] {
+            if pushed {
+                h.pull.lock().unwrap().0 =
+                    h.repo
+                        .commit_on_branch("feat/review", "fix.txt", b"the-fix\n", "fix");
+            }
+            let unanswered = closing(ReviewVerdict::Approve, &[]);
+            let job = h.review("follow_up", Some(unanswered)).await;
+            assert_eq!(job["verdict"], "request_changes", "{name}");
+            assert_eq!(job["findings"][0]["severity"], "medium", "{name}");
+            assert_eq!(job["loop"]["next"], "hand_back", "{name}");
+            assert_eq!(job["loop"]["divergence"], json!([open]), "{name}");
+
+            let prompt = h.last_prompt();
+            let context = block(&prompt, "PR and linked issues");
+            let context: Value = serde_json::from_str(context).unwrap();
+            assert_eq!(context["linked_issues"][0]["current_body"], body, "{name}");
+            let range = prompt.contains("[begin changes since the last round");
+            assert_eq!(range, pushed, "{name}");
+            for guidance in [
+                "current linked-issue Decisions",
+                "Keep a deferred scope divergence open",
+            ] {
+                assert!(prompt.contains(guidance), "{name}: {guidance}");
+            }
+            assert!(!prompt.contains("Review the whole diff again"), "{name}");
+        }
+
+        let settled = closing(ReviewVerdict::Approve, &["3.1"]);
+        let settled = h.review("follow_up", Some(settled)).await;
+        assert_eq!(settled["loop"]["next"], "stop", "{name}");
+        h.svc.store().shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

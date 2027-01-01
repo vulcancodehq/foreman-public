@@ -23,7 +23,7 @@ After a review round, inspect `verdict`, `findings`, `state`, and `loop.next`:
 
 A failed or stale job, and one from before v0.278, has no `loop`. Then count from the job before it, less one round when the failed job is a review with a `review_url`. If that is unknown too, start the review, and hand back if the daemon refuses it because no round is left.
 
-After the coordinator resolves a divergence, follow its dated Decision. Record the answer through `pair respond`: `--disposition fixed` naming the commit and Decision heading when the Decision requires an implementation change, otherwise `--disposition deferred` naming the Decision heading. Then continue the same loop with `--scope full --loop-id <id>`, which reads the current issue again with its Decisions. A ruling gives no extra round: when `rounds_left` is 0, hand back. If the reviewer reports the divergence again, the loop hands back again.
+After the coordinator resolves a divergence, follow its dated Decision. Record the answer through `pair respond`: `--disposition fixed` naming the commit and Decision heading when the Decision requires an implementation change, otherwise `--disposition deferred` naming the Decision heading. Then continue the same loop with `--scope follow-up --loop-id <id>` when the base branch and merge base are unchanged, otherwise `--scope full --loop-id <id>`. Both read the current issue again with its Decisions. A ruling gives no extra round: when `rounds_left` is 0, hand back. If the reviewer reports the divergence again, the loop hands back again.
 
 ## Respond and discuss
 

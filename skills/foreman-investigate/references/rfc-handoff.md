@@ -8,7 +8,7 @@ Before anything is written outside `<run-dir>`, require the founder's own messag
 
 - **Choices only**: this is also the meaning of agreement with the plan or its decisions that names no scope. [Settle the decisions](rfc-handoff.md#settle-the-decisions) in `<run-dir>`, report the result and stop.
 - **RFC PR only**: this is also the meaning of a request to check in the RFC that names no wider scope. It covers one worktree, one branch, its commits and pushes, and one PR, plus the closing documentation issue when the handoff disclosed it and the founder did not exclude it. It files no implementation issue.
-- **Full bundle**: it covers everything in RFC PR only and, after the founder merges that PR, the implementation issues and relations in the displayed Filing table.
+- **Full bundle**: it covers everything in RFC PR only, the landing steps that the handoff displayed (Pair review, repairs outside the RFC, head-locked auto-merge, disarming and cleanup) and, after that PR merges, the implementation issues and relations in the displayed Filing table. Only a `Verified (findings and proposals)` RFC lands automatically; for any other status the founder merges the PR.
 
 When the reply fits more than one scope, or asks for issues without choosing one, ask once which scope applies. An approval never grows into a wider one later.
 
@@ -59,19 +59,111 @@ Keep issue numbers in the branch name, PR metadata and change-fragment filename,
 gh pr create --repo <repo> --base <default> --head <branch> --title "<title>" --body-file <body-file>
 ```
 
-The founder reviews and merges this PR. Never merge it, request its merge or arm auto-merge, even where the repository tells implementing sessions to do so. Keep the worktree while the PR is open.
+Report the PR URL, branch, pushed head SHA and worktree path. After a failure, report what was created and where it is, then stop; retry only when the cause is known. Then continue with exactly one of the next two sections.
 
-Report the PR URL, branch, pushed head SHA and worktree path. RFC PR only ends here, with the PR open and the worktree intact. For a full bundle, add that filing resumes in this session once the founder has merged the PR, then end the turn. After a failure, report what was created and where it is, then stop; retry only when the cause is known.
+### Land an authorized full bundle
+
+Enter this section only when all three hold; otherwise use [Leave the merge to the founder](rfc-handoff.md#leave-the-merge-to-the-founder):
+
+- the founder chose **Full bundle** from a handoff that displayed the review, repair, auto-merge, disarming and cleanup terms. A full bundle approved before those terms were displayed keeps its narrower meaning, also when the run resumes;
+- the RFC status is `Verified (findings and proposals)`. An unverified exception or a `Verified (same-family only)` run does not qualify;
+- every check under [Check that landing is available](rfc-handoff.md#check-that-landing-is-available) passes.
+
+Run every command in this section from the PR worktree. `<pr>` is the PR number, `<head>` the full SHA that was pushed, and `<base>` the live `baseRefOid`. Give the command tool a longer time limit than the wait it runs.
+
+#### Check that landing is available
+
+Require current, positive evidence of each item. An error, a missing value or an unknown answer counts as unavailable.
+
+1. **Repository policy**: after `git -C <checkout> fetch origin`, save `git -C <checkout> show origin/<default>:.github/foreman.yml` to a new private file `<config>` in `<run-dir>`. It sets `merge.auto` to true and lists `Pair review` in `merge.required_checks`. An omitted `merge.method` means `squash`.
+2. **Pair policy**: `pair config get auto_merge --json` returns `squash`, `merge` or `rebase`, equal to `merge.method`. Stop on `off` or any other value.
+3. **Enforced protection**: `foreman lint <repo> --config <config> --json` returns a report without an `auto-merge-not-allowed`, `merge-check-not-required` or `pair-setting-conflict` finding, and without `config-missing` or `config-invalid`. Exit 1 with only unrelated findings passes; exit 2 is unavailable.
+4. **Host policy**: `foreman status <repo> --json` succeeds and does not report `disable_auto_merge` as true.
+5. **Services**: `pair ping --json` and `foreman ping --json` both succeed.
+
+When an item is unavailable or not configured, use [Leave the merge to the founder](rfc-handoff.md#leave-the-merge-to-the-founder) and name it. A negative review, a merge-plan refusal or a failing check is a different outcome: report it as a refusal and stop, and never present it as missing automation.
+
+#### Review the PR
+
+1. Read `gh pr view <pr> --repo <repo> --json state,headRefOid,baseRefOid,baseRefName,body`. Require an open PR on `<default>` whose head is the pushed SHA, and take `<base>` from it. Save this reading and, after a fetch, the output of `git -C <checkout> merge-base <base> <head>`.
+2. Queue one review, and keep the returned job ID and loop ID:
+
+```sh
+pair review --repo <repo> --pr <pr> --head <head> --base <base> --base-ref <default> --json
+```
+
+3. Wait with `pair wait --job <id> --timeout-ms 300000 --json`. When it times out, read `pair status --job <id> --json`. While the job is queued or running, wait again for the same job, for at most 15 minutes in total per job. Never queue another review because a wait timed out. At the cap, or on a stale, failed or cancelled job, stop and report the job ID.
+4. Read the completed result: its state, verdict, every finding, and, inside its loop record, the next action and the rounds left.
+   - An approving verdict whose next action is `stop` goes to [Arm auto-merge](rfc-handoff.md#arm-auto-merge). Report advisories without acting on them.
+   - A request for changes whose next action is another review, with a round left, goes to [Repair outside the RFC](rfc-handoff.md#repair-outside-the-rfc) when it is the first one.
+   - Anything else stops here with the open findings.
+
+#### Repair outside the RFC
+
+Repair at most once. Only the `docs/README.md` index entry, the change fragment and the PR body may change. Stop without repairing anything when any blocking finding needs another file, an edit to the RFC, a dispute, a discussion or a written GitHub reply.
+
+1. Make the file edits, run the formatter and the repository's checks again, and confirm that the staged files are only the index and the change fragment. Commit, then repeat the committed RFC digest comparison from [Open the documentation PR](rfc-handoff.md#open-the-documentation-pr).
+2. Before pushing or editing the PR, record the answer to every blocking finding with `pair respond --repo <repo> --pr <pr> --loop-id <id> --round <n> --finding <finding-id> --response "<text>" --disposition fixed --json`.
+3. Fetch and read the PR again. Stop before any write if its state, head, target branch or body differs from the saved reading, or if `git -C <checkout> merge-base <base> <head>` with the live base differs from the first review.
+4. Push the commit without force, when there is one; its SHA becomes `<head>`. For a PR body repair, write the whole corrected body to `<file>` outside the checkout and run `gh pr edit <pr> --repo <repo> --body-file <file>`. A repair of the body alone needs no commit or push.
+5. Fetch, then read the live head and base again. Stop unless the head is `<head>`, and the target branch and `git -C <checkout> merge-base <base> <head>` are the same as for the first review.
+6. Queue the only follow-up, then wait for it and read its result under the same rules as the first review. A second request for changes stops the run.
+
+```sh
+pair review --repo <repo> --pr <pr> --head <head> --base <base> --base-ref <default> --scope follow-up --loop-id <id> --json
+```
+
+#### Arm auto-merge
+
+1. Immediately before arming, repeat every item in [Check that landing is available](rfc-handoff.md#check-that-landing-is-available), even when neither the base nor the policy file moved: protections, Pair settings and host policy can change on their own. Results from before the review do not count.
+2. Read `gh pr view <pr> --repo <repo> --json state,headRefOid,baseRefOid,baseRefName` and pass the live base to a fresh plan. Omit `--issue` for a documentation issue without a performance declaration.
+
+```sh
+pair merge-plan --repo <repo> --pr <pr> --head <head> --base <base> --base-ref <default> --default-branch <default> --json
+```
+
+3. Require `arm` to be true. Otherwise stop and report its `reasons`.
+4. Read the PR once more. It must be open, with the reviewed head and target branch. Then run the one command that matches `merge.method`:
+   - `squash`: `gh pr merge <pr> --repo <repo> --auto --squash --match-head-commit <head>`
+   - `merge`: `gh pr merge <pr> --repo <repo> --auto --merge --match-head-commit <head>`
+   - `rebase`: `gh pr merge <pr> --repo <repo> --auto --rebase --match-head-commit <head>`
+
+   If it fails, read the PR's state and `autoMergeRequest`, report them and stop. Never merge without the head lock or with administrator rights.
+
+#### Watch the landing
+
+Watch for at most 30 minutes in total. When the command tool allows less, use shorter windows with the same values that add up to that limit.
+
+```sh
+pair land --repo <repo> --pr <pr> --head <head> --base-ref <default> --timeout-secs 1800 --json
+```
+
+- **Exit 0**: continue with [Hand off to filing](rfc-handoff.md#hand-off-to-filing).
+- **Exit 5**: a check failed. Read `gh pr view <pr> --repo <repo> --json state,headRefOid,autoMergeRequest,statusCheckRollup`. Only when the PR is open, still armed and on `<head>`, and the same check is still failing, run `gh pr merge <pr> --repo <repo> --disable-auto` and hand back with the check. Otherwise change nothing and report what you found.
+- **Exit 8** after the last window: read the PR's state. Only when it is open, on `<head>` and still armed, offer the same read-only `pair land` command, with its values filled in, to resume watching.
+- **Any other exit**: a conflict, an outdated branch, a changed head or target, an external disarm, a closed PR, outstanding QA or an error. Stop without rebasing, re-arming or disarming.
+
+Every stop in this section files nothing, keeps the worktree, and reports the PR URL, head SHA, confirmed auto-merge state and worktree path, with the reason.
+
+### Leave the merge to the founder
+
+This applies to RFC PR only, to an explicit unverified exception, to `Verified (same-family only)`, to an approval given before the landing terms were displayed, and to a full bundle whose landing is unavailable. The founder reviews and merges the PR. Never merge it, request its merge or arm auto-merge, even where the repository tells implementing sessions to do so. Keep the worktree while the PR is open.
+
+RFC PR only ends here, with the PR open and the worktree intact. For a full bundle, say why landing did not run and that filing resumes in this session once the founder has merged the PR, then end the turn.
 
 ## Hand off to filing
 
-A full bundle continues here after the founder merges the RFC PR, without another approval. For any other scope, offer to file the groomed work and start only when the founder asks; that request then supplies the filing authority.
+A full bundle continues here after the RFC PR merges, through auto-merge or by the founder, without another approval. For any other scope, offer to file the groomed work and start only when the founder asks; that request then supplies the filing authority.
 
 For a full bundle, verify first:
 
-1. `gh pr view <n> --repo <repo> --json state,headRefOid,baseRefName,mergeCommit` shows the PR merged into the default branch, with the head SHA that was pushed. While it is open, wait for the founder. If it was closed without merging, or the head or base differs, stop and report it.
-2. After `git -C <checkout> fetch origin`, the digest from `git -C <checkout> show origin/<default>:docs/rfcs/YYYY-MM-DD-<slug>.md | shasum -a 256` equals the digest of `<run-dir>/formatted.md`. Otherwise show the difference and ask before filing.
-3. `foreman ping --json` succeeds and, for an Epic, the matching managed checkout is available. Otherwise report the issues and PRs already created or open and what remains, then stop. Direct `gh` writes are no substitute.
+1. `gh pr view <pr> --repo <repo> --json state,headRefOid,baseRefName,mergeCommit` shows the PR merged into the default branch, with the head SHA that was last pushed and, after automated landing, reviewed. When the founder is merging and it is still open, wait for them. If it was closed without merging, or the head or base differs, stop and report it.
+2. After `git -C <checkout> fetch --prune origin`, the digest from `git -C <checkout> show origin/<default>:docs/rfcs/YYYY-MM-DD-<slug>.md | shasum -a 256` equals the digest of `<run-dir>/formatted.md`. Otherwise keep the worktree, show the difference and ask before filing.
+3. After automated landing, clean up what this run created. A failed condition leaves that item in place and is reported, without blocking the filing:
+   - When `git -C <worktree> status --porcelain` is empty and `git -C <worktree> rev-parse HEAD` is the merged head, run `git -C <checkout> worktree remove <worktree>`, without force.
+   - Once the worktree is gone, run `git -C <checkout> update-ref -d refs/heads/<branch> <head>`, which deletes the local branch only while its tip is the merged head.
+   - Run `git -C <checkout> merge --ff-only origin/<default>` only when the checkout is on `<default>` with an empty status.
+4. `foreman ping --json` succeeds and, for an Epic, the matching managed checkout is available. Otherwise report the issues and PRs already created or open and what remains, then stop. Direct `gh` writes are no substitute.
 
 Then [open the filing skill](rfc-handoff.md#open-the-filing-skill): `file` for an Epic with leaves, or `issue` for a single issue.
 

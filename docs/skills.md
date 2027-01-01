@@ -67,11 +67,11 @@ Outside `hc`, the session launches no verifier until you choose to restart insid
 
 Reply in the same session with one of three scopes:
 
-| Scope        | What the session does                                                                                                                                                                           |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Choices only | Settles your decisions in the private run directory and writes nothing else. Approving the plan without naming a scope means this.                                                              |
-| RFC PR only  | Opens the documentation PR and stops, with the worktree intact. The handoff says whether this includes filing a closing documentation issue, which some repositories, such as Foreman, require. |
-| Full bundle  | Files the closing documentation issue when one is required, opens the PR and, after you merge it, files the Epic with its leaves, or the single issue, exactly as the Filing table lists them.  |
+| Scope        | What the session does                                                                                                                                                                                                               |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Choices only | Settles your decisions in the private run directory and writes nothing else. Approving the plan without naming a scope means this.                                                                                                  |
+| RFC PR only  | Opens the documentation PR and stops, with the worktree intact. The handoff says whether this includes filing a closing documentation issue, which some repositories, such as Foreman, require.                                     |
+| Full bundle  | Files the closing documentation issue when one is required, opens the PR, lands it through Pair review and auto-merge, cleans up, then files the Epic with its leaves, or the single issue, exactly as the Filing table lists them. |
 
 For the last two scopes, the session:
 
@@ -82,7 +82,16 @@ For the last two scopes, the session:
 - adds `docs/rfcs/YYYY-MM-DD-<slug>.md` in a worktree under `.worktrees/` and runs the repository's own formatter and checks. A formatting-only difference needs no new approval; any other content change does;
 - compares the committed file with the approved, formatted text before every push, then opens a documentation-only PR.
 
-It never merges that PR or arms auto-merge: you review and merge it, and the worktree stays while the PR is open. Under a full bundle, tell the session once you have merged it. The session checks that the merged file is the approved one, then finds the filing skill with `foreman routes` and passes it the RFC path and the Filing table, so you type no second command on any host. Your approval carries over to the listed issues and relations. The filing skills still show every complete payload, run each dry run and stop for likely duplicates, p0 Bugs, dependency cycles, unresolved milestones and refusals. Filing an Epic also needs a managed checkout.
+Under RFC PR only, you review and merge the PR, and the worktree stays while it is open. Under a full bundle, a `Verified (findings and proposals)` RFC lands automatically:
+
+1. The session confirms that landing is available: the default branch sets `merge.auto: true` and requires `Pair review`, `pair config get auto_merge` matches `merge.method`, GitHub enforces the required checks, the host is not PR-only, and `foreman-reviewerd` and `foremand` respond.
+2. It runs Pair review. It can repair the `docs/README.md` index entry, the change fragment or the PR body once. A finding that needs an RFC edit or a discussion stops the run.
+3. It repeats the availability checks and, with a fresh approval from `pair merge-plan`, arms auto-merge for exactly the reviewed commit and watches for up to 30 minutes. It disarms only when a required check fails on that commit.
+4. After the merge, it checks the merged commit and file, then removes the clean worktree and its local branch.
+
+Pair's `auto_merge` defaults to `off`, so set it in your Pair settings to use automatic landing. When landing is unavailable, or the RFC has another status, the PR stays open with its worktree and the session says why: merge the PR yourself and tell the session. A negative review or a refused merge plan stops the run instead.
+
+Before filing, the session checks that the merged file is the approved one. It then finds the filing skill with `foreman routes` and passes it the RFC path and the Filing table, so you type no second command on any host. Your approval carries over to the listed issues and relations. The filing skills still show every complete payload, run each dry run and stop for likely duplicates, p0 Bugs, dependency cycles, unresolved milestones and refusals. Filing an Epic also needs a managed checkout.
 
 Under the other scopes, ask for filing when you want it. Merge the RFC before the coordinator refines the new issues. Until then, `foreman refine <repo> <issue> --json` reports `rfc-path-missing` for the cited path.
 

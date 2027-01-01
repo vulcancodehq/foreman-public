@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
-import { rustCliSpanFlags } from "./support/rust-inventory.ts";
+import {
+  pairCliSpanFlags,
+  rustCliSpanFlags,
+} from "./support/rust-inventory.ts";
 import { renderSkill } from "./support/skill-text.ts";
 
 const directory = "skills/foreman-investigate";
@@ -19,10 +22,19 @@ const source = new Map(
 const readOnlyGithub =
   /^gh (?:(?:issue|pr) (?:view|list)|repo view|api repos\/<repo>\/commits\/<(?:default|commit)>)(?= |$)/;
 const createPullRequest = /^gh pr create(?= |$)/;
+const completeLandingWrite =
+  /`gh pr (?:merge <pr> --repo <repo> (?:--auto --(?:squash|merge|rebase) --match-head-commit <head>|--disable-auto)|edit <pr> --repo <repo> --body-file <file>)`/g;
+const landingWrites = [
+  "gh pr merge <pr> --repo <repo> --auto --squash --match-head-commit <head>",
+  "gh pr merge <pr> --repo <repo> --auto --merge --match-head-commit <head>",
+  "gh pr merge <pr> --repo <repo> --auto --rebase --match-head-commit <head>",
+  "gh pr merge <pr> --repo <repo> --disable-auto",
+  "gh pr edit <pr> --repo <repo> --body-file <file>",
+];
 const handoffReference = "references/rfc-handoff.md";
 const apiWriteFlag = /[\s"'](?:-[XfF]|--(?:method|field|raw-field|input)\b)/;
 
-function commandsIn(text: string, binary: "foreman" | "gh"): string[] {
+function commandsIn(text: string, binary: "foreman" | "gh" | "pair"): string[] {
   const joined = text.replace(/\\\r?\n[ \t]*/g, " ");
   const occurrence = new RegExp(
     `(?<![\\w.-])(?=(${binary}(?=\\s)[^\`\\n]*))`,
@@ -45,7 +57,10 @@ function fencesWithBackticks(text: string): string[] {
 }
 
 function disallowedGithubCommands(text: string, file: string): string[] {
-  return commandsIn(text, "gh").filter(
+  const checked =
+    file === handoffReference ? text.replace(completeLandingWrite, " ") : text;
+
+  return commandsIn(checked, "gh").filter(
     (command) =>
       apiWriteFlag.test(command) ||
       !(
@@ -55,11 +70,12 @@ function disallowedGithubCommands(text: string, file: string): string[] {
   );
 }
 
-function validateForemanCommands(text: string): void {
+function validateNativeCommands(text: string): void {
   for (const command of commandsIn(text, "foreman")) rustCliSpanFlags(command);
+  for (const command of commandsIn(text, "pair")) pairCliSpanFlags(command);
 }
 
-test("the GitHub check rejects writes wherever gh appears, except creating a PR in the RFC handoff", () => {
+test("the GitHub check rejects writes wherever gh appears, except creating, editing and head-locked landing of a PR in the RFC handoff", () => {
   const create =
     "`gh pr create --repo <repo> --base <default> --body-file <file>`";
   const rejected = [
@@ -75,11 +91,26 @@ test("the GitHub check rejects writes wherever gh appears, except creating a PR 
     "`gh pr create -F <file>`",
     "```sh\ngh api repos/<repo>/commits/<default> \\\n  -X POST\n```",
     "```powershell\ngh pr merge 123\n```",
+    "`gh pr merge <pr> --repo <repo> --auto --squash`",
+    "`gh pr merge <pr> --repo <repo> --squash --match-head-commit <head>`",
+    "`gh pr merge <pr> --repo <repo> --admin --squash --match-head-commit <head>`",
+    "`gh pr merge <pr> --repo <repo> --auto --squash --match-head-commit <head> --admin`",
+    "`gh pr merge <pr> --repo <repo> --auto --squash --match-head-commit <head> && gh pr merge <n>`",
+    "```sh\ngh pr merge <pr> --repo <repo> --auto --squash --match-head-commit <head> \\\n  --delete-branch\n```",
+    "`gh pr merge <pr> --repo <repo> --disable-auto --admin`",
+    "`gh pr edit <pr> --repo <repo> --body-file <file> --add-label <label>`",
+    "`gh pr edit <pr> --repo <repo> --title <title>`",
+    ...landingWrites.flatMap((write) => [
+      `\`gh pr create --fill && ${write}\``,
+      `\`echo ready; ${write}\``,
+      `\`\`\`sh\ngh pr create --fill &&\n${write}\n\`\`\``,
+    ]),
   ];
   const rejectedOutsideHandoff = [
     create,
     '`gh pr view "$(gh pr create --fill)"`',
     "```sh\ngh pr create\n```",
+    ...landingWrites.map((write) => `\`${write}\``),
   ];
   for (const [file, texts, refused] of [
     [handoffReference, rejected, true],
@@ -99,20 +130,25 @@ test("the GitHub check rejects writes wherever gh appears, except creating a PR 
       );
 });
 
-test("the Foreman command check rejects unknown flags wherever foreman appears", () => {
-  const valid = "foreman context --skill investigate --json";
-  const invalid = "foreman context --unknown-context-flag";
-  for (const wrap of [
-    (command: string) => `\`${command}\``,
-    (command: string) => `\`echo ready && ${command}\``,
-    (command: string) => `\`\`\`markdown\nRun \`${command}\`.\n\`\`\``,
-    (command: string) => `\`\`\`powershell\n${command}\n\`\`\``,
-    (command: string) =>
-      `\`\`\`sh\n${command.replace(" --", " \\\n  --")}\n\`\`\``,
-  ]) {
-    assert.doesNotThrow(() => validateForemanCommands(wrap(valid)));
-    assert.throws(() => validateForemanCommands(wrap(invalid)), wrap(invalid));
-  }
+test("the native command check rejects unknown flags wherever foreman or pair appears", () => {
+  for (const [valid, invalid] of [
+    [
+      "foreman context --skill investigate --json",
+      "foreman context --unknown-context-flag",
+    ],
+    ["pair wait --job <id> --json", "pair wait --unknown-wait-flag"],
+  ] as const)
+    for (const wrap of [
+      (command: string) => `\`${command}\``,
+      (command: string) => `\`echo ready && ${command}\``,
+      (command: string) => `\`\`\`markdown\nRun \`${command}\`.\n\`\`\``,
+      (command: string) => `\`\`\`powershell\n${command}\n\`\`\``,
+      (command: string) =>
+        `\`\`\`sh\n${command.replace(" --", " \\\n  --")}\n\`\`\``,
+    ]) {
+      assert.doesNotThrow(() => validateNativeCommands(wrap(valid)));
+      assert.throws(() => validateNativeCommands(wrap(invalid)), wrap(invalid));
+    }
 });
 
 test("fenced commands reject backticks that would hide later arguments", () => {
@@ -138,11 +174,11 @@ test("fenced commands reject backticks that would hide later arguments", () => {
 });
 
 for (const host of ["claude", "codex", "agy"] as const)
-  test(`investigation ${host} commands use supported Rust CLI flags and permitted GitHub operations`, () => {
+  test(`investigation ${host} commands use supported Foreman and Pair CLI flags and permitted GitHub operations`, () => {
     const rendered = renderSkill(source, host);
     for (const [file, text] of rendered) {
       assert.deepEqual(fencesWithBackticks(text), [], file);
-      assert.doesNotThrow(() => validateForemanCommands(text), file);
+      assert.doesNotThrow(() => validateNativeCommands(text), file);
       assert.deepEqual(disallowedGithubCommands(text, file), [], file);
     }
 

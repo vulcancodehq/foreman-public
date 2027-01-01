@@ -98,7 +98,7 @@ To investigate, design or file work, use the other skills. Codex spells each one
 /foreman-issue                          # file one issue
 ```
 
-`--rfc` is still accepted as an alias for the default. An RFC stays private until you approve checking it in. The session then opens a documentation-only PR for you to merge, and `/foreman-file` can file an Epic that cites it.
+`--rfc` is still accepted as an alias for the default. An RFC stays private until you approve checking it in. The session then opens a documentation-only PR. If you approve the full bundle for a verified RFC, it also runs Pair review, lands the PR through auto-merge where the repository supports it, and files the Epic or issue that cites it. Otherwise you merge the PR, and `/foreman-file` can file the Epic.
 
 See [skills and coordinator sessions](docs/skills.md) for options, delegation, and founder queues, and [architecture](docs/architecture.md) for how the control plane and sidecars fit together.
 

@@ -140,7 +140,7 @@ const ROUTES: &[Route] = &[
         summary: "Produce a verified RFC (default) or answer a technical question (--qa)",
         handoff: Some(REQUEST),
         handoff_repo_only: None,
-        writes: "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing (default); none in --qa / coordinator Q&A",
+        writes: "private run artifacts and founder-approved docs/rfcs/ PR, closing issue, and Epic/leaf or single-issue filing, plus Pair review, head-bound auto-merge and cleanup of that PR on authorized full-bundle runs (default); none in --qa / coordinator Q&A",
     },
     Route {
         id: "verify",

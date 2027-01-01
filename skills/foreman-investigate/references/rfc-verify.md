@@ -152,7 +152,12 @@ Present these four parts in the session, with the plan's path, its SHA-256 diges
 
 1. **Choices only**: settle the decisions in the private plan. Nothing is written outside the run directory.
 2. **RFC PR only**: open the documentation PR, then stop with the PR open and its worktree intact. <Either "This includes filing the closing documentation issue in the Filing table, which this repository requires", or "No closing issue is needed", with the reason.> No implementation issue is filed.
-3. **Full bundle**: <file the closing documentation issue, when required,> open the documentation PR and, after you merge it, file the implementation issues and relations in the Filing table.
+3. **Full bundle**: <file the closing documentation issue, when required,> open the documentation PR, land it, and then file the implementation issues and relations in the Filing table. Landing covers:
+   - an isolated Pair review of the PR and, if it asks for changes, one round of repairs to the `docs/README.md` index entry, the change fragment or the PR body, never to the RFC;
+   - auto-merge armed for exactly the reviewed commit, and disarmed if a required check fails;
+   - after the merge, a check of the merged RFC text, then removal of the PR's clean worktree and local branch, and a fast-forward of a clean checkout on the default branch.
+
+   <For a status other than `Verified (findings and proposals)`: "With this status, the landing steps do not run: you review and merge the PR, and filing follows."> If the repository or host does not support automatic landing, the PR stays open for you to merge, and filing follows once you have.
 ```
 
 With the scopes, state the limit of the plan's status. For `Verified (same-family only)`, say that no model from another family checked it. For `Research-only (unverified)`, say that the RFC PR and full bundle scopes also need an explicit unverified exception in the founder's reply.

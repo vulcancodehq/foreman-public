@@ -1,5 +1,6 @@
-//! The status sequence that `hc` 0.1.23 reads from the output of a terminal:
-//! `ESC ] 7501 ; <field>:<field>... ESC \`.
+//! Terminal control sequences that `hc` 0.1.23 reads from a pane's output:
+//! OSC 2 window titles (`ESC ] 2 ; <title> ESC \`) and OSC 7501 status frames
+//! (`ESC ] 7501 ; <field>:<field>... ESC \`).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -13,7 +14,18 @@ pub const MAX_TITLE_BYTES: usize = 80;
 pub const MAX_MESSAGE_BYTES: usize = 140;
 
 const START: &str = "\x1b]7501;";
+const TITLE_START: &str = "\x1b]2;";
 const END: &str = "\x1b\\";
+
+/// Encodes an OSC 2 terminal title (`ESC ] 2 ; <title> ESC \`). Empty titles emit nothing.
+pub fn window_title(title: &str) -> String {
+    let text = clean(title.trim(), MAX_TITLE_BYTES);
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    format!("{TITLE_START}{text}{END}")
+}
 
 /// Removes the status. `hc` ignores a bare `clear`.
 pub fn clear() -> String {
@@ -133,5 +145,32 @@ mod tests {
         let short = field(":msg=", &"a".repeat(140), 20);
         assert_eq!(short, format!(":msg={}", STANDARD.encode("a".repeat(9))));
         assert_eq!(field(":msg=", "a", 5), "");
+    }
+
+    #[test]
+    fn window_title_encodes_sanitizes_and_bounds_osc2() {
+        assert_eq!(window_title(""), "");
+        assert_eq!(window_title("   \t "), "");
+        assert_eq!(
+            window_title("foreman coordinator"),
+            "\x1b]2;foreman coordinator\x1b\\"
+        );
+        let hostile = "x\x1b]52;c;QQ==\x07\u{9b}\u{7f}\u{202e}\x1b\\y";
+        let frame = window_title(hostile);
+        let body = frame
+            .strip_prefix(TITLE_START)
+            .and_then(|rest| rest.strip_suffix(END))
+            .unwrap();
+        assert!(!body.contains(char::is_control), "{body:?}");
+        assert!(!body.contains('\u{202e}'), "{body:?}");
+        assert!(body.starts_with("x␛]52;"), "{body:?}");
+        for ch in ["a", "é", "🦀"] {
+            let framed = window_title(&ch.repeat(100));
+            let body = framed
+                .strip_prefix(TITLE_START)
+                .and_then(|rest| rest.strip_suffix(END))
+                .unwrap();
+            assert!(body.len() <= MAX_TITLE_BYTES && body.len() > MAX_TITLE_BYTES - 4);
+        }
     }
 }

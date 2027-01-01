@@ -4,7 +4,10 @@ use super::entry::with;
 use crate::model::{
     AgentId, AgentRole, AgentState, AgentView, CoordinatorHealth, OscApp, coordinator_slug,
 };
-use crate::text::code;
+use crate::text::{clean, code};
+
+const COORDINATOR_SUFFIX: &str = " coordinator";
+const HASH_SUFFIX_BYTES: usize = 10;
 
 /// The heartbeat stands still while a judge runs, for up to the documented `wake_timeout_secs`.
 const HEARTBEAT_STALE_SECS: i64 = 1800 + 120;
@@ -117,13 +120,58 @@ pub fn view(id: AgentId, repo: &str, health: &CoordinatorHealth, now: i64) -> Ag
         slug: coordinator_slug(name),
         role: AgentRole::Coordinator,
         app: OscApp::Foreman,
-        title: format!("{name} coordinator (last reported)"),
+        title: coordinator_title(repo),
         state,
         kind: None,
         message,
         progress: None,
         live: true,
     }
+}
+
+fn coordinator_title(repo: &str) -> String {
+    let max = crate::osc::MAX_TITLE_BYTES;
+    let sanitize = |part: &str| {
+        let trimmed = part.trim_start_matches(['~', '/', '\\']).trim();
+        clean(trimmed, max).trim().to_owned()
+    };
+    let full = match repo.split_once('/') {
+        Some((owner, name)) => {
+            let owner = sanitize(owner);
+            let name = sanitize(name);
+            match (name.is_empty(), owner.is_empty()) {
+                (false, false) => format!("{name} ({owner})"),
+                (false, true) => format!("{name}{COORDINATOR_SUFFIX}"),
+                (true, false) => format!("{owner}{COORDINATOR_SUFFIX}"),
+                (true, true) => "coordinator".to_owned(),
+            }
+        }
+        None => {
+            let name = sanitize(repo);
+            if name.is_empty() {
+                "coordinator".to_owned()
+            } else {
+                format!("{name}{COORDINATOR_SUFFIX}")
+            }
+        }
+    };
+    if full.len() <= max {
+        return full;
+    }
+    let tag = format!(" #{:08x}", repo_tag(repo));
+    debug_assert_eq!(tag.len(), HASH_SUFFIX_BYTES);
+    let prefix = clean(&full, max - HASH_SUFFIX_BYTES);
+    let prefix = prefix.trim_end();
+    format!("{prefix}{tag}")
+}
+
+fn repo_tag(repo: &str) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in repo.to_ascii_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((hash >> 32) ^ hash) as u32
 }
 
 fn sync(health: &CoordinatorHealth) -> String {
@@ -226,6 +274,44 @@ mod tests {
             let id = AgentId::coordinator("acme/app").unwrap();
             let view = view(id, "acme/app", &health, now);
             assert_eq!((view.state, view.message.as_str()), (state, message));
+            assert_eq!(view.title, "app (acme)");
         }
+    }
+
+    #[test]
+    fn coordinator_title_distinguishes_repositories_within_osc_bounds() {
+        for (repo, expected) in [
+            ("vulcancodehq/prospector", "prospector (vulcancodehq)"),
+            ("vulcancodehq/foreman", "foreman (vulcancodehq)"),
+            ("acme/app", "app (acme)"),
+            ("other/app", "app (other)"),
+            ("acme/my_repo.v2", "my_repo.v2 (acme)"),
+            ("acme/~tilde", "tilde (acme)"),
+            ("acme/~~~", "acme coordinator"),
+        ] {
+            let title = coordinator_title(repo);
+            assert_eq!(title, expected, "{repo}");
+            assert!(title.len() <= crate::osc::MAX_TITLE_BYTES, "{title}");
+        }
+        assert_ne!(
+            coordinator_title("acme/app"),
+            coordinator_title("other/app")
+        );
+
+        let long_a = format!("acme/{}1", "a".repeat(99));
+        let long_b = format!("acme/{}2", "a".repeat(99));
+        let title_a = coordinator_title(&long_a);
+        let title_b = coordinator_title(&long_b);
+        assert_ne!(title_a, title_b);
+        assert!(title_a.len() <= crate::osc::MAX_TITLE_BYTES, "{title_a}");
+        assert!(title_b.len() <= crate::osc::MAX_TITLE_BYTES, "{title_b}");
+
+        let owner_a = format!("{}1/app", "o".repeat(99));
+        let owner_b = format!("{}2/app", "o".repeat(99));
+        assert_ne!(coordinator_title(&owner_a), coordinator_title(&owner_b));
+
+        let hostile = coordinator_title("acme/bad\x1b]52;c;QQ==\x07repo");
+        assert!(!hostile.contains(char::is_control), "{hostile:?}");
+        assert!(hostile.len() <= crate::osc::MAX_TITLE_BYTES);
     }
 }

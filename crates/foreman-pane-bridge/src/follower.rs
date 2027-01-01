@@ -32,13 +32,22 @@ pub enum FollowerError {
 struct Screen<W> {
     out: W,
     backend: BackendKind,
+    is_coordinator: bool,
 }
 
 impl<W: Write> Screen<W> {
     fn show(&mut self, frame: &Frame) -> io::Result<()> {
         let bytes = match (frame, self.backend) {
             (Frame::LogLine(line), _) => printed(line),
-            (Frame::StateUpdate(update), BackendKind::Hc) => osc::status(update),
+            (Frame::StateUpdate(update), BackendKind::Hc) => {
+                let mut out = if self.is_coordinator {
+                    osc::window_title(&update.title)
+                } else {
+                    String::new()
+                };
+                out.push_str(&osc::status(update));
+                out
+            }
             (Frame::Clear | Frame::Shutdown, BackendKind::Hc) => osc::clear(),
             (_, BackendKind::Herdr) => return Ok(()),
         };
@@ -92,12 +101,14 @@ pub fn run(
     nonce: String,
     stop: impl std::os::fd::AsFd,
 ) -> Result<(), FollowerError> {
+    let is_coordinator = id.is_coordinator();
     let mut stream = connect(socket)?;
     let pid = std::process::id();
     stream.write_all(&encode(&Hello { id, nonce, pid })?)?;
     let mut screen = Screen {
         out: io::stdout().lock(),
         backend,
+        is_coordinator,
     };
     match follow(&mut stream, &mut screen, stop) {
         Err(FollowerError::Io(error)) if is_hangup(&error) => Ok(()),
@@ -154,9 +165,13 @@ mod tests {
     use crate::model::{AgentState, LogStream, OscApp};
     use crate::wire::StateUpdate;
 
-    fn shown(backend: BackendKind, frames: &[Frame]) -> String {
+    fn shown(backend: BackendKind, is_coordinator: bool, frames: &[Frame]) -> String {
         let out = Vec::new();
-        let mut screen = Screen { out, backend };
+        let mut screen = Screen {
+            out,
+            backend,
+            is_coordinator,
+        };
         for frame in frames {
             screen.show(frame).unwrap();
         }
@@ -183,13 +198,36 @@ mod tests {
             "a␛]7501;state=error␇␍␊b\n",
             "\x1b[31m! \u{fffd}52;c;QQ==\x1b[0m\n",
         ];
-        assert_eq!(shown(BackendKind::Herdr, &frames), lines.concat());
+        assert_eq!(shown(BackendKind::Herdr, false, &frames), lines.concat());
         let status = "\x1b]7501;state=working:app=deepseek\x1b\\";
         let clear = "\x1b]7501;state=clear\x1b\\";
         assert_eq!(
-            shown(BackendKind::Hc, &frames),
+            shown(BackendKind::Hc, false, &frames),
             [lines[0], status, lines[1], clear].concat()
         );
+
+        let titled = [Frame::StateUpdate(StateUpdate {
+            app: OscApp::Foreman,
+            state: AgentState::Idle,
+            kind: None,
+            title: "foreman\x1b]52;c;QQ==\x07 (vulcancodehq)".to_owned(),
+            message: "watching".to_owned(),
+            progress: None,
+        })];
+        assert_eq!(shown(BackendKind::Herdr, true, &titled), "");
+        let non_coordinator = shown(BackendKind::Hc, false, &titled);
+        assert!(
+            !non_coordinator.contains("\x1b]2;"),
+            "non-coordinator panes must not emit OSC 2: {non_coordinator:?}"
+        );
+        assert!(non_coordinator.starts_with("\x1b]7501;state=idle:app=foreman:"));
+
+        let hc_titled = shown(BackendKind::Hc, true, &titled);
+        let (osc2, osc7501) = hc_titled
+            .split_once("\x1b]7501;")
+            .expect("OSC 2 precedes OSC 7501");
+        assert_eq!(osc2, "\x1b]2;foreman␛]52;c;QQ==␇ (vulcancodehq)\x1b\\");
+        assert!(osc7501.starts_with("state=idle:app=foreman:"));
     }
     #[test]
     fn every_kind_adds_only_its_own_fixed_style() {
@@ -213,7 +251,7 @@ mod tests {
             let reset = if prefix.is_empty() { "" } else { "\x1b[0m" };
             let frame = Frame::LogLine(LogLine::styled(kind, hostile));
             for backend in [BackendKind::Hc, BackendKind::Herdr] {
-                let shown = shown(backend, std::slice::from_ref(&frame));
+                let shown = shown(backend, false, std::slice::from_ref(&frame));
                 assert_eq!(shown, format!("{prefix}{inert}{reset}\n"), "{kind:?}");
             }
         }

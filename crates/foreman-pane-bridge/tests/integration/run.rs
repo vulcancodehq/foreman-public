@@ -182,6 +182,7 @@ fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
         host.hc.until("state=error")
     };
     assert!(shown.contains("app=foreman") || shown.ends_with("state=error"));
+    assert!(shown.contains("\u{1b}]2;prospector (vulcancodehq)\u{1b}\\"));
     let row = json!({"seq": 11, "repo": REPO, "event_type": "lane_exited",
         "attempt_id": ATTEMPT, "issue": 3576, "attempt": null, "pr_number": 9,
         "outcome": "hand_back", "cause": "founder_step", "route": null, "reason": null});

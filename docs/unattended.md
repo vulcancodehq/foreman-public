@@ -104,7 +104,7 @@ checks:
 - `telemetry_snapshot_url` is the only URL that `telemetry` probes read. It may have no query and no fragment. Without it those checks wait until they expire.
 - `max_daily_check_wakes` (`4`, from `1` to `100`) caps the judge jobs of checks. Each one also counts in `max_daily_wakes`, but never against an issue.
 - `ready_poll_interval_secs` (`300`, from `1` to `3600`) is the time between two runs of the checks.
-- `allow_issue_filing` may only be `false`, its default.
+- `allow_issue_filing` (`false`) lets a failed check whose signed schedule says `on_fail: file_issue` [file a Bug](#scheduled-checks). It needs `filing_area`, such as `app`, and `filing_priority`, from `p0` to `p3`. Together with the optional `filing_milestone`, an open milestone, they apply where the `target_issue` of the check names none. `foremand` must be at least as new as the coordinator.
 
 The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
 
@@ -222,7 +222,12 @@ The founder signs checks with [`foreman check schedule`](commands.md#foreman-che
 - **Suspension.** Nothing is admitted, evaluated or published while the observations issue is missing, closed, locked or without its marker, or while its comments cannot be read in full. The limit is 1,000 comments. You get one alert, and the checks go on once the issue can be read again.
 - **Readiness.** A check waits while its source cannot be read, a condition of `ready_when` does not hold or an asserted metric is missing. A check run or a telemetry run must also have a known end at or after `not_before`. Only if `ready_when` names a `data_day` without `min_finish_at` may the end be missing. `deployed_before_start`, and `deployed_sha` for telemetry, need both `deployed_at` and `started_at`, and the deployment must come first. GitHub reports no deployment time, so a `github` check compares `deployed_sha` only with the commit of its target and never meets `deployed_before_start`. After its `deadline` the check expires without another read, and a read that ends later does not count.
 - **Verdict.** The assertions alone decide. A metric of another type than its assertion gives `inconclusive`. With `judge_mode: always`, a judge then sees a check that passed, or a reminder that is due, and can only confirm it or change it to failed or `inconclusive`. A judge that fails gives `inconclusive`. One run asks at most one judge.
-- **Delivery.** The result goes to the observations issue first, then a summary to the `target_issue` if the check passed with `on_pass: comment_issue`. Each is posted at most once. If the answer about a result is lost, the daemon reads all comments and posts it again only if it is not there. If the answer about a summary is lost, the daemon does not repeat it. A refused comment is tried again after 15 minutes. A failed check only raises an alert.
+- **Delivery.** The result goes to the observations issue first, then a summary to the `target_issue` if the check passed with `on_pass: comment_issue`. Each is posted at most once. If the answer about a result is lost, the daemon reads all comments and posts it again only if it is not there. If the answer about a summary is lost, the daemon does not repeat it. A refused comment is tried again after 15 minutes. A failed check only raises an alert, unless it may file a Bug.
+- **Filing.** A failed check files one Bug if its signed schedule says `on_fail: file_issue` and `checks.allow_issue_filing` is `true`. A failed telemetry read must first be confirmed by the read of the next run, without a judge. If that read passes, is not ready or cannot be made, nothing is filed. A telemetry failure that only a judge saw is not filed either.
+  - **Duplicates.** The Bug carries the line `<!-- foreman-check-dedup:<check_id> -->`, and an open or closed issue with that line counts as already filed. With a `failure_key`, an open Bug is linked instead if its title is the goal's `case_title_prefix` and the key, or if it has the line `<!-- foreman-check-failure-key:<failure_key> -->`.
+  - **Result.** The result waits for the filing and names the Bug as `filed_issue` or `linked_issue`.
+  - **Refusals.** A proven refusal, also of a schedule that another key signed, is tried again after 15 minutes, at most three times in all. Then the result is posted without a Bug.
+  - **Lost answers.** If the answer is lost or the daemon stops meanwhile, the daemon only looks for the Bug and never requests it again. If it finds none, or cannot search three times, the filing ends as `filing_uncertain`, and you have to look for the Bug.
 
 `drain` starts no judge for a check, but every other check goes on. A paused plan stops none.
 
@@ -254,7 +259,7 @@ Only `view`, `sampled_at` and `metrics` are always required, and `view` repeats 
 
 ## Alerts
 
-Telegram messages hold only a status, an optional reason, a case ID, an issue number, a pull request number and a short commit SHA. The status is `ready_for_founder`, `needs_decision`, `budget_exhausted`, `circuit_breaker`, `pre_armed_pr_halted`, `emergency_stop`, `ui_qa_required`, `check_passed`, `check_reminder`, `check_needs_founder`, `check_expired` or `check_inconclusive`. `check_failed_filed` is reserved.
+Telegram messages hold only a status, an optional reason, a case ID, an issue number, a pull request number and a short commit SHA. The status is `ready_for_founder`, `needs_decision`, `budget_exhausted`, `circuit_breaker`, `pre_armed_pr_halted`, `emergency_stop`, `ui_qa_required`, `check_passed`, `check_reminder`, `check_failed_filed`, `check_needs_founder`, `check_expired` or `check_inconclusive`. The issue number of `check_failed_filed` is the new Bug.
 
 The line `reason <word>` tells what raised the alert, with one word of a fixed list. It never holds text from a model, an issue, a log or a URL:
 
@@ -263,7 +268,7 @@ The line `reason <word>` tells what raised the alert, with one word of a fixed l
 - **Budgets:** `wakes_exhausted`, `daily_wakes_exhausted`, `lane_attempts_exhausted`, `lane_wall_exceeded` and `review_rounds_exhausted`.
 - **Lanes and judges:** `lane_no_pull_request`, `lane_stalled`, `resume_refused`, `judge_escalate`, `judge_fault` and `judge_still_running`.
 - **Handoff:** `extra_check_failed`, `extra_check_pending_timeout`, `extra_check_stale_base`, `extra_check_cycles_exhausted`, `handoff_broken`, `handoff_held` and `gated_touches`.
-- **Scheduled checks:** `check_failed`, `check_anchor_unavailable`, `check_read_failed`, `check_unverified`, `check_delivery_refused`, `check_delivery_uncertain` and `daily_wakes_exhausted`.
+- **Scheduled checks:** `check_failed`, `check_anchor_unavailable`, `check_read_failed`, `check_unverified`, `check_delivery_refused`, `check_delivery_uncertain`, `check_filing_refused`, `check_filing_uncertain` and `daily_wakes_exhausted`.
 
 The questions and refusals behind a reason stay on the host. Read them with `inspect`.
 
@@ -291,7 +296,7 @@ Each command needs `--config <file>`.
 - `terminal_work`: refinements that the daemon gave up on and wakes that ended. `details` has the reason and at most 5 founder questions and 5 refusals of at most 300 bytes each; `truncated` tells if more was cut. Records of earlier releases have `details_available: false`.
 - `recent_job_reservations`, `recent_handoffs`, `recent_alerts` and `no_pr_exits`, which are lanes that ended without a pull request. The `hold_reason` of a held handoff is the latest one, also if its only alert named another. It is `null` after a restart until the next pass.
 
-- `checks`: the state of the [scheduled checks](#scheduled-checks). `anchor` tells if they are suspended and why, `daily_check_wakes` has the used wakes and the cap, `scheduled` has each check with its verdict and deliveries, and `anomalies` has the comments that were ignored. With `--issue`, `scheduled` has only the checks on or about that issue.
+- `checks`: the state of the [scheduled checks](#scheduled-checks). `anchor` tells if they are suspended and why, `daily_check_wakes` has the used wakes and the cap, `scheduled` has each check with its verdict, its deliveries, the state of its `filing` and its `filed_issue` or `linked_issue`, and `anomalies` has the comments that were ignored. With `--issue`, `scheduled` has only the checks on or about that issue.
 
 Lists of open work, issues and armed pull requests hold at most 100 rows, all others the newest 20.
 
@@ -307,7 +312,7 @@ The daemon writes `<state_dir>/health.json` after each pass and when a judge job
 - `wakes_today`, `open_judges`, `open_lanes`, `undelivered_alerts` and `uncertain_alerts` are counters.
 - `open_holds` counts the issues that wait for you, whatever the notifier sends, and one more for an emergency stop. An issue counts while its handoff is held, or after a `needs_decision`, `budget_exhausted` or `ui_qa_required` alert until a later judge, lane or ready pull request. An issue that you close without one of these still counts. An issue that waits again for the same reason counts again, although its alert is not repeated. An alert that an earlier release raised, before this counter existed, counts only if the daemon meets the same refusal again. A broken handoff does not count, because its lane may still fix it.
 - `active_judge` is present only while a judge job is open. It has the `role` (`drafter`, `verifier`, `wake` or `observation_judge`) and the `issue`. It stays if the judge may still run after its job failed.
-- `checks` sums up the scheduled checks: `enabled`, `anchor_suspended`, the counters `pending`, `completed`, `cancelled`, `check_wakes_today` and `uncertain_deliveries`, and the times `last_poll_at` and `last_full_scan_at`.
+- `checks` sums up the scheduled checks: `enabled`, `anchor_suspended`, the counters `pending`, `completed`, `cancelled`, `check_wakes_today`, `uncertain_deliveries` and `filing_uncertain`, and the times `last_poll_at` and `last_full_scan_at`.
 
 ## Host observer
 

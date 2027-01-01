@@ -982,10 +982,25 @@ pub const OBSERVATIONS_ISSUE_MARKER: &str = "<!-- foreman: observations issue --
 /// Returns whether `body` has a line outside fenced code that is exactly
 /// [`OBSERVATIONS_ISSUE_MARKER`].
 pub fn has_observations_issue_marker(body: &str) -> bool {
+    has_marker_line(body, OBSERVATIONS_ISSUE_MARKER)
+}
+
+/// Returns whether `body` has a line outside fenced code that is exactly `marker`.
+pub fn has_marker_line(body: &str, marker: &str) -> bool {
     let mut fences = FenceScanner::new(FenceIndent::CommonMark);
     normalize_lines(body)
         .iter()
-        .any(|line| !fences.is_fenced(line) && line == OBSERVATIONS_ISSUE_MARKER)
+        .any(|line| !fences.is_fenced(line) && line == marker)
+}
+
+/// Renders the marker of the one issue filed for the failure of the check `check_id`.
+pub fn check_dedup_marker(check_id: &str) -> String {
+    format!("<!-- foreman-check-dedup:{check_id} -->")
+}
+
+/// Renders the marker of a Bug that reports the failure `failure_key`.
+pub fn check_failure_key_marker(failure_key: &str) -> String {
+    format!("<!-- foreman-check-failure-key:{failure_key} -->")
 }
 
 /// Returns the sorted, unique repository-relative `docs/rfcs/**/*.md` paths cited outside
@@ -1527,8 +1542,9 @@ pub fn closure_remediation_carrier(body: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FenceIndent, FenceLine, FenceScanner, amendments, closure_remediation_carrier,
-        closure_remediation_marker, compute_spec_hash, extract_rfc_paths, is_live_decision,
+        FenceIndent, FenceLine, FenceScanner, amendments, check_dedup_marker,
+        check_failure_key_marker, closure_remediation_carrier, closure_remediation_marker,
+        compute_spec_hash, extract_rfc_paths, has_marker_line, is_live_decision,
     };
 
     const SPEC_BODY: &str = "\
@@ -1748,6 +1764,22 @@ Use the existing API.
             (format!("Quote `{marker}` inline."), None),
         ] {
             assert_eq!(closure_remediation_carrier(&body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_check_marker_matches_only_its_own_whole_line_outside_fences() {
+        for render in [check_dedup_marker, check_failure_key_marker] {
+            let marker = render("check-1");
+            for (body, expected) in [
+                (format!("{marker}\r\n\r\n## Goal"), true),
+                (format!("## Goal\n{marker}"), true),
+                (render("check-10"), false),
+                (format!("Quote {marker} inline."), false),
+                (format!("```\n{marker}\n```"), false),
+            ] {
+                assert_eq!(has_marker_line(&body, &marker), expected, "{body}");
+            }
         }
     }
 

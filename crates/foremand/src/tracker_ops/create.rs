@@ -8,7 +8,8 @@ use foreman_contract::vocab::vocabulary;
 use foreman_protocol::observability::{ClosureFollowupResolution, ClosureFollowupSummary};
 use foreman_protocol::{
     FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps,
-    HoldSummary, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult, TrackerKind,
+    HoldSummary, IssueLinkage, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult,
+    TrackerKind,
 };
 use foreman_store::IssueRecord;
 
@@ -302,6 +303,107 @@ fn preview_creation(
     }
 }
 
+/// The number of the open milestone `title`, if one is named, or why it cannot be used.
+pub(crate) async fn open_milestone(
+    github: &GitHubGateway<'_>,
+    title: Option<&str>,
+) -> ForemandResult<Result<Option<u64>, String>> {
+    let Some(title) = title else {
+        return Ok(Ok(None));
+    };
+    let number = github.milestone_number(title).await?;
+    Ok(match number {
+        Some(number) => Ok(Some(number)),
+        None => Err(format!("milestone is not an open milestone: {title}")),
+    })
+}
+
+impl IssueDraft {
+    async fn post(
+        &self,
+        github: &GitHubGateway<'_>,
+        milestone: Option<u64>,
+    ) -> ForemandResult<CreatedIssue> {
+        let issue = NewIssue {
+            title: &self.title,
+            body: &self.body,
+            labels: &self.labels,
+            issue_type: self.issue_type.as_deref(),
+            milestone,
+        };
+        github.create_issue(issue).await
+    }
+
+    fn record(&self, repo: &str, created: &CreatedIssue) -> IssueRecord {
+        IssueRecord {
+            repo: repo.to_owned(),
+            number: created.number,
+            state: "open".to_owned(),
+            title: self.title.clone(),
+            foreman_block_json: foreman_block_json_for(&self.body),
+            body: self.body.clone(),
+            labels: self.labels.clone(),
+            milestone: self.milestone.clone(),
+            issue_type: self.issue_type.clone(),
+            updated_at: created.updated_at,
+        }
+    }
+}
+
+/// A Bug that passed the checks of a managed repository and is not posted yet.
+pub(crate) struct ManagedBug {
+    draft: IssueDraft,
+    milestone: Option<u64>,
+}
+
+impl ManagedBug {
+    pub(crate) fn new(
+        areas: &[String],
+        (title, body): (String, String),
+        labels: Vec<String>,
+        milestone: Option<(String, u64)>,
+    ) -> ForemandResult<Self> {
+        let (milestone_title, milestone) = milestone.unzip();
+        let op = IssueWriteOp::Create {
+            basis: FilingBasis::FounderRequest,
+            title,
+            issue_type: "Bug".to_owned(),
+            labels,
+            milestone: milestone_title,
+            linkage: IssueLinkage::None,
+            parent: None,
+            remediation_for: None,
+            gap_kind: None,
+            leaked_stage: None,
+            body,
+        };
+        let mut reasons = Vec::new();
+        let vocab = vocabulary(areas).into_iter().collect();
+        let draft = IssueDraft::from_op(op, &vocab, &mut reasons)?;
+        if reasons.is_empty() {
+            Ok(Self { draft, milestone })
+        } else {
+            Err(ForemandError::InvalidParams(reasons.join("; ")))
+        }
+    }
+
+    /// Posts the Bug once. GitHub already holds it when it is stored, so a store failure is only
+    /// logged.
+    pub(crate) async fn post(
+        self,
+        core: &DaemonCore,
+        github: &GitHubGateway<'_>,
+        repo: &str,
+    ) -> ForemandResult<u64> {
+        let created = self.draft.post(github, self.milestone).await?;
+        let stored = store_created_issue(core, self.draft.record(repo, &created));
+        if let Err(error) = stored.await {
+            tracing::warn!(issue = created.number, %error, "could not store a filed Bug");
+        }
+        Ok(created.number)
+    }
+}
+
 async fn write_issue(
     core: &DaemonCore,
     draft: IssueDraft,
@@ -311,49 +413,20 @@ async fn write_issue(
 ) -> ForemandResult<()> {
     let repo = res.repo.clone();
     let github = GitHubGateway::for_repo(core, &repo)?;
-    let milestone = if let Some(title) = &draft.milestone {
-        let Some(number) = github.milestone_number(title).await? else {
-            res.reasons
-                .push(format!("milestone is not an open milestone: {title}"));
+    let milestone = match open_milestone(&github, draft.milestone.as_deref()).await? {
+        Ok(milestone) => milestone,
+        Err(reason) => {
+            res.reasons.push(reason);
             return Ok(());
-        };
-        Some(number)
-    } else {
-        None
+        }
     };
-    let CreatedIssue {
-        number,
-        url,
-        updated_at,
-    } = github
-        .create_issue(NewIssue {
-            title: &draft.title,
-            body: &draft.body,
-            labels: &draft.labels,
-            issue_type: draft.issue_type.as_deref(),
-            milestone,
-        })
-        .await?;
-    res.issue = Some(number);
-    res.url = Some(url);
+    let created = draft.post(&github, milestone).await?;
+    let number = created.number;
     if registered {
-        store_created_issue(
-            core,
-            IssueRecord {
-                repo: repo.clone(),
-                number,
-                state: "open".to_owned(),
-                title: draft.title,
-                foreman_block_json: foreman_block_json_for(&draft.body),
-                body: draft.body,
-                labels: draft.labels,
-                milestone: draft.milestone,
-                issue_type: draft.issue_type,
-                updated_at,
-            },
-        )
-        .await?;
+        store_created_issue(core, draft.record(&repo, &created)).await?;
     }
+    res.issue = Some(number);
+    res.url = Some(created.url);
 
     let links = CreatedIssueLinks {
         number,

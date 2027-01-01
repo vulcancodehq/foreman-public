@@ -26,6 +26,8 @@ const CHECK_WAKE: &str = "check_wake";
 const MAX_ERROR_BYTES: usize = 300;
 /// Seconds before a comment that was certainly not posted is tried again.
 const DELIVERY_RETRY_SECS: i64 = 900;
+/// Attempts to file a Bug, or to look for one, before the daemon gives up.
+const MAX_FILING_ATTEMPTS: u32 = 3;
 
 /// What a check comment was when it was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
@@ -61,6 +63,46 @@ pub(crate) enum DeliveryState {
     Uncertain,
     Failed,
     Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum FilingState {
+    Pending,
+    Sending,
+    Filed,
+    Linked,
+    Failed,
+    /// A Bug may exist. It is looked for, and never requested again.
+    Uncertain,
+    /// The Bug was not found, so the founder has to look.
+    FilingUncertain,
+    Skipped,
+}
+
+/// A failed check whose Bug has to be filed, or looked for if the state is `Uncertain`.
+pub(crate) struct DueFiling {
+    pub check_id: String,
+    pub marker: String,
+    pub result: Value,
+    pub state: FilingState,
+    pub is_last_attempt: bool,
+}
+
+pub(crate) struct FilingEnd {
+    pub state: FilingState,
+    pub issue: Option<u64>,
+    pub error: Option<String>,
+    pub alert: Option<Alert>,
+}
+
+/// Why a check stays pending.
+pub(crate) struct PendingNote {
+    pub reason: String,
+    /// Raised if the founder can help.
+    pub alert: Option<Alert>,
+    /// Whether the last read failed the check, so that the next one has to confirm it.
+    pub awaits_reread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,12 +192,16 @@ pub(crate) struct DueCheck {
     pub not_before: i64,
     pub deadline: i64,
     pub spec: Value,
+    /// Whether the last read failed the check and this one has to confirm it.
+    pub is_reread: bool,
 }
 
 pub(crate) struct Settlement {
     pub check_id: String,
     pub verdict: CheckVerdict,
     pub result: Value,
+    /// Whether the failure is to be filed as a Bug.
+    pub files_issue: bool,
     pub alert: Option<Alert>,
 }
 
@@ -512,7 +558,7 @@ impl CoordinatorState {
                 query_vec(
                     conn,
                     "SELECT check_id, schedule_digest, target_issue, not_before, deadline, spec_json,
-                         signed_marker
+                         signed_marker, confirm_pending_since IS NOT NULL
                      FROM scheduled_checks
                      WHERE repo = ?1 AND anchor_issue = ?2 AND state = 'pending' AND not_before <= ?3
                      ORDER BY evaluated_at NULLS FIRST, not_before, check_id LIMIT ?4",
@@ -526,6 +572,7 @@ impl CoordinatorState {
                             deadline: row.get(4)?,
                             spec: row.get_json(5)?,
                             marker: row.get(6)?,
+                            is_reread: row.get(7)?,
                         })
                     },
                 )
@@ -533,25 +580,26 @@ impl CoordinatorState {
             .await
     }
 
-    /// Keeps a check pending and records why, with an alert if the founder can help.
+    /// Keeps a check pending and records why.
     pub(crate) async fn keep_check_pending(
         &self,
         (repo, check_id): (&str, &str),
-        reason: &str,
-        alert: Option<Alert>,
+        note: PendingNote,
         now: i64,
     ) -> StoreResult<()> {
         let key = (repo.to_owned(), check_id.to_owned());
-        let reason = bounded(reason, MAX_ERROR_BYTES);
+        let reason = bounded(&note.reason, MAX_ERROR_BYTES);
+        let confirm_since = note.awaits_reread.then_some(now);
         let sent = Arc::clone(&self.sent);
         self.store
             .write_tx(move |tx| {
                 tx.execute(
-                    "UPDATE scheduled_checks SET last_error = ?3, evaluated_at = ?4
+                    "UPDATE scheduled_checks
+                     SET last_error = ?3, evaluated_at = ?4, confirm_pending_since = ?5
                      WHERE repo = ?1 AND check_id = ?2 AND state = 'pending'",
-                    (&key.0, &key.1, reason, now),
+                    (&key.0, &key.1, reason, now, confirm_since),
                 )?;
-                if let Some(alert) = &alert {
+                if let Some(alert) = &note.alert {
                     enqueue(tx, sent.as_ref(), alert, now)?;
                 }
                 Ok(())
@@ -575,7 +623,7 @@ impl CoordinatorState {
                      SET state = 'completed', verdict = ?3, result_json = ?4, last_error = NULL,
                          target_delivery_state = CASE WHEN ?5 THEN target_delivery_state
                                                  ELSE 'skipped' END,
-                         evaluated_at = ?6, updated_at = ?6
+                         evaluated_at = ?6, updated_at = ?6, confirm_pending_since = NULL
                      WHERE repo = ?1 AND check_id = ?2 AND state = 'pending'",
                     (
                         &repo,
@@ -586,6 +634,13 @@ impl CoordinatorState {
                         now,
                     ),
                 )?;
+                if settlement.files_issue && settled == 1 {
+                    tx.execute(
+                        "INSERT INTO check_filing_intents (repo, check_id, updated_at)
+                         VALUES (?1, ?2, ?3)",
+                        (&repo, &settlement.check_id, now),
+                    )?;
+                }
                 if let Some(alert) = settlement.alert.as_ref().filter(|_| settled == 1) {
                     enqueue(tx, sent.as_ref(), alert, now)?;
                 }
@@ -618,7 +673,8 @@ impl CoordinatorState {
             .await
     }
 
-    /// The completed checks whose comment on `destination` is due. A summary waits for the result.
+    /// The completed checks whose comment on `destination` is due. A summary waits for the result,
+    /// and the result waits until it is known which issue it names.
     pub(crate) async fn due_deliveries(
         &self,
         repo: &str,
@@ -633,6 +689,11 @@ impl CoordinatorState {
              FROM scheduled_checks
              WHERE repo = ?1 AND anchor_issue = ?2 AND state = 'completed'
                AND ('{prefix}' = 'anchor' OR anchor_delivery_state = 'delivered')
+               AND NOT EXISTS (SELECT 1 FROM check_filing_intents i
+                               WHERE i.repo = scheduled_checks.repo
+                                 AND i.check_id = scheduled_checks.check_id
+                                 AND (i.state IN ('pending', 'sending', 'uncertain')
+                                      OR (i.state = 'failed' AND i.attempts < ?5)))
                AND ({prefix}_delivery_state = 'pending'
                     OR ({prefix}_delivery_state = 'failed' AND delivery_attempted_at <= ?3))
              ORDER BY updated_at, check_id LIMIT ?4"
@@ -642,7 +703,13 @@ impl CoordinatorState {
                 query_vec(
                     conn,
                     &sql,
-                    (&repo, anchor, now - DELIVERY_RETRY_SECS, MAX_RECENT),
+                    (
+                        &repo,
+                        anchor,
+                        now - DELIVERY_RETRY_SECS,
+                        MAX_RECENT,
+                        MAX_FILING_ATTEMPTS,
+                    ),
                     |row| {
                         Ok(DueDelivery {
                             check_id: row.get(0)?,
@@ -653,6 +720,120 @@ impl CoordinatorState {
                         })
                     },
                 )
+            })
+            .await
+    }
+
+    /// The failures to file, and those whose Bug may exist. Nothing is filed for a check that was
+    /// cancelled or that another host completed.
+    pub(crate) async fn due_filings(
+        &self,
+        repo: &str,
+        anchor: u64,
+        now: i64,
+    ) -> StoreResult<Vec<DueFiling>> {
+        let (repo, anchor) = (repo.to_owned(), u64_to_sql(anchor, "anchor")?);
+        let retry = now - DELIVERY_RETRY_SECS;
+        self.store
+            .read(move |conn| {
+                query_vec(
+                    conn,
+                    "SELECT c.check_id, c.signed_marker, c.result_json, i.state, i.attempts
+                     FROM check_filing_intents i JOIN scheduled_checks c USING (repo, check_id)
+                     WHERE c.repo = ?1 AND c.anchor_issue = ?2 AND i.attempts < ?3
+                       AND (i.attempts = 0 OR i.attempted_at <= ?4)
+                       AND (i.state = 'uncertain'
+                            OR (i.state IN ('pending', 'failed') AND c.state = 'completed'
+                                AND c.anchor_delivery_state <> 'delivered'))
+                     ORDER BY i.updated_at, c.check_id LIMIT ?5",
+                    (&repo, anchor, MAX_FILING_ATTEMPTS, retry, MAX_RECENT),
+                    |row| {
+                        Ok(DueFiling {
+                            check_id: row.get(0)?,
+                            marker: row.get(1)?,
+                            result: row.get_json(2)?,
+                            state: parse(&row.get::<_, String>(3)?, "filing state")?,
+                            is_last_attempt: row.get_u32(4, "attempts")? + 1 >= MAX_FILING_ATTEMPTS,
+                        })
+                    },
+                )
+            })
+            .await
+    }
+
+    /// Claims the filing of one Bug. Returns whether the Bug may be requested.
+    pub(crate) async fn begin_check_filing(
+        &self,
+        (repo, check_id): (&str, &str),
+        now: i64,
+    ) -> StoreResult<bool> {
+        let key = (repo.to_owned(), check_id.to_owned());
+        self.store
+            .write_tx(move |tx| {
+                let claimed = tx.execute(
+                    "UPDATE check_filing_intents
+                     SET state = 'sending', attempted_at = ?3, updated_at = ?3
+                     WHERE repo = ?1 AND check_id = ?2 AND state IN ('pending', 'failed')
+                       AND EXISTS (SELECT 1 FROM scheduled_checks
+                                   WHERE repo = ?1 AND check_id = ?2 AND state = 'completed'
+                                     AND anchor_delivery_state <> 'delivered')",
+                    (&key.0, &key.1, now),
+                )?;
+                Ok(claimed == 1)
+            })
+            .await
+    }
+
+    /// Moves a filing on from the state `from`, and names its issue in the result that is due.
+    pub(crate) async fn finish_check_filing(
+        &self,
+        (repo, check_id): (&str, &str),
+        from: FilingState,
+        end: FilingEnd,
+        now: i64,
+    ) -> StoreResult<()> {
+        let key = (repo.to_owned(), check_id.to_owned());
+        let sent = Arc::clone(&self.sent);
+        self.store
+            .write_tx(move |tx| {
+                let issue = opt_u64_to_sql(end.issue, "issue")?;
+                let error = end.error.as_deref();
+                let is_new_search = end.state == FilingState::Uncertain && from != end.state;
+                let moved = tx.execute(
+                    "UPDATE check_filing_intents
+                     SET state = ?4, issue = ?5, last_error = ?6, attempted_at = ?7,
+                         updated_at = ?7, attempts = CASE WHEN ?8 THEN 0 ELSE attempts + 1 END
+                     WHERE repo = ?1 AND check_id = ?2 AND state = ?3",
+                    params![
+                        key.0,
+                        key.1,
+                        <&str>::from(from),
+                        <&str>::from(end.state),
+                        issue,
+                        error.map(|error| bounded(error, MAX_ERROR_BYTES)),
+                        now,
+                        is_new_search,
+                    ],
+                )?;
+                if moved == 0 {
+                    return Ok(());
+                }
+                if let Some(issue) = issue {
+                    let field = match end.state {
+                        FilingState::Linked => "$.linked_issue",
+                        _ => "$.filed_issue",
+                    };
+                    tx.execute(
+                        "UPDATE scheduled_checks
+                         SET result_json = json_set(result_json, ?3, ?4), updated_at = ?5
+                         WHERE repo = ?1 AND check_id = ?2 AND anchor_delivery_state = 'pending'",
+                        (&key.0, &key.1, field, issue, now),
+                    )?;
+                }
+                if let Some(alert) = &end.alert {
+                    enqueue(tx, sent.as_ref(), alert, now)?;
+                }
+                Ok(())
             })
             .await
     }
@@ -716,7 +897,7 @@ impl CoordinatorState {
     }
 
     /// A comment that a stopped daemon was posting may exist. A scan finds a result on the anchor, but
-    /// the founder has to look for a summary.
+    /// the founder has to look for a summary. A Bug is looked for before the result is posted.
     pub(crate) async fn settle_interrupted_checks(&self, now: i64) -> StoreResult<()> {
         let sent = Arc::clone(&self.sent);
         self.store
@@ -724,6 +905,11 @@ impl CoordinatorState {
                 tx.execute(
                     "UPDATE scheduled_checks SET anchor_delivery_state = 'uncertain', updated_at = ?1
                      WHERE anchor_delivery_state = 'sending'",
+                    (now,),
+                )?;
+                tx.execute(
+                    "UPDATE check_filing_intents SET state = 'uncertain', attempts = 0, updated_at = ?1
+                     WHERE state = 'sending'",
                     (now,),
                 )?;
                 let summaries = query_vec(
@@ -760,22 +946,27 @@ impl CoordinatorState {
                 let (anchor_suspended, last_poll_at, last_full_scan_at) =
                     cursor.unwrap_or_default();
                 let count = |filter: &str| {
-                    let sql = format!("SELECT COUNT(*) FROM scheduled_checks WHERE {filter}");
+                    let sql = format!(
+                        "SELECT COUNT(*) FROM scheduled_checks c
+                         LEFT JOIN check_filing_intents i USING (repo, check_id) WHERE {filter}"
+                    );
                     let count = query_opt(tx, &sql, (), |row| row.get_u32(0, "count"))?;
                     Ok::<_, StoreError>(count.unwrap_or(0))
                 };
                 Ok(CheckHealth {
                     enabled: true,
                     anchor_suspended,
-                    pending: count("state = 'pending'")?,
-                    completed: count("state = 'completed'")?,
-                    cancelled: count("state = 'cancelled'")?,
+                    pending: count("c.state = 'pending'")?,
+                    completed: count("c.state = 'completed'")?,
+                    cancelled: count("c.state = 'cancelled'")?,
                     last_poll_at,
                     last_full_scan_at,
                     check_wakes_today: used(tx, &day_scope(now), CHECK_WAKE)?,
                     uncertain_deliveries: count(
-                        "'uncertain' IN (anchor_delivery_state, target_delivery_state)",
+                        "'uncertain' IN (anchor_delivery_state, target_delivery_state)
+                         OR i.state IN ('uncertain', 'filing_uncertain')",
                     )?,
+                    filing_uncertain: count("i.state = 'filing_uncertain'")?,
                 })
             })
             .await
@@ -810,15 +1001,21 @@ impl CheckRecords {
                 "SELECT json_object('check_id', check_id, 'intake_source', intake_source,
                      'anchor_issue', anchor_issue, 'target_issue', target_issue,
                      'schedule_digest', schedule_digest, 'not_before', not_before,
-                     'deadline', deadline, 'state', state, 'verdict', verdict,
+                     'deadline', deadline, 'state', c.state, 'verdict', verdict,
+                     'filing', i.state, 'filing_error', i.last_error,
+                     'filed_issue', json_extract(result_json, '$.filed_issue'),
+                     'linked_issue', json_extract(result_json, '$.linked_issue'),
                      'observed', json_extract(result_json, '$.observed'),
                      'anchor_delivery_state', anchor_delivery_state,
                      'anchor_comment_id', anchor_comment_id,
                      'target_delivery_state', target_delivery_state,
-                     'target_comment_id', target_comment_id, 'last_error', last_error,
-                     'evaluated_at', evaluated_at, 'updated_at', updated_at)
-                 FROM scheduled_checks WHERE ?1 IS NULL OR ?1 IN (anchor_issue, target_issue)
-                 ORDER BY state = 'pending' DESC, updated_at DESC, check_id LIMIT ?2",
+                     'target_comment_id', target_comment_id, 'last_error', c.last_error,
+                     'evaluated_at', evaluated_at, 'updated_at', c.updated_at)
+                 FROM scheduled_checks c LEFT JOIN check_filing_intents i USING (repo, check_id)
+                 WHERE ?1 IS NULL OR ?1 IN (anchor_issue, target_issue,
+                     json_extract(result_json, '$.filed_issue'),
+                     json_extract(result_json, '$.linked_issue'))
+                 ORDER BY c.state = 'pending' DESC, c.updated_at DESC, check_id LIMIT ?2",
                 (issue, MAX_OPEN),
                 |row| row.get_json(0),
             )?,

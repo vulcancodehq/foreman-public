@@ -30,6 +30,7 @@ pub const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
 pub const REPO: &str = "acme/app";
 pub const ISSUE: u64 = 3576;
 pub const PR: u64 = 40;
+pub const BUG: u64 = 90;
 pub const NOW: i64 = 1_800_000_000;
 pub const REVIEWER_APP: u64 = 77;
 pub const FOREMAN_APP: u64 = 1234;
@@ -121,6 +122,9 @@ pub struct Facts {
     pub telemetry_reads: Vec<String>,
     /// How the next calls of `check.record_outcome` end. Later ones post the comment.
     pub outcomes: VecDeque<Outcome>,
+    /// The next answers about a Bug, or null for a lost one. Later Bugs are filed as [`BUG`], and
+    /// later searches find none.
+    pub filings: VecDeque<Value>,
 }
 
 /// The end of one `check.record_outcome` call.
@@ -215,6 +219,7 @@ impl Facts {
             during_telemetry: None,
             telemetry_reads: vec![],
             outcomes: VecDeque::new(),
+            filings: VecDeque::new(),
         }
     }
 
@@ -275,7 +280,23 @@ impl Facts {
         let lost = || Err(RpcError::new(ERR_INTERNAL, "the answer is lost"));
         let result = &params["result"];
         let anchor = result["issue"].as_u64().unwrap();
-        let is_anchor = params["delivery"]["mode"] == "anchor_only";
+        let mode = params["delivery"]["mode"].as_str().unwrap();
+        if let "file_failure" | "reconcile_failure" = mode {
+            let default = match mode {
+                "file_failure" => json!({"status": "filed", "issue": BUG}),
+                _ => json!({"status": "uncertain", "reason": "fixture"}),
+            };
+            let filing = self.filings.pop_front().unwrap_or(default);
+            if filing.is_null() {
+                return lost();
+            }
+            let skipped = json!({"status": "skipped", "reason": "not_requested"});
+            return Ok(json!({
+                "repo": REPO, "issue": anchor, "check_id": result["check_id"], "anchor": skipped,
+                "target": skipped, "filing": filing, "dry_run": false,
+            }));
+        }
+        let is_anchor = mode == "anchor_only";
         let outcome = self.outcomes.pop_front();
         let delivery = match outcome {
             Some(Outcome::Fails) => json!({"status": "failed", "reason": "fixture"}),

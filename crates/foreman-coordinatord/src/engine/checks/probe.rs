@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
 use url::{Url, form_urlencoded};
 
+use crate::config::ChecksConfig;
 use crate::error::{CoordError, CoordResult};
 use crate::github::GitHubReader;
 use crate::judge::ObservationVerdict;
@@ -33,6 +34,13 @@ pub(super) enum OnPass {
     RecordOnly,
     Notify,
     CommentIssue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OnFail {
+    NotifyOnly,
+    FileIssue,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +104,7 @@ pub(super) struct Spec {
     pub probe: Probe,
     pub judge_mode: JudgeMode,
     pub on_pass: OnPass,
+    pub on_fail: OnFail,
     #[serde(default)]
     ready_when: ReadyWhen,
     #[serde(default)]
@@ -196,6 +205,16 @@ impl Assertion {
 }
 
 impl Spec {
+    /// Whether the founder and this host both let a failure of the check file a Bug.
+    pub fn may_file(&self, config: &ChecksConfig) -> bool {
+        config.allow_issue_filing && self.on_fail == OnFail::FileIssue
+    }
+
+    /// Whether a failure has to be read twice before a Bug is filed.
+    pub fn needs_reread(&self) -> bool {
+        matches!(self.probe, Probe::Telemetry { .. })
+    }
+
     /// Whether the target is a run, whose end has to lie in the window of the check.
     fn observes_run(&self) -> bool {
         matches!(

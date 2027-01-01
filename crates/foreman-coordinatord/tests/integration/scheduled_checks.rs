@@ -4,7 +4,7 @@ use foreman_coordinatord::judge::JudgeError;
 use serde_json::{Value, json};
 
 use crate::daemon::inspected;
-use crate::support::{FOREMAN_APP, HEAD, NOW, Outcome, PR, REPO, World, check, issue};
+use crate::support::{BUG, FOREMAN_APP, HEAD, NOW, Outcome, PR, REPO, World, check, issue};
 
 const ANCHOR: u64 = 2;
 const TARGET: u64 = 7;
@@ -75,7 +75,39 @@ fn judged(check_id: &str, fields: &Value) -> Value {
     schedule(check_id, telemetry(&spec))
 }
 
+fn filing(check_id: &str, fields: &Value) -> Value {
+    let spec = merge(json!({"on_fail": "file_issue"}), fields);
+    schedule(check_id, telemetry(&spec))
+}
+
+fn over_budget() -> Value {
+    sample(&json!({"metrics": {"p95_ms": 90}}))
+}
+
 impl Host {
+    /// A host that may file the Bugs of `records`, and reads telemetry over the budget.
+    fn allowing(records: &[Value]) -> Self {
+        let mut host = Self::with(records);
+        let terms = json!({
+            "allow_issue_filing": true, "filing_area": "web", "filing_priority": "p2",
+        });
+        host.world.checks = merge(host.world.checks.clone(), &terms);
+        host.world.facts().telemetry = over_budget();
+        host
+    }
+
+    /// The issue that the posted result names, as filed and as linked.
+    fn named_issues(&self) -> [Option<u64>; 2] {
+        let facts = self.world.facts();
+        let calls = facts
+            .calls
+            .iter()
+            .filter(|(op, _)| op == "check.record_outcome");
+        let mut posted = calls.filter(|(_, params)| params["delivery"]["mode"] == "anchor_only");
+        let result = &posted.next().unwrap().1["result"];
+        ["filed_issue", "linked_issue"].map(|key| result[key].as_u64())
+    }
+
     fn signed_by(key: CheckSigningKey) -> Self {
         let mut world = World::new();
         world.checks = json!({
@@ -963,7 +995,209 @@ fn the_health_summarizes_the_checks() {
         json!({
             "enabled": true, "anchor_suspended": false, "pending": 1, "completed": 1,
             "cancelled": 0, "last_poll_at": NOW, "last_full_scan_at": NOW,
-            "check_wakes_today": 0, "uncertain_deliveries": 0,
+            "check_wakes_today": 0, "uncertain_deliveries": 0, "filing_uncertain": 0,
         })
     );
+}
+
+const FILED: &str = "foreman check_failed_filed\nissue 90";
+const FAILED: &str = "foreman check_needs_founder\nreason check_failed\nissue 2";
+
+#[test]
+fn a_bug_needs_both_permissions_and_a_second_failed_read() {
+    let file = json!({"on_fail": "file_issue"});
+    let notify = json!({"on_fail": "notify_only"});
+    let judged = json!({"judge_mode": "always"});
+    let over = over_budget();
+    let good = sample(&json!({}));
+    let text = sample(&json!({"metrics": {"p95_ms": "slow"}}));
+    let old = json!({"sampled_at": "2027-01-13T07:59:00Z"});
+    let stale = merge(over.clone(), &old);
+    let filed = &["file_failure", "anchor_only"][..];
+    let untyped = "foreman check_inconclusive\nissue 2";
+    for (case, spec, reread, verdict, message) in [
+        ("both", &file, &over, "failed", FILED),
+        ("host off", &file, &over, "failed", FAILED),
+        ("founder off", &notify, &over, "failed", FAILED),
+        ("cleared", &file, &good, "passed", ""),
+        ("cleared, to be judged", &judged, &good, "", ""),
+        ("another type", &file, &text, "inconclusive", untyped),
+        ("stale", &file, &stale, "", ""),
+        ("unreadable", &file, &Value::Null, "", ""),
+    ] {
+        let allowed = case != "host off";
+        let deliveries = match (verdict, message) {
+            ("", _) => &[],
+            (_, FILED) => filed,
+            _ => &filed[1..],
+        };
+        let mut host = Host::allowing(&[filing("step", spec)]);
+        host.world.checks["allow_issue_filing"] = json!(allowed);
+        let engine = host.world.started();
+        host.poll(&engine);
+        let has_second_read = allowed && spec != &notify;
+        let state = if has_second_read {
+            "pending"
+        } else {
+            "completed"
+        };
+        assert_eq!(host.row(&engine, "step")["state"], state, "{case}");
+        host.world.facts().telemetry = reread.clone();
+        host.poll(&engine);
+        let row = host.row(&engine, "step");
+        assert_eq!(
+            row["verdict"].as_str().unwrap_or(""),
+            verdict,
+            "{case}: {row}"
+        );
+        assert_eq!(host.deliveries(), deliveries, "{case}");
+        assert_eq!(host.messages().join("|"), message, "{case}");
+        assert_eq!(host.world.wakes(), 0, "{case}");
+
+        if verdict.is_empty() {
+            host.world.facts().telemetry = over.clone();
+            host.poll(&engine);
+            assert!(host.deliveries().is_empty(), "{case}");
+            host.poll(&engine);
+            assert_eq!(host.deliveries(), filed, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_telemetry_failure_that_only_a_judge_sees_is_not_filed() {
+    let host = Host::allowing(&[filing("step", &json!({"judge_mode": "always"}))]);
+    host.world
+        .answer(|_| Ok(json!({"verdict": "fail", "reason_code": "regression"})));
+    host.world.facts().telemetry = sample(&json!({}));
+    let engine = host.world.started();
+    host.poll(&engine);
+    assert_eq!(host.row(&engine, "step")["verdict"], "failed");
+    assert_eq!(host.deliveries(), ["anchor_only"]);
+    assert_eq!(host.messages(), [FAILED]);
+}
+
+#[test]
+fn a_bug_is_requested_again_only_after_a_proven_refusal() {
+    let filed = json!({"status": "filed", "issue": BUG});
+    let linked = json!({"status": "linked", "issue": BUG});
+    let failed = json!({"status": "failed", "reason": "fixture"});
+    let absent = json!({"status": "uncertain", "reason": "fixture"});
+    let lost = Value::Null;
+    let refused = "foreman check_needs_founder\nreason check_filing_refused\nissue 2";
+    let uncertain = "foreman check_needs_founder\nreason check_filing_uncertain\nissue 2";
+    let reported = "foreman check_needs_founder\nreason check_failed\nissue 90";
+    let held = "filing_uncertain";
+    let (own, other, none) = ([Some(BUG), None], [None, Some(BUG)], [None, None]);
+    for (answers, requests, searches, state, named, messages) in [
+        (vec![&linked], 1, 0, "linked", other, &[reported][..]),
+        (vec![&failed, &filed], 2, 0, "filed", own, &[refused, FILED]),
+        (vec![&failed; 3], 3, 0, "failed", none, &[refused]),
+        (vec![&lost, &filed], 1, 1, "filed", own, &[FILED]),
+        (vec![&absent, &filed], 1, 1, "filed", own, &[FILED]),
+        (vec![&lost, &absent], 1, 1, held, none, &[uncertain]),
+        (vec![&lost, &failed, &filed], 1, 2, "filed", own, &[FILED]),
+        (vec![&lost; 4], 1, 3, held, none, &[uncertain]),
+    ] {
+        let host = Host::allowing(&[filing("step", &json!({}))]);
+        host.world.facts().filings = answers.iter().copied().cloned().collect();
+        let engine = host.world.started();
+        host.poll(&engine);
+        for _ in 0..6 {
+            host.poll(&engine);
+            host.world.clock.advance(RETRY);
+        }
+        let sent = host.deliveries();
+        let count = |mode: &str| sent.iter().filter(|sent| *sent == mode).count();
+        let counts = (count("file_failure"), count("reconcile_failure"));
+        assert_eq!(counts, (requests, searches), "{answers:?}");
+        assert_eq!(count("anchor_only"), 1, "{answers:?}");
+        assert_eq!(sent.last().unwrap(), "anchor_only", "{answers:?}");
+        assert_eq!(host.named_issues(), named, "{answers:?}");
+        assert_eq!(host.messages(), messages, "{answers:?}");
+        let row = host.row(&engine, "step");
+        assert_eq!(row["filing"], state, "{answers:?}");
+        assert_eq!(
+            [row["filed_issue"].as_u64(), row["linked_issue"].as_u64()],
+            named
+        );
+        let health = json!(host.world.rt.block_on(engine.health()).unwrap());
+        let held = u32::from(state == held);
+        assert_eq!(health["checks"]["filing_uncertain"], held, "{answers:?}");
+        assert_eq!(
+            health["checks"]["uncertain_deliveries"], held,
+            "{answers:?}"
+        );
+    }
+}
+
+#[test]
+fn a_filing_that_a_crash_interrupted_is_only_looked_for() {
+    let host = Host::allowing(&[filing("step", &json!({}))]);
+    let engine = host.world.started();
+    host.poll(&engine);
+    host.poll(&engine);
+    host.world.rt.block_on(engine.state().shutdown()).unwrap();
+    drop(engine);
+    let database = host.world.dir.path().join("coordinatord.db");
+    let store = rusqlite::Connection::open(database).unwrap();
+    store
+        .execute_batch(
+            "UPDATE check_filing_intents SET state = 'sending', issue = NULL;
+             UPDATE scheduled_checks SET anchor_delivery_state = 'pending',
+                 anchor_comment_id = NULL;",
+        )
+        .unwrap();
+    drop(store);
+    {
+        let mut facts = host.world.facts();
+        facts.calls.clear();
+        facts.comments.get_mut(&ANCHOR).unwrap().truncate(1);
+        facts.filings = [json!({"status": "filed", "issue": BUG})].into();
+    }
+    let engine = host.world.started();
+    host.poll(&engine);
+    assert_eq!(host.deliveries(), ["reconcile_failure", "anchor_only"]);
+    assert_eq!(host.row(&engine, "step")["filed_issue"], BUG);
+}
+
+#[test]
+fn a_refused_bug_is_dropped_once_the_check_or_its_authority_is_withdrawn() {
+    for withdrawn in ["check", "permission", "key"] {
+        let mut host = Host::allowing(&[filing("step", &json!({}))]);
+        host.world.facts().filings = [json!({"status": "failed", "reason": "fixture"})].into();
+        let engine = host.world.started();
+        host.poll(&engine);
+        host.poll(&engine);
+        match withdrawn {
+            "check" => {
+                host.post(&cancel("step"), LATER);
+            }
+            "key" => host.world.checks["founder_public_key"] = json!(new_key().public_key()),
+            _ => host.world.checks["allow_issue_filing"] = json!(false),
+        }
+        let engine = host.world.restart(engine);
+        host.world.clock.advance(RETRY);
+        host.poll(&engine);
+        let is_released = withdrawn == "permission";
+        let expected = &["file_failure", "anchor_only"][..1 + usize::from(is_released)];
+        assert_eq!(host.deliveries(), expected, "{withdrawn}");
+        let has_failed = host.messages().contains(&FAILED.to_owned());
+        assert_eq!(has_failed, is_released, "{withdrawn}");
+    }
+}
+
+#[test]
+fn a_host_that_only_read_the_result_still_finds_the_check_by_its_bug() {
+    let first = Host::allowing(&[filing("step", &json!({}))]);
+    let engine = first.world.started();
+    first.poll(&engine);
+    first.poll(&engine);
+    let comments = first.world.facts().comments.clone();
+    let second = Host::signed_by(first.key);
+    second.world.facts().comments = comments;
+    let engine = second.world.started();
+    second.poll(&engine);
+    let report = second.world.rt.block_on(engine.inspect(Some(BUG))).unwrap();
+    assert_eq!(report["checks"]["scheduled"][0]["filed_issue"], BUG);
 }

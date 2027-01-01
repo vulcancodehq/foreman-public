@@ -1260,6 +1260,13 @@ The first schedule of a `check_id` is final, and so is its first cancellation or
 
 The founder socket also serves `check.record_outcome` for the coordinator host. It verifies the signed schedule again, posts the `foreman-check-result:v1` comment, and links it from `target_issue` when the signed `on_pass` is `comment_issue` and the verdict is `passed`. `anchor` and `target` report their deliveries separately. To retry only the link, send `delivery: {"mode": "target_only", "anchor_comment_id": <ID>}`.
 
+Two more modes serve a `failed` verdict whose signed schedule says `on_fail: file_issue`. Neither posts a comment, and both report in `filing`:
+
+- `file_failure` files one Bug, or returns the issue that already reports the failure. It needs `filing: {"area", "priority", "milestone"?, "case_title_prefix"?}`.
+- `reconcile_failure` only searches open and closed issues for the Bug of an earlier request.
+
+`filing.status` is `filed` or `linked` with the `issue`, `failed` if nothing was written, `uncertain` if a Bug may exist that was not found, or `skipped`.
+
 #### foreman measure
 
 ```sh

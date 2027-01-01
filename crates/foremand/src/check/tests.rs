@@ -180,6 +180,7 @@ impl Fixture {
             signed_schedule_marker: marker.into(),
             result,
             delivery,
+            filing: None,
             dry_run: false,
         };
         let recorded = handle_check_record_outcome(&self.core, params).await?;

@@ -5,27 +5,31 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use foreman_contract::ForemanConfig;
-use foreman_contract::body::has_observations_issue_marker;
+use foreman_contract::body::{
+    check_dedup_marker, check_failure_key_marker, has_marker_line, has_observations_issue_marker,
+};
 use foreman_contract::check::{
     CheckError, CheckHistory, CheckPublicKey, CheckRecord, CheckSchedule, VerifiedCheck,
     fold_check_history, render_result_marker, verify_check_marker, verify_check_result,
 };
 use foreman_contract::schema::validate_check_target_issue;
+use foreman_contract::vocab::{area_label, vocabulary};
 use foreman_git::RepoSlug;
 use foreman_github::GitHubError;
 use foreman_protocol::{
-    CheckDelivery, CheckDeliveryTarget, CheckDetail, CheckListParams, CheckListResult,
-    CheckPublishParams, CheckPublishResult, CheckRecordOutcomeParams, CheckRecordOutcomeResult,
-    CheckShowParams, CheckShowResult, CheckState, CheckVerdict, RpcError,
+    CheckDelivery, CheckDeliveryTarget, CheckDetail, CheckFilingOptions, CheckIssueDelivery,
+    CheckListParams, CheckListResult, CheckPublishParams, CheckPublishResult,
+    CheckRecordOutcomeParams, CheckRecordOutcomeResult, CheckShowParams, CheckShowResult,
+    CheckState, CheckVerdict, RpcError,
 };
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::core::{DaemonCore, WeakLockMap};
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{GitHubGateway, IssueThread};
+use crate::github_gateway::{GitHubGateway, IssueLookup, IssueThread};
 use crate::rpc_dispatch::call;
-use crate::tracker_ops::{load_repo, norm_repo, parse_repo_cfg};
+use crate::tracker_ops::{ManagedBug, load_repo, norm_repo, open_milestone, parse_repo_cfg};
 
 static LEDGER_WRITES: LazyLock<WeakLockMap<(PathBuf, String)>> =
     LazyLock::new(|| WeakLockMap::new(128));
@@ -107,6 +111,11 @@ impl Ledger {
             ))),
             Ok(_) => None,
         }
+    }
+
+    /// Whether the issue is the control issue or the anchor, which never report a failure.
+    fn is_permanent(&self, issue: u64) -> bool {
+        issue == self.issue || self.config.control_issue == Some(issue)
     }
 
     fn result_url(&self, comment_id: u64) -> String {
@@ -400,6 +409,215 @@ async fn anchor_write_refusal(
     })
 }
 
+fn unfiled(reason: impl Into<String>) -> CheckIssueDelivery {
+    CheckIssueDelivery::Failed {
+        reason: reason.into(),
+    }
+}
+
+/// The issue that was filed for the check, whether it is still open or not.
+async fn find_filed(
+    ledger: &Ledger,
+    github: &GitHubGateway<'_>,
+    check_id: &str,
+) -> ForemandResult<IssueLookup> {
+    let marker = check_dedup_marker(check_id);
+    let phrase = format!("foreman-check-dedup:{check_id}");
+    let searches = [format!(
+        "repo:{} is:issue in:body \"{phrase}\"",
+        ledger.repo
+    )];
+    let matches = github.find_issue(&searches, |issue| {
+        !ledger.is_permanent(issue.number) && has_marker_line(&issue.body, &marker)
+    });
+    matches.await
+}
+
+/// An open Bug that already reports the failure `key`.
+async fn find_reported(
+    ledger: &Ledger,
+    github: &GitHubGateway<'_>,
+    key: &str,
+    title_prefix: Option<&str>,
+) -> ForemandResult<IssueLookup> {
+    let marker = check_failure_key_marker(key);
+    let title = title_prefix.map(|prefix| format!("{prefix}{key}"));
+    let open = format!("repo:{} is:issue is:open", ledger.repo);
+    let mut searches = vec![format!(
+        "{open} in:body \"foreman-check-failure-key:{key}\""
+    )];
+    let phrase = title.as_ref().map(|title| title.replace('"', " "));
+    searches.extend(phrase.map(|phrase| format!("{open} in:title \"{phrase}\"")));
+    let matches = github.find_issue(&searches, |issue| {
+        issue.is_open_bug()
+            && !ledger.is_permanent(issue.number)
+            && (title.as_ref() == Some(&issue.title) || has_marker_line(&issue.body, &marker))
+    });
+    matches.await
+}
+
+fn failure_text(ledger: &Ledger, schedule: &CheckSchedule, result: &Value) -> (String, String) {
+    let (id, anchor, observed) = (&schedule.check_id, ledger.issue, &result["observed"]);
+    let mut markers = check_dedup_marker(id);
+    if let Some(key) = schedule.spec["failure_key"].as_str() {
+        markers = format!("{markers}\n{}", check_failure_key_marker(key));
+    }
+    let body = format!(
+        "{markers}\n\n## Goal\n\nFix the failure that the observation check `{id}` found.\n\n\
+         ## Done when\n\n- [ ] The conditions of the check `{id}` hold again.\n\n\
+         ## Out of scope\n\n- Changes to the signed check.\n\n\
+         ## Choices made\n\n- Filed under the founder-signed `on_fail: file_issue` of the check, \
+         whose schedule is on #{anchor}.\n- Observed: `{observed}`\n"
+    );
+    (format!("Observation check failed: {id}"), body)
+}
+
+/// The Bug for the failure. Labels and milestone come from the target issue where it has usable ones.
+async fn failure_bug(
+    ledger: &Ledger,
+    github: &GitHubGateway<'_>,
+    schedule: &CheckSchedule,
+    (options, result): (&CheckFilingOptions, &Value),
+) -> ForemandResult<ManagedBug> {
+    let (inherited, milestone) = match schedule.target_issue {
+        Some(target) => {
+            let target = github.live_issue(target).await?;
+            (target.labels, target.milestone)
+        }
+        None => (Vec::new(), None),
+    };
+    let areas = &ledger.config.areas;
+    let vocab = vocabulary(areas);
+    let usable = |family: &str| {
+        let labels = inherited.iter();
+        let usable = labels.filter(|label| label.starts_with(family) && vocab.contains(label));
+        usable.cloned().collect::<Vec<_>>()
+    };
+    let mut labels = usable("area: ");
+    if labels.is_empty() {
+        labels.push(area_label(&options.area));
+    }
+    let priority = usable("priority: ").into_iter().next();
+    labels.push(priority.unwrap_or_else(|| format!("priority: {}", options.priority)));
+    labels.push("spec: draft".to_owned());
+
+    let inherited = open_milestone(github, milestone.as_deref()).await?;
+    let milestone = match milestone.zip(inherited.ok().flatten()) {
+        Some(inherited) => Some(inherited),
+        None => {
+            let number = open_milestone(github, options.milestone.as_deref()).await?;
+            let number = number.map_err(ForemandError::InvalidParams)?;
+            options.milestone.clone().zip(number)
+        }
+    };
+    ManagedBug::new(
+        areas,
+        failure_text(ledger, schedule, result),
+        labels,
+        milestone,
+    )
+}
+
+/// Files the Bug of a failed check, unless an issue for the check or its failure exists.
+async fn file_failure(
+    core: &DaemonCore,
+    (ledger, github): (&Ledger, &GitHubGateway<'_>),
+    (verified, schedule): (&VerifiedCheck, &CheckSchedule),
+    p: &CheckRecordOutcomeParams,
+) -> ForemandResult<CheckIssueDelivery> {
+    let options = p.filing.as_ref().ok_or_else(|| {
+        ForemandError::InvalidParams("file_failure needs the filing options".to_owned())
+    })?;
+    match anchor_write_refusal(ledger, github, verified, p).await? {
+        Some(CheckDelivery::Failed { reason, .. }) => return Ok(unfiled(reason)),
+        Some(_) => return Ok(unfiled("the anchor takes no result")),
+        None => {}
+    }
+    let truncated = || Ok(unfiled("too many issues match the search for duplicates"));
+    match find_filed(ledger, github, &schedule.check_id).await? {
+        IssueLookup::Found(issue) => return Ok(CheckIssueDelivery::Filed { issue }),
+        IssueLookup::Truncated => return truncated(),
+        IssueLookup::Absent => {}
+    }
+    if let Some(key) = schedule.spec["failure_key"].as_str() {
+        let prefix = options.case_title_prefix.as_deref();
+        match find_reported(ledger, github, key, prefix).await? {
+            IssueLookup::Found(issue) => return Ok(CheckIssueDelivery::Linked { issue }),
+            IssueLookup::Truncated => return truncated(),
+            IssueLookup::Absent => {}
+        }
+    }
+    let bug = failure_bug(ledger, github, schedule, (options, &p.result)).await?;
+    if p.dry_run {
+        return Ok(CheckIssueDelivery::Skipped {
+            reason: "dry_run".to_owned(),
+        });
+    }
+    Ok(match bug.post(core, github, ledger.repo.as_str()).await {
+        Ok(issue) => CheckIssueDelivery::Filed { issue },
+        Err(error) if nothing_written(&error) => unfiled(error.to_string()),
+        Err(error) => CheckIssueDelivery::Uncertain {
+            reason: error.to_string(),
+        },
+    })
+}
+
+async fn reconcile_failure(
+    ledger: &Ledger,
+    github: &GitHubGateway<'_>,
+    check_id: &str,
+) -> ForemandResult<CheckIssueDelivery> {
+    let reason = match find_filed(ledger, github, check_id).await? {
+        IssueLookup::Found(issue) => return Ok(CheckIssueDelivery::Filed { issue }),
+        IssueLookup::Absent => "no issue carries the marker of the check",
+        IssueLookup::Truncated => "too many issues match the search for the marker",
+    };
+    Ok(CheckIssueDelivery::Uncertain {
+        reason: reason.to_owned(),
+    })
+}
+
+/// Serves the delivery modes that concern a Bug, or returns `None` for the others.
+async fn deliver_filing(
+    core: &DaemonCore,
+    at: (&Ledger, &GitHubGateway<'_>),
+    (verified, schedule, verdict): (&VerifiedCheck, &CheckSchedule, CheckVerdict),
+    p: &CheckRecordOutcomeParams,
+) -> ForemandResult<Option<CheckIssueDelivery>> {
+    let files = p.delivery == CheckDeliveryTarget::FileFailure;
+    if !files && p.delivery != CheckDeliveryTarget::ReconcileFailure {
+        return Ok(None);
+    }
+    if schedule.spec["on_fail"] != "file_issue" {
+        let reason = "the signed schedule does not allow an issue";
+        return Err(ForemandError::Forbidden(reason.to_owned()));
+    }
+    if verdict != CheckVerdict::Failed {
+        let reason = "only a failed check files an issue";
+        return Err(ForemandError::InvalidParams(reason.to_owned()));
+    }
+    let filing = if files {
+        file_failure(core, at, (verified, schedule), p).await
+    } else {
+        reconcile_failure(at.0, at.1, &schedule.check_id).await
+    };
+    match filing {
+        Err(error @ ForemandError::InvalidParams(_)) => Err(error),
+        Err(error) => Ok(Some(unfiled(format!("could not read GitHub: {error}")))),
+        Ok(filing) => Ok(Some(filing)),
+    }
+}
+
+fn result_line(check_id: &str, verdict: CheckVerdict, result: &Value) -> String {
+    let named = ["filed_issue", "linked_issue"].map(|key| result[key].as_u64());
+    let issue = match named {
+        [Some(issue), _] => format!(" Filed #{issue}."),
+        [None, Some(issue)] => format!(" Already reported in #{issue}."),
+        [None, None] => String::new(),
+    };
+    format!("Foreman check `{check_id}`: {verdict}.{issue}")
+}
+
 pub async fn handle_check_record_outcome(
     core: &DaemonCore,
     p: CheckRecordOutcomeParams,
@@ -418,6 +636,21 @@ pub async fn handle_check_record_outcome(
     let github = GitHubGateway::for_repo(core, ledger.repo.as_str())?;
     let _guard = ledger.lock(core).await;
 
+    let check = (&verified, schedule, verdict);
+    let outcome = |anchor, target, filing| CheckRecordOutcomeResult {
+        repo: ledger.repo.to_string(),
+        issue: ledger.issue,
+        check_id: schedule.check_id.clone(),
+        anchor,
+        target,
+        filing,
+        dry_run: p.dry_run,
+    };
+    if let Some(filing) = deliver_filing(core, (&ledger, &github), check, &p).await? {
+        let skip = skipped("not_requested");
+        return Ok(outcome(skip.clone(), skip, filing));
+    }
+
     let anchor_refusal = anchor_write_refusal(&ledger, &github, &verified, &p).await?;
     let target = match summary_target(schedule, verdict, p.delivery) {
         Err(reason) => Err(skipped(reason)),
@@ -428,7 +661,7 @@ pub async fn handle_check_record_outcome(
         Some(refusal) => refusal,
         None if p.dry_run => skipped("dry_run"),
         None => {
-            let line = format!("Foreman check `{}`: {verdict}.", schedule.check_id);
+            let line = result_line(&schedule.check_id, verdict, &p.result);
             post(&github, ledger.issue, &format!("{marker}\n\n{line}")).await
         }
     };
@@ -449,14 +682,7 @@ pub async fn handle_check_record_outcome(
             None => skipped("dry_run"),
         },
     };
-    Ok(CheckRecordOutcomeResult {
-        repo: ledger.repo.to_string(),
-        issue: ledger.issue,
-        check_id: schedule.check_id.clone(),
-        anchor,
-        target,
-        dry_run: p.dry_run,
-    })
+    Ok(outcome(anchor, target, CheckIssueDelivery::default()))
 }
 
 #[cfg(test)]

@@ -21,9 +21,11 @@ use super::{
 };
 
 const ISSUE_ID_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id } } }";
-const OPEN_MILESTONES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { milestones(states: [OPEN], first: 100) { nodes { number title } } } }";
+const OPEN_MILESTONES_QUERY: &str = "query($owner: String!, $repo: String!, $title: String!) { repository(owner: $owner, name: $repo) { milestones(query: $title, states: [OPEN], first: 100) { nodes { number title } } } }";
 const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id number repository { nameWithOwner } state stateReason updatedAt title body issueType { name } milestone { title } labels(first: 100) { pageInfo { hasNextPage } nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason } } } } }";
-const RECENT_ISSUES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { issues(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number state body } } } }";
+const RECENT_ISSUES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { issues(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number state title body issueType { name } } } } }";
+const SEARCH_ISSUES_QUERY: &str = "query($search: String!, $after: String) { search(type: ISSUE, first: 100, after: $after, query: $search) { nodes { ... on Issue { number state title body issueType { name } } } pageInfo { hasNextPage endCursor } } }";
+const MAX_SEARCH_PAGES: usize = 3;
 const CLOSURE_FIELDS: &str = "number state stateReason title body issueType { name } milestone { title state } parent { number repository { nameWithOwner } } labels(first: 100) { totalCount nodes { name } pageInfo { hasNextPage } }";
 const CLOSURE_MILESTONE_QUERY: &str = "query($owner: String!, $repo: String!, $title: String!) { repository(owner: $owner, name: $repo) { milestones(query: $title, states: [OPEN, CLOSED], first: 100) { nodes { number title } } } }";
 const ADD_BLOCKED_BY: &str = "mutation($issueId: ID!, $blockingIssueId: ID!) { addBlockedBy(input: { issueId: $issueId, blockingIssueId: $blockingIssueId }) { issue { id } } }";
@@ -39,6 +41,7 @@ fn issue_graphql_documents_have_balanced_delimiters() {
         OPEN_MILESTONES_QUERY,
         LIVE_ISSUE_QUERY,
         RECENT_ISSUES_QUERY,
+        SEARCH_ISSUES_QUERY,
         CLOSURE_MILESTONE_QUERY,
         ADD_BLOCKED_BY,
         REMOVE_BLOCKED_BY,
@@ -183,6 +186,39 @@ struct IssueNode {
     state_reason: Option<String>,
     #[serde(deserialize_with = "default_if_invalid")]
     body: String,
+}
+
+/// An issue that may carry a searched marker or title. Every field must be readable.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IssueCandidate {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    state: IssueState,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    issue_type: Option<Name>,
+}
+
+impl IssueCandidate {
+    pub(crate) fn is_open_bug(&self) -> bool {
+        let kind = self.issue_type.as_ref();
+        self.state == IssueState::Open && kind.is_some_and(|kind| kind.name == "Bug")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchPage {
+    nodes: Vec<IssueCandidate>,
+    page_info: ClosurePageInfo,
+}
+
+pub(crate) enum IssueLookup {
+    Found(u64),
+    Absent,
+    /// More issues match the search than one lookup reads.
+    Truncated,
 }
 
 #[derive(Deserialize)]
@@ -758,8 +794,48 @@ impl GitHubGateway<'_> {
             .collect())
     }
 
+    /// Looks for an issue among the recently updated ones, which a search may not list yet, and then
+    /// in a few pages of each search.
+    pub(crate) async fn find_issue(
+        &self,
+        searches: &[String],
+        matches: impl Fn(&IssueCandidate) -> bool,
+    ) -> ForemandResult<IssueLookup> {
+        let op = "issue search";
+        let found = |issues: &[IssueCandidate]| {
+            let issue = issues.iter().find(|issue| matches(issue));
+            issue.map(|issue| IssueLookup::Found(issue.number))
+        };
+        let data = self.repo_query(RECENT_ISSUES_QUERY, json!({})).await?;
+        let recent: Vec<IssueCandidate> = response_at(&data, "/repository/issues/nodes")
+            .ok_or_else(|| incomplete_reply(op, "unreadable recent issues"))?;
+        if let Some(found) = found(&recent) {
+            return Ok(found);
+        }
+        'searches: for search in searches {
+            let mut after = Value::Null;
+            for _ in 0..MAX_SEARCH_PAGES {
+                let variables = json!({ "search": search, "after": after });
+                let data = self.repo_query(SEARCH_ISSUES_QUERY, variables).await?;
+                let page: SearchPage = response_at(&data, "/search")
+                    .ok_or_else(|| incomplete_reply(op, "an unreadable page"))?;
+                if let Some(found) = found(&page.nodes) {
+                    return Ok(found);
+                }
+                if !page.page_info.has_next_page {
+                    continue 'searches;
+                }
+                after = json!(page.page_info.end_cursor);
+            }
+            return Ok(IssueLookup::Truncated);
+        }
+        Ok(IssueLookup::Absent)
+    }
+
     pub(crate) async fn milestone_number(&self, title: &str) -> ForemandResult<Option<u64>> {
-        let data = self.repo_query(OPEN_MILESTONES_QUERY, json!({})).await?;
+        let data = self
+            .repo_query(OPEN_MILESTONES_QUERY, json!({ "title": title }))
+            .await?;
         let nodes =
             response_at::<Vec<Value>>(&data, "/repository/milestones/nodes").unwrap_or_default();
         Ok(decode_items::<Milestone>(&nodes)

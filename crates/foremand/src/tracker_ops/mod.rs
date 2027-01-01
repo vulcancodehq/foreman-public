@@ -32,6 +32,7 @@ use crate::tracker_body::{added_amendments, amendment_notices, amendment_refusal
 
 use close::{handle_issue_close, handle_issue_reclassify};
 use create::handle_issue_create;
+pub(crate) use create::{ManagedBug, open_milestone};
 use decide_append::{handle_issue_append, handle_issue_migrate};
 use edit::handle_issue_edit;
 

@@ -43,7 +43,10 @@ pub struct CheckHealth {
     pub last_poll_at: Option<i64>,
     pub last_full_scan_at: Option<i64>,
     pub check_wakes_today: u32,
+    /// Checks with a comment or a Bug that may or may not exist.
     pub uncertain_deliveries: u32,
+    /// Checks whose Bug the founder has to look for.
+    pub filing_uncertain: u32,
 }
 
 pub fn write_health(path: &Path, report: &HealthReport) -> CoordResult<()> {

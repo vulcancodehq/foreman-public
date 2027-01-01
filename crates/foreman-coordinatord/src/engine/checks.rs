@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use foreman_contract::check::{render_result_marker, verify_check_result};
 use foreman_protocol::{
-    CheckDelivery, CheckDeliveryTarget, CheckRecordOutcomeParams, CheckVerdict,
+    CheckDelivery, CheckDeliveryTarget, CheckIssueDelivery, CheckRecordOutcomeParams, CheckVerdict,
 };
 use serde_json::{Value, json};
 
@@ -22,8 +22,8 @@ use crate::judge::{JudgeError, JudgeProfile, JudgeRole, parse_observation};
 use crate::notify::{Alert, AlertReason, AlertStatus};
 use crate::scope::CheckAuthority;
 use crate::state::{
-    CheckLedger, Delivered, DeliveryState, Destination, DueCheck, DueDelivery, Reservation,
-    Settlement, Suspension,
+    CheckLedger, Delivered, DeliveryState, Destination, DueCheck, DueDelivery, DueFiling,
+    FilingEnd, FilingState, PendingNote, Reservation, Settlement, Suspension,
 };
 
 /// Most checks that one run evaluates, so that lanes do not wait for long.
@@ -77,6 +77,8 @@ struct Run {
 
 enum Step {
     Wait(String, Option<Alert>),
+    /// The telemetry failed the check. Only a second read on the next run makes that final.
+    Reread,
     Settle(CheckVerdict, Option<Sample>),
 }
 
@@ -125,6 +127,7 @@ impl DueDelivery {
             signed_schedule_marker: self.marker.clone(),
             result: self.result.clone(),
             delivery,
+            filing: None,
             dry_run: false,
         })
     }
@@ -167,6 +170,65 @@ impl DueDelivery {
             comment_id,
             error,
             alert: alert.map(|alert| alert.issue(issue)),
+        }
+    }
+}
+
+impl DueFiling {
+    fn ended(&self, filing: CheckIssueDelivery, anchor: u64) -> FilingEnd {
+        let is_lookup = self.state == FilingState::Uncertain;
+        let (state, issue, error) = match filing {
+            CheckIssueDelivery::Filed { issue } => (FilingState::Filed, Some(issue), None),
+            CheckIssueDelivery::Linked { issue } => (FilingState::Linked, Some(issue), None),
+            CheckIssueDelivery::Uncertain { reason } if is_lookup => {
+                (FilingState::FilingUncertain, None, Some(reason))
+            }
+            CheckIssueDelivery::Uncertain { reason } => {
+                (FilingState::Uncertain, None, Some(reason))
+            }
+            CheckIssueDelivery::Failed { reason } | CheckIssueDelivery::Skipped { reason } => {
+                let state = match (is_lookup, self.is_last_attempt) {
+                    (true, true) => FilingState::FilingUncertain,
+                    (true, false) => FilingState::Uncertain,
+                    (false, _) => FilingState::Failed,
+                };
+                (state, None, Some(reason))
+            }
+        };
+        self.end(state, issue, error, anchor)
+    }
+
+    /// Every end of a filing reaches the founder once.
+    fn end(
+        &self,
+        state: FilingState,
+        issue: Option<u64>,
+        error: Option<String>,
+        anchor: u64,
+    ) -> FilingEnd {
+        let needs_founder = |occurrence: &str, reason| {
+            let status = AlertStatus::CheckNeedsFounder;
+            Some(Alert::check(status, &self.check_id, occurrence).reason(reason))
+        };
+        let alert = match state {
+            FilingState::Filed => {
+                let status = AlertStatus::CheckFailedFiled;
+                Some(Alert::check(status, &self.check_id, "filed"))
+            }
+            FilingState::Linked | FilingState::Skipped => {
+                needs_founder("verdict", AlertReason::CheckFailed)
+            }
+            FilingState::Failed => needs_founder("filing-refused", AlertReason::CheckFilingRefused),
+            FilingState::FilingUncertain => {
+                needs_founder("filing-uncertain", AlertReason::CheckFilingUncertain)
+            }
+            FilingState::Pending | FilingState::Sending | FilingState::Uncertain => None,
+        };
+        FilingEnd {
+            state,
+            issue,
+            error,
+            alert: alert.map(|alert| alert.issue(issue.unwrap_or(anchor))),
         }
     }
 }
@@ -221,6 +283,7 @@ impl Engine {
             return self.suspend_checks(Some(authority.anchor), fault).await;
         }
         self.evaluate_checks(pass, config, &authority).await?;
+        Box::pin(self.file_failures(config, &authority)).await?;
         Box::pin(self.deliver_checks(&authority, tick)).await
     }
 
@@ -305,25 +368,39 @@ impl Engine {
                 let alert = Alert::check(status, &check.check_id, "unverified")
                     .reason(AlertReason::CheckUnverified)
                     .issue(authority.anchor);
-                self.state
-                    .keep_check_pending(key, &refusal, Some(alert), now)
-                    .await?;
+                let note = PendingNote {
+                    reason: refusal,
+                    alert: Some(alert),
+                    awaits_reread: false,
+                };
+                self.state.keep_check_pending(key, note, now).await?;
                 continue;
             }
             let spec: Spec = serde_json::from_value(check.spec.clone())
                 .map_err(|error| CoordError::answer("the check store", error))?;
             let evaluated = self.evaluate((pass, config, authority), &check, &spec, &mut run);
-            match Box::pin(evaluated).await? {
-                Step::Wait(reason, alert) => {
-                    self.state
-                        .keep_check_pending(key, &reason, alert, self.now())
-                        .await?;
-                }
+            let note = match Box::pin(evaluated).await? {
+                Step::Wait(reason, alert) => PendingNote {
+                    reason,
+                    alert,
+                    awaits_reread: false,
+                },
+                Step::Reread => PendingNote {
+                    reason: "a second read has to confirm the failure".to_owned(),
+                    alert: None,
+                    awaits_reread: true,
+                },
                 Step::Settle(verdict, sample) => {
-                    self.settle_check(authority, (&check, &spec), verdict, sample)
+                    let files_issue = verdict == CheckVerdict::Failed
+                        && spec.may_file(config)
+                        && (check.is_reread || !spec.needs_reread());
+                    let settled = (verdict, files_issue);
+                    self.settle_check(authority, (&check, &spec), settled, sample)
                         .await?;
+                    continue;
                 }
-            }
+            };
+            self.state.keep_check_pending(key, note, self.now()).await?;
         }
         Ok(())
     }
@@ -363,8 +440,17 @@ impl Engine {
             Some(Assessment::Settled(verdict)) => verdict,
             None => CheckVerdict::Passed,
         };
+        let rereads = spec.may_file(config) && spec.needs_reread();
+        if rereads && verdict == CheckVerdict::Failed && !check.is_reread {
+            return Ok(Step::Reread);
+        }
+        let is_judged = spec.judge_mode == JudgeMode::Always;
+        if rereads && verdict == CheckVerdict::Passed && check.is_reread && is_judged {
+            let reason = "the second read passed, so a judge sees the next one";
+            return Ok(Step::Wait(reason.to_owned(), None));
+        }
         // A judge cannot change any other verdict, so it is not asked for one.
-        if spec.judge_mode == JudgeMode::Never || verdict != CheckVerdict::Passed {
+        if !is_judged || verdict != CheckVerdict::Passed {
             return Ok(Step::Settle(verdict, sample));
         }
         let asked = self.ask_observer((pass, config, authority), check, sample, run);
@@ -460,7 +546,7 @@ impl Engine {
         &self,
         authority: &CheckAuthority<'_>,
         (check, spec): (&DueCheck, &Spec),
-        verdict: CheckVerdict,
+        (verdict, files_issue): (CheckVerdict, bool),
         sample: Option<Sample>,
     ) -> CoordResult<()> {
         let now = self.now();
@@ -481,15 +567,89 @@ impl Engine {
             .map_err(|error| CoordError::answer("the check result", error))?;
         let issue = check.target_issue.unwrap_or(authority.anchor);
         let commit = sample.and_then(|sample| sample.deployed_sha);
-        let alert = verdict_alert(check, spec, verdict);
+        let alert = verdict_alert(check, spec, verdict).filter(|_| !files_issue);
         let settlement = Settlement {
             check_id: check.check_id.clone(),
             verdict,
             result,
+            files_issue,
             alert: alert.map(|alert| alert.issue(issue).commit(commit)),
         };
         let settled = self.state.settle_check(&self.config.repo, settlement, now);
         Ok(settled.await?)
+    }
+
+    /// Files the Bugs that are due, and looks for those that an earlier request may have created.
+    async fn file_failures(
+        &self,
+        config: &ChecksConfig,
+        authority: &CheckAuthority<'_>,
+    ) -> CoordResult<()> {
+        let (repo, anchor) = (&self.config.repo, authority.anchor);
+        for due in self.state.due_filings(repo, anchor, self.now()).await? {
+            let filed = self.file_failure(config, &due, authority);
+            Box::pin(self.admit_action(Start::Continuation, filed)).await?;
+        }
+        Ok(())
+    }
+
+    async fn file_failure(
+        &self,
+        config: &ChecksConfig,
+        due: &DueFiling,
+        authority: &CheckAuthority<'_>,
+    ) -> CoordResult<()> {
+        let anchor = authority.anchor;
+        let key = (self.config.repo.as_str(), due.check_id.as_str());
+        let finish = |from, end| self.state.finish_check_filing(key, from, end, self.now());
+        if due.state == FilingState::Uncertain {
+            let filing = self.request_filing(due, config).await;
+            return Ok(finish(due.state, due.ended(filing, anchor)).await?);
+        }
+        if !config.allow_issue_filing {
+            let reason = "checks.allow_issue_filing was turned off".to_owned();
+            return Ok(finish(
+                due.state,
+                due.end(FilingState::Skipped, None, Some(reason), anchor),
+            )
+            .await?);
+        }
+        if let Err(reason) = authority.admit(&due.marker) {
+            let refused = CheckIssueDelivery::Failed { reason };
+            return Ok(finish(due.state, due.ended(refused, anchor)).await?);
+        }
+        if !self.state.begin_check_filing(key, self.now()).await? {
+            return Ok(());
+        }
+        let filing = self.request_filing(due, config).await;
+        Ok(finish(FilingState::Sending, due.ended(filing, anchor)).await?)
+    }
+
+    async fn request_filing(&self, due: &DueFiling, config: &ChecksConfig) -> CheckIssueDelivery {
+        let is_lookup = due.state == FilingState::Uncertain;
+        let (delivery, filing) = if is_lookup {
+            (CheckDeliveryTarget::ReconcileFailure, None)
+        } else {
+            let options = config.filing_options(self.goal.case_title_prefix());
+            (CheckDeliveryTarget::FileFailure, options)
+        };
+        let params = CheckRecordOutcomeParams {
+            repo: self.config.repo.clone(),
+            signed_schedule_marker: due.marker.clone(),
+            result: due.result.clone(),
+            delivery,
+            filing,
+            dry_run: false,
+        };
+        match self.services.check_record_outcome(params).await {
+            Ok(outcome) => outcome.filing,
+            Err(error) if is_lookup || error.is_non_start() => CheckIssueDelivery::Failed {
+                reason: error.to_string(),
+            },
+            Err(error) => CheckIssueDelivery::Uncertain {
+                reason: error.to_string(),
+            },
+        }
     }
 
     async fn deliver_checks(

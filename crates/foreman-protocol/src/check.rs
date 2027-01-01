@@ -123,6 +123,25 @@ pub enum CheckDeliveryTarget {
     TargetOnly {
         anchor_comment_id: u64,
     },
+    /// Files a Bug for a failed check, or links the issue that already reports the failure.
+    FileFailure,
+    /// Looks for the Bug of an earlier `FileFailure` whose end is unknown. Never writes.
+    ReconcileFailure,
+}
+
+/// Terms of a filed Bug that its `target_issue` does not supply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckFilingOptions {
+    /// Area without its label family, such as `app`.
+    pub area: String,
+    /// Priority without its label family, such as `p2`.
+    pub priority: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    /// An open Bug with this prefix and the signed `failure_key` as its title is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_title_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +152,9 @@ pub struct CheckRecordOutcomeParams {
     pub result: Value,
     #[serde(default)]
     pub delivery: CheckDeliveryTarget,
+    /// Required for [`CheckDeliveryTarget::FileFailure`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filing: Option<CheckFilingOptions>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -144,7 +166,42 @@ pub struct CheckRecordOutcomeResult {
     pub check_id: String,
     pub anchor: CheckDelivery,
     pub target: CheckDelivery,
+    #[serde(default)]
+    pub filing: CheckIssueDelivery,
     pub dry_run: bool,
+}
+
+/// What is known about the issue of a failed check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CheckIssueDelivery {
+    /// This check's own issue, filed now or earlier.
+    Filed {
+        issue: u64,
+    },
+    /// An open Bug that already reports the failure.
+    Linked {
+        issue: u64,
+    },
+    /// Nothing was written.
+    Failed {
+        reason: String,
+    },
+    /// GitHub may have created an issue that was not found.
+    Uncertain {
+        reason: String,
+    },
+    Skipped {
+        reason: String,
+    },
+}
+
+impl Default for CheckIssueDelivery {
+    fn default() -> Self {
+        Self::Skipped {
+            reason: "not_requested".to_owned(),
+        }
+    }
 }
 
 /// What happened to one comment. After `Uncertain`, read the issue before writing again.

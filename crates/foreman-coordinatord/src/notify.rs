@@ -81,6 +81,8 @@ pub enum AlertReason {
     CheckUnverified,
     CheckDeliveryRefused,
     CheckDeliveryUncertain,
+    CheckFilingRefused,
+    CheckFilingUncertain,
 }
 
 /// One alert. `source_id` and `occurrence` identify it, so it is sent at most once.

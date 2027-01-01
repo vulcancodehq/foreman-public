@@ -15,9 +15,9 @@ use crate::error::{ForemandError, ForemandResult};
 pub use catalog::RepoCatalog;
 pub use client::{GitHubTrackerWriteClient, TrackerWriteClient, WriteMethod};
 pub(crate) use issues::{
-    CreatedIssue, IssueThread, LiveIssue, LiveSubIssue, NewIssue, StoredIssue, body_conflict,
-    github_step, plan_remove_label_op, store_created_issue, store_issue, store_issue_checked,
-    store_issue_version,
+    CreatedIssue, IssueLookup, IssueThread, LiveIssue, LiveSubIssue, NewIssue, StoredIssue,
+    body_conflict, github_step, plan_remove_label_op, store_created_issue, store_issue,
+    store_issue_checked, store_issue_version,
 };
 pub(crate) use projects::{ProjectItem, is_label_already_exists};
 pub(crate) use pulls::{ChangedFile, CheckRun, Disarm, DisarmState, LivePull, PullWrite};
@@ -305,8 +305,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .and(body_json(json!({
-                "query": "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { milestones(states: [OPEN], first: 100) { nodes { number title } } } }",
-                "variables": { "owner": "acme", "repo": "app" }
+                "query": "query($owner: String!, $repo: String!, $title: String!) { repository(owner: $owner, name: $repo) { milestones(query: $title, states: [OPEN], first: 100) { nodes { number title } } } }",
+                "variables": { "owner": "acme", "repo": "app", "title": "v2" }
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": { "repository": { "milestones": { "nodes": [

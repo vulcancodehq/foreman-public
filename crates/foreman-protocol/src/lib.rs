@@ -57,10 +57,10 @@ pub use capability::{
     verify_capability,
 };
 pub use check::{
-    CheckAnomaly, CheckDelivery, CheckDeliveryTarget, CheckDetail, CheckListParams,
-    CheckListResult, CheckPublishParams, CheckPublishResult, CheckRecordOutcomeParams,
-    CheckRecordOutcomeResult, CheckShowParams, CheckShowResult, CheckState, CheckSummary,
-    CheckVerdict,
+    CheckAnomaly, CheckDelivery, CheckDeliveryTarget, CheckDetail, CheckFilingOptions,
+    CheckIssueDelivery, CheckListParams, CheckListResult, CheckPublishParams, CheckPublishResult,
+    CheckRecordOutcomeParams, CheckRecordOutcomeResult, CheckShowParams, CheckShowResult,
+    CheckState, CheckSummary, CheckVerdict,
 };
 pub use control::{
     EventsSubscribeParams, LaneSelector, LaunchBatchResult, LaunchEntry, LaunchParams,

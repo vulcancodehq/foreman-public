@@ -20,8 +20,8 @@ use crate::notify::{Alert, AlertStatus, TELEGRAM};
 
 pub(crate) use checks::{
     AcceptedResult, AdmittedCheck, CheckLedger, CheckRecords, Delivered, DeliveryState,
-    Destination, Disposition, DueCheck, DueDelivery, NewCheck, ScanUpdate, SeenComment, Settlement,
-    Suspension,
+    Destination, Disposition, DueCheck, DueDelivery, DueFiling, FilingEnd, FilingState, NewCheck,
+    PendingNote, ScanUpdate, SeenComment, Settlement, Suspension,
 };
 
 const SCHEMA: Migration = Migration::from_static(
@@ -33,6 +33,11 @@ const CHECKS_SCHEMA: Migration = Migration::from_static(
     201,
     "scheduled_checks",
     include_str!("../migrations/0201_scheduled_checks.sql"),
+);
+const CHECK_FILING_SCHEMA: Migration = Migration::from_static(
+    202,
+    "check_failure_filing",
+    include_str!("../migrations/0202_check_failure_filing.sql"),
 );
 const CURSOR: &str = "event_cursor";
 const DRAINING: &str = "draining";
@@ -339,7 +344,7 @@ impl CoordinatorState {
     /// Alerts with a status outside `sent` are only recorded.
     pub fn open(path: &Path, sent: Option<BTreeSet<AlertStatus>>) -> StoreResult<Self> {
         let config = StoreConfig {
-            extra_migrations: vec![SCHEMA, CHECKS_SCHEMA],
+            extra_migrations: vec![SCHEMA, CHECKS_SCHEMA, CHECK_FILING_SCHEMA],
             reader_pool_size: 1,
             ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
         };

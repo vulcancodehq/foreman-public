@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use foreman_contract::check::CheckPublicKey;
+use foreman_contract::vocab::PRIORITIES;
 use foreman_host_config::models::validate_harness_model_effort;
 use foreman_ipc::{TrustedFilePolicy, current_euid, read_trusted_bytes, resolve_username_uid};
+use foreman_protocol::CheckFilingOptions;
 use foreman_protocol::{BROKER_SOCKET, HarnessKind, REVIEWER_SOCKET, RepoSlug};
 use foreman_runtime::validate_posix_username;
 use secrecy::SecretString;
@@ -137,9 +139,18 @@ pub struct ChecksConfig {
     /// The only URL that telemetry probes read.
     #[serde(default)]
     pub telemetry_snapshot_url: Option<String>,
-    /// Reserved. Only `false` is accepted.
+    /// Lets a failed check whose signed schedule says `on_fail: file_issue` file a Bug.
     #[serde(default)]
     pub allow_issue_filing: bool,
+    /// Area of a filed Bug whose target issue names none, such as `app`.
+    #[serde(default)]
+    pub filing_area: Option<String>,
+    /// Priority of a filed Bug whose target issue names none, such as `p2`.
+    #[serde(default)]
+    pub filing_priority: Option<String>,
+    /// Open milestone of a filed Bug whose target issue names none.
+    #[serde(default)]
+    pub filing_milestone: Option<String>,
     /// Wakes of observation judges. Each one also counts as one of `budgets.max_daily_wakes`.
     #[serde(default = "default_daily_check_wakes")]
     pub max_daily_check_wakes: u32,
@@ -466,6 +477,19 @@ impl ExtraRequiredCheck {
 }
 
 impl ChecksConfig {
+    /// The terms of a filed Bug, or `None` if this host files none.
+    pub(crate) fn filing_options(&self, case_title_prefix: &str) -> Option<CheckFilingOptions> {
+        if !self.allow_issue_filing {
+            return None;
+        }
+        Some(CheckFilingOptions {
+            area: self.filing_area.clone()?,
+            priority: self.filing_priority.clone()?,
+            milestone: self.filing_milestone.clone(),
+            case_title_prefix: Some(case_title_prefix.to_owned()),
+        })
+    }
+
     pub(crate) fn public_key(&self) -> CoordResult<CheckPublicKey> {
         let key = self.founder_public_key.as_deref().unwrap_or_default();
         key.parse()
@@ -483,8 +507,18 @@ impl ChecksConfig {
                 return refuse("telemetry_snapshot_url takes no query and no fragment");
             }
         }
-        if self.allow_issue_filing {
-            return refuse("allow_issue_filing must be false: failed checks are only reported");
+        let texts = [&self.filing_area, &self.filing_milestone];
+        let is_blank = |text: &String| text.trim().is_empty() || text.contains(char::is_control);
+        if texts.into_iter().flatten().any(is_blank) {
+            return refuse("filing_area and filing_milestone must be one line and not blank");
+        }
+        let priority = self.filing_priority.as_ref();
+        if priority.is_some_and(|name| !PRIORITIES.contains(&format!("priority: {name}").as_str()))
+        {
+            return refuse("filing_priority must be p0, p1, p2 or p3");
+        }
+        if self.allow_issue_filing && (self.filing_area.is_none() || priority.is_none()) {
+            return refuse("allow_issue_filing needs filing_area and filing_priority");
         }
         if !(1..=MAX_DAILY_CHECK_WAKES).contains(&self.max_daily_check_wakes) {
             return refuse("max_daily_check_wakes must be from 1 to 100");
@@ -677,6 +711,28 @@ budgets:
             &["cycles: { format: foreman_v1, max_cycles: 5 }"],
         ] {
             assert!(cycling(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn issue_filing_is_off_by_default_and_needs_its_fallback_terms() {
+        let checks = |keys: &str| load(&format!("checks: {{ {keys} }}"));
+        let default = checks("").unwrap().checks.unwrap();
+        assert_eq!(default.filing_options("E2E: "), None);
+        let allowed = checks("allow_issue_filing: true, filing_area: app, filing_priority: p2");
+        let options = allowed.unwrap().checks.unwrap().filing_options("E2E: ");
+        let options = options.unwrap();
+        assert_eq!((&*options.area, &*options.priority), ("app", "p2"));
+        assert_eq!(options.case_title_prefix.as_deref(), Some("E2E: "));
+        for refused in [
+            "allow_issue_filing: true",
+            "allow_issue_filing: true, filing_area: app",
+            "allow_issue_filing: true, filing_priority: p2",
+            "filing_area: app, filing_priority: urgent",
+            "filing_area: ' '",
+            "filing_milestone: ''",
+        ] {
+            assert!(checks(refused).is_err(), "{refused}");
         }
     }
 

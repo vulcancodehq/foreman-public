@@ -160,6 +160,10 @@ impl GoalPolicy {
         Ok(policy)
     }
 
+    pub(crate) fn case_title_prefix(&self) -> &str {
+        &self.case_title_prefix
+    }
+
     fn is_bounded(&self) -> bool {
         matches!(
             ClosedGoalSelection::resolve(&self.vocabulary(None), &self.input),

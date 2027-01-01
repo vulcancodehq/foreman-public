@@ -384,7 +384,10 @@ async fn anchor_write_refusal(
     p: &CheckRecordOutcomeParams,
 ) -> ForemandResult<Option<CheckDelivery>> {
     if let CheckDeliveryTarget::TargetOnly { anchor_comment_id } = p.delivery {
-        let history = ledger.history(github).await?;
+        let history = match ledger.history(github).await {
+            Ok(history) => history,
+            Err(error) => return Ok(Some(failed_read(&error))),
+        };
         accepted(&history, anchor_comment_id, &p.result)?;
         return Ok(Some(skipped("already_delivered")));
     }
@@ -436,6 +439,7 @@ pub async fn handle_check_record_outcome(
     };
     let target = match (target, &anchor) {
         (Err(skip @ CheckDelivery::Skipped { .. }), _) => skip,
+        (_, CheckDelivery::Failed { .. }) if result_comment.is_some() => anchor.clone(),
         (_, CheckDelivery::Failed { .. } | CheckDelivery::Uncertain { .. }) => {
             skipped("anchor_not_delivered")
         }

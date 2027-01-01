@@ -1,6 +1,7 @@
 //! The event loop. Each pass derives what to do from fresh facts, and asks a judge only for work
 //! that was not judged before.
 
+mod checks;
 mod extra_check;
 mod handoff;
 mod lanes;
@@ -34,6 +35,7 @@ use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
 use crate::state::{Cap, CoordinatorState, HandoffState, Reservation, Work};
 
+use checks::CheckLoop;
 pub(crate) use extra_check::CycleRecord;
 use handoff::DueCycle;
 pub use stop::{StopReport, stop_offline};
@@ -93,6 +95,8 @@ pub struct Engine {
     observed: watch::Sender<Observed>,
     /// Locked from before a handoff is stored until its reason is, and while both are read.
     holds: Mutex<Holds>,
+    /// Locked for a whole run of the checks, so two runs never overlap.
+    checks: Mutex<CheckLoop>,
 }
 
 /// What the last pass found that `inspect` cannot read from the stored records.
@@ -251,6 +255,7 @@ impl Engine {
             active_judge: watch::Sender::new(None),
             observed: watch::Sender::default(),
             holds: Mutex::default(),
+            checks: Mutex::default(),
         })
     }
 
@@ -312,7 +317,8 @@ impl Engine {
 
     async fn wait(&self) -> CoordResult<()> {
         let since = self.state.cursor().await?.unwrap_or(0);
-        let max_wait = Duration::from_secs(self.config.heartbeat_secs);
+        let max_wait = self.until_checks(Duration::from_secs(self.config.heartbeat_secs));
+        let max_wait = max_wait.await;
         let mut mode = self.mode.subscribe();
         let stopped = *mode.borrow_and_update() == Mode::Stopped;
         let events = tokio::select! {
@@ -333,13 +339,19 @@ impl Engine {
         self.enforce_lane_deadline().await?;
         let status = self.guarded_status().await?;
         let pass = self.load(&status).await?;
-        self.settle_lane(&pass).await?;
-        self.enforce_review_allowance(&pass).await?;
-        let reviewed = Box::pin(self.review_pulls(&pass)).await?;
+        let supervised = Box::pin(self.supervise(&pass)).await;
+        Box::pin(self.run_checks(&pass)).await;
+        supervised
+    }
+
+    async fn supervise(&self, pass: &Pass) -> CoordResult<()> {
+        self.settle_lane(pass).await?;
+        self.enforce_review_allowance(pass).await?;
+        let reviewed = Box::pin(self.review_pulls(pass)).await?;
         if !reviewed.halted {
-            self.escalate_outsiders(&pass).await?;
+            self.escalate_outsiders(pass).await?;
             if !pass.snapshot.plan.paused {
-                Box::pin(self.admit_work(&pass, &reviewed.due_cycles)).await?;
+                Box::pin(self.admit_work(pass, &reviewed.due_cycles)).await?;
             }
         }
         self.state.set_cursor(pass.snapshot.event_cursor).await?;
@@ -404,9 +416,15 @@ impl Engine {
         })
     }
 
-    async fn admitted(&self, issue: u64) -> CoordResult<Option<Admitted>> {
+    /// The live issue, if it is open work of the goal. A permanent issue never is, nor an alert.
+    async fn admitted(
+        &self,
+        issue: u64,
+        repo_config: &ForemanConfig,
+    ) -> CoordResult<Option<Admitted>> {
         let live = self.github.issue(issue).await?;
-        if !live.open {
+        let exempt = repo_config.exempt_issues(std::slice::from_ref(&live.issue));
+        if !live.open || exempt.contains(&issue) {
             return Ok(None);
         }
         match self.goal.admit(&live.issue) {
@@ -432,7 +450,7 @@ impl Engine {
             .flatten()
             .map(|inclusion| inclusion.issue);
         for issue in pulled_in {
-            self.admitted(issue).await?;
+            self.admitted(issue, &pass.repo_config).await?;
         }
         Ok(())
     }
@@ -518,11 +536,24 @@ impl Engine {
             Reservation::Busy => return Err(CoordError::answer("judge", "a job is still open")),
             Reservation::Exhausted(cap) => return Ok(Err(cap)),
         };
-        log_started(number, role, profile);
         let judge = ActiveJudge {
             role,
             issue: number,
         };
+        let input = (profile, context, resume_session_id);
+        let answer = self.run_judge((job, judge), input, (commit, source));
+        Box::pin(answer).await.map(Ok)
+    }
+
+    /// Runs the judge of a granted reservation, and releases the job unless a process may be left.
+    async fn run_judge(
+        &self,
+        (job, judge): (i64, ActiveJudge),
+        (profile, context, resume_session_id): (JudgeProfile, Value, Option<String>),
+        (commit, source): (&str, &PathBuf),
+    ) -> CoordResult<JudgeOutput> {
+        let role = judge.role;
+        log_started(judge.issue, role, profile);
         let mark = JudgeMark::set(&self.active_judge, judge);
         self.try_report_health().await;
         let state = self.state.clone();
@@ -559,7 +590,7 @@ impl Engine {
             drop(mark);
             self.try_report_health().await;
         }
-        Ok(Ok(answer?))
+        Ok(answer?)
     }
 
     fn exhausted_alert(&self, issue: &Admitted, cap: Cap) -> Alert {
@@ -638,6 +669,7 @@ impl Engine {
             emergency_stopped: self.mode() == Mode::Stopped,
             active_judge: active_judge.filter(|_| counters.open_judges > 0),
             counters,
+            checks: self.check_health().await?,
         })
     }
 
@@ -663,7 +695,9 @@ impl Engine {
             })
         };
         let budgets = self.config.budgets;
+        let checks = self.config.active_checks();
         let mut report = json!({
+            "checks": records.checks.report(checks),
             "mode": <&str>::from(mode),
             "draining": mode == Mode::Draining,
             "emergency_stopped": mode == Mode::Stopped,

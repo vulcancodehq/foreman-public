@@ -652,7 +652,7 @@ impl Engine {
         (check, cycles): (&ExtraRequiredCheck, &VerificationCycleConfig),
         DueCycle { issue, pr }: DueCycle,
     ) -> CoordResult<bool> {
-        let Some(issue) = self.admitted(issue).await? else {
+        let Some(issue) = self.admitted(issue, &pass.repo_config).await? else {
             return Ok(false);
         };
         let lanes = self.services.lanes().await?;

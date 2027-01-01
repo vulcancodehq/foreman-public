@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use foreman_contract::check::CheckPublicKey;
 use foreman_host_config::models::validate_harness_model_effort;
 use foreman_ipc::{TrustedFilePolicy, current_euid, read_trusted_bytes, resolve_username_uid};
 use foreman_protocol::{BROKER_SOCKET, HarnessKind, REVIEWER_SOCKET, RepoSlug};
@@ -66,6 +67,16 @@ const MAX_CYCLES: u32 = 4;
 
 const MAX_GUIDANCE_PATH_BYTES: usize = 256;
 
+const MAX_DAILY_CHECK_WAKES: u32 = 100;
+
+const fn default_daily_check_wakes() -> u32 {
+    4
+}
+
+const fn default_ready_poll_secs() -> u64 {
+    300
+}
+
 /// `coordinatord.yml`. Unknown keys are refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +121,30 @@ pub struct CoordinatorConfig {
     /// Alias of a `notifier` of the kind `telegram`. Only one of the two may be set.
     #[serde(default)]
     pub telegram: Option<TelegramConfig>,
+    /// Scheduled observation checks. Their anchor is `observations_issue` of the repository.
+    #[serde(default)]
+    pub checks: Option<ChecksConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChecksConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The key that signs schedules and cancellations, as `ed25519:<base64url>`.
+    #[serde(default)]
+    pub founder_public_key: Option<String>,
+    /// The only URL that telemetry probes read.
+    #[serde(default)]
+    pub telemetry_snapshot_url: Option<String>,
+    /// Reserved. Only `false` is accepted.
+    #[serde(default)]
+    pub allow_issue_filing: bool,
+    /// Wakes of observation judges. Each one also counts as one of `budgets.max_daily_wakes`.
+    #[serde(default = "default_daily_check_wakes")]
+    pub max_daily_check_wakes: u32,
+    #[serde(default = "default_ready_poll_secs")]
+    pub ready_poll_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -322,10 +357,17 @@ impl CoordinatorConfig {
             telegram.validate()?;
         }
         self.budgets.validate()?;
+        if let Some(checks) = &self.checks {
+            checks.validate()?;
+        }
         if let Some(fallback) = &self.fallback_judge {
             fallback.validate("fallback_judge")?;
         }
         self.judge.validate()
+    }
+
+    pub(crate) fn active_checks(&self) -> Option<&ChecksConfig> {
+        self.checks.as_ref().filter(|checks| checks.enabled)
     }
 
     /// The Telegram chat that gets the alerts, or `None` if they are only recorded.
@@ -418,6 +460,37 @@ impl ExtraRequiredCheck {
         let guidance = cycles.guidance_path.as_deref();
         if !guidance.is_none_or(is_clean_repo_path) {
             return refuse("guidance_path must be a clean relative path of at most 256 bytes");
+        }
+        Ok(())
+    }
+}
+
+impl ChecksConfig {
+    pub(crate) fn public_key(&self) -> CoordResult<CheckPublicKey> {
+        let key = self.founder_public_key.as_deref().unwrap_or_default();
+        key.parse()
+            .map_err(|error| CoordError::Config(format!("checks.founder_public_key: {error}")))
+    }
+
+    fn validate(&self) -> CoordResult<()> {
+        let refuse = |reason: &str| Err(CoordError::Config(format!("checks.{reason}")));
+        if self.enabled || self.founder_public_key.is_some() {
+            self.public_key()?;
+        }
+        if let Some(raw) = &self.telemetry_snapshot_url {
+            let url = require_http(raw)?;
+            if url.query().is_some() || url.fragment().is_some() {
+                return refuse("telemetry_snapshot_url takes no query and no fragment");
+            }
+        }
+        if self.allow_issue_filing {
+            return refuse("allow_issue_filing must be false: failed checks are only reported");
+        }
+        if !(1..=MAX_DAILY_CHECK_WAKES).contains(&self.max_daily_check_wakes) {
+            return refuse("max_daily_check_wakes must be from 1 to 100");
+        }
+        if !(1..=3_600).contains(&self.ready_poll_interval_secs) {
+            return refuse("ready_poll_interval_secs must be from 1 to 3600");
         }
         Ok(())
     }

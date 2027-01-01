@@ -9,13 +9,14 @@ use foreman_ipc::{
 };
 use foreman_protocol::observability::{ListJobsParams, ListJobsResult, ReviewJobSummary};
 use foreman_protocol::{
-    CancelParams, DEFAULT_BROKER_MAX_FRAME_BYTES, EventsSubscribeParams, FrameReader,
-    LaneResumeReason, LaneState, LaunchBatchResult, LaunchEntry, LaunchQueueCancelParams,
-    LaunchQueueCancelResult, MAX_CONTROL_FRAME_BYTES, OpenPrRefinement, ReconcileActionEntry,
-    ReconcileResult, RefineApplyParams, RefineBriefParams, RefineBriefResult, RefineNextParams,
-    RefineNextResult, RefineRefreshParams, RefineResult, RepoConfigParams, RepoConfigResult,
-    RepoLaneRow, RepoLanesParams, RepoLanesResult, RepoStateResult, RpcPayload, RpcRequest,
-    RpcResponse, SocketEndpoint, write_json_frame,
+    CancelParams, CheckRecordOutcomeParams, CheckRecordOutcomeResult,
+    DEFAULT_BROKER_MAX_FRAME_BYTES, EventsSubscribeParams, FrameReader, LaneResumeReason,
+    LaneState, LaunchBatchResult, LaunchEntry, LaunchQueueCancelParams, LaunchQueueCancelResult,
+    MAX_CONTROL_FRAME_BYTES, OpenPrRefinement, ReconcileActionEntry, ReconcileResult,
+    RefineApplyParams, RefineBriefParams, RefineBriefResult, RefineNextParams, RefineNextResult,
+    RefineRefreshParams, RefineResult, RepoConfigParams, RepoConfigResult, RepoLaneRow,
+    RepoLanesParams, RepoLanesResult, RepoStateResult, RpcPayload, RpcRequest, RpcResponse,
+    SocketEndpoint, write_json_frame,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -392,6 +393,29 @@ impl Services {
             .act("stop", json!({ "attempt_id": attempt_id }))
             .await?;
         Ok(())
+    }
+
+    /// Posts one comment of a check's result.
+    pub async fn check_record_outcome(
+        &self,
+        params: CheckRecordOutcomeParams,
+    ) -> CoordResult<CheckRecordOutcomeResult> {
+        self.act("check.record_outcome", json!(params)).await
+    }
+
+    /// The GitHub App as which `foremand` posts results.
+    pub async fn control_plane_app_id(&self) -> CoordResult<u64> {
+        #[derive(Deserialize)]
+        struct Ping {
+            control_plane_app_id: Option<u64>,
+        }
+        let broker = self.broker.get()?;
+        let ping: Ping = broker
+            .call_typed_idempotent("broker.ping", Value::Null)
+            .await?;
+        ping.control_plane_app_id
+            .filter(|id| *id != 0)
+            .ok_or_else(|| CoordError::answer("brokerd", "no control-plane GitHub App"))
     }
 
     pub async fn cancel_queued(&self, issue: u64) -> CoordResult<bool> {

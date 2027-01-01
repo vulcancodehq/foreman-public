@@ -28,10 +28,12 @@ const DRAFTER_PROMPT: &str = include_str!("prompts/drafter.md");
 const VERIFIER_PROMPT: &str = include_str!("prompts/verifier.md");
 const VERIFIER_FOLLOWUP_PROMPT: &str = include_str!("prompts/verifier_followup.md");
 const WAKE_PROMPT: &str = include_str!("prompts/wake.md");
+const OBSERVATION_PROMPT: &str = include_str!("prompts/observation_judge.md");
 
 const DRAFTER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["draft_markdown"],"properties":{"draft_markdown":{"type":"string"}}}"#;
 const VERIFIER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","findings","touches","founder_questions","investigation_questions","questions"],"properties":{"verdict":{"type":"string","enum":["pass","revise"]},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["quote","evidence","correction"],"properties":{"quote":{"type":"string"},"evidence":{"type":"string"},"correction":{"type":"string"}}}},"touches":{"type":"array","items":{"type":"string"}},"founder_questions":{"type":"boolean"},"investigation_questions":{"type":"boolean"},"questions":{"type":"array","items":{"type":"string"}}}}"#;
 const WAKE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["action","reason_code"],"properties":{"action":{"type":"string","enum":["resume","escalate","wait"]},"reason_code":{"type":"string","enum":["fixable_in_scope","needs_founder","scope_change","repeated_failure","already_handled","unclear"]}}}"#;
+const OBSERVATION_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","reason_code"],"properties":{"verdict":{"type":"string","enum":["pass","fail","inconclusive"]},"reason_code":{"type":"string","enum":["consistent","regression","insufficient_evidence","unclear"]}}}"#;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -88,6 +90,7 @@ pub enum JudgeRole {
     Drafter,
     Verifier,
     Wake,
+    ObservationJudge,
 }
 
 impl JudgeRole {
@@ -96,6 +99,7 @@ impl JudgeRole {
             Self::Drafter => DRAFTER_SCHEMA,
             Self::Verifier => VERIFIER_SCHEMA,
             Self::Wake => WAKE_SCHEMA,
+            Self::ObservationJudge => OBSERVATION_SCHEMA,
         }
     }
 
@@ -104,6 +108,7 @@ impl JudgeRole {
             Self::Drafter => DRAFTER_PROMPT,
             Self::Verifier => VERIFIER_PROMPT,
             Self::Wake => WAKE_PROMPT,
+            Self::ObservationJudge => OBSERVATION_PROMPT,
         }
     }
 }
@@ -215,6 +220,30 @@ pub struct WakeDecision {
     pub reason_code: WakeReason,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationVerdict {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationReason {
+    Consistent,
+    Regression,
+    InsufficientEvidence,
+    Unclear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationDecision {
+    pub verdict: ObservationVerdict,
+    pub reason_code: ObservationReason,
+}
+
 fn answer<T: DeserializeOwned>(value: Value) -> Result<T, JudgeError> {
     serde_json::from_value(value).map_err(|error| JudgeError::InvalidAnswer(error.to_string()))
 }
@@ -275,6 +304,23 @@ pub fn parse_wake(value: Value) -> Result<WakeDecision, JudgeError> {
         return invalid("a resume needs a cause that is fixable in scope");
     }
     Ok(decision)
+}
+
+pub fn parse_observation(value: Value) -> Result<ObservationDecision, JudgeError> {
+    use ObservationReason::{Consistent, InsufficientEvidence, Regression, Unclear};
+    let decision: ObservationDecision = answer(value)?;
+    let agrees = match decision.verdict {
+        ObservationVerdict::Pass => decision.reason_code == Consistent,
+        ObservationVerdict::Fail => decision.reason_code == Regression,
+        ObservationVerdict::Inconclusive => {
+            matches!(decision.reason_code, InsufficientEvidence | Unclear)
+        }
+    };
+    if agrees {
+        Ok(decision)
+    } else {
+        invalid("the verdict contradicts its reason")
+    }
 }
 
 /// Whether `draft` still has the digest that was taken before its verification.
@@ -355,6 +401,20 @@ mod tests {
         ] {
             let value = json!({"action": action, "reason_code": reason_code});
             assert_eq!(parse_wake(value).is_ok(), valid, "{action} {reason_code}");
+        }
+        for (verdict, reason_code, valid) in [
+            ("pass", "consistent", true),
+            ("pass", "unclear", false),
+            ("fail", "regression", true),
+            ("fail", "insufficient_evidence", false),
+            ("inconclusive", "insufficient_evidence", true),
+            ("inconclusive", "unclear", true),
+            ("inconclusive", "consistent", false),
+            ("expired", "unclear", false),
+        ] {
+            let value = json!({"verdict": verdict, "reason_code": reason_code});
+            let parsed = parse_observation(value);
+            assert_eq!(parsed.is_ok(), valid, "{verdict} {reason_code}");
         }
     }
 }

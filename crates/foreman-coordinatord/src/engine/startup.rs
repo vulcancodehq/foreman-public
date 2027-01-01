@@ -35,6 +35,7 @@ impl Engine {
         self.kill_leftover_judges().await?;
         let interrupted = self.state.settle_interrupted_deliveries(self.now()).await?;
         log_interrupted(interrupted);
+        self.state.settle_interrupted_checks(self.now()).await?;
         if self.state.draining().await? {
             self.change_mode(Mode::Draining)?;
         }

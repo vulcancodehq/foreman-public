@@ -1,6 +1,8 @@
 //! Durable state. Every transition is one transaction, so a crash leaves the state before or after
 //! it.
 
+mod checks;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,10 +18,21 @@ use serde::{Deserialize, Serialize};
 use crate::inspect::Records;
 use crate::notify::{Alert, AlertStatus, TELEGRAM};
 
+pub(crate) use checks::{
+    AcceptedResult, AdmittedCheck, CheckLedger, CheckRecords, Delivered, DeliveryState,
+    Destination, Disposition, DueCheck, DueDelivery, NewCheck, ScanUpdate, SeenComment, Settlement,
+    Suspension,
+};
+
 const SCHEMA: Migration = Migration::from_static(
     200,
     "coordinatord_state",
     include_str!("../migrations/0200_coordinator.sql"),
+);
+const CHECKS_SCHEMA: Migration = Migration::from_static(
+    201,
+    "scheduled_checks",
+    include_str!("../migrations/0201_scheduled_checks.sql"),
 );
 const CURSOR: &str = "event_cursor";
 const DRAINING: &str = "draining";
@@ -326,7 +339,7 @@ impl CoordinatorState {
     /// Alerts with a status outside `sent` are only recorded.
     pub fn open(path: &Path, sent: Option<BTreeSet<AlertStatus>>) -> StoreResult<Self> {
         let config = StoreConfig {
-            extra_migrations: vec![SCHEMA],
+            extra_migrations: vec![SCHEMA, CHECKS_SCHEMA],
             reader_pool_size: 1,
             ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
         };

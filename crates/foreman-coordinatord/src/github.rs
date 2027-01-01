@@ -1,5 +1,7 @@
 //! Reads of GitHub. Nothing here writes, although the broker's control-plane token could.
 
+use chrono::{DateTime, SecondsFormat, Utc};
+use foreman_contract::check::{IssueComment, decode_issue_comments};
 use foreman_contract::pr_attention::decode_closing_issues_connection;
 use foreman_contract::snapshot::{Issue, IssueMilestone, IssueState};
 use foreman_github::{GitHubClient, PaginatedGetRequest, Priority, RequestOptions, SecretString};
@@ -62,6 +64,41 @@ pub struct LiveIssue {
     pub open: bool,
     /// SHA-256 of the body, as `foremand` computes it.
     pub revision: String,
+}
+
+/// An issue or pull request, as far as it decides whether a check may comment on it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Thread {
+    number: u64,
+    state: String,
+    locked: bool,
+    comments: usize,
+    body: Option<String>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+impl Thread {
+    pub fn body(&self) -> &str {
+        self.body.as_deref().unwrap_or_default()
+    }
+
+    /// Whether [`GitHubReader::issue_comments`] can read every comment at once.
+    pub fn fits_full_scan(&self) -> bool {
+        self.comments <= MAX_PAGES * PER_PAGE
+    }
+
+    pub fn comment_refusal(&self) -> Option<&'static str> {
+        if self.pull_request.is_some() {
+            Some("is a pull request")
+        } else if self.state != "open" {
+            Some("is not open")
+        } else if self.locked {
+            Some("is locked")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -384,6 +421,49 @@ impl GitHubReader {
                 selection_complete: None,
             },
         })
+    }
+
+    /// Reads an issue with the `ETag` of the last read. The second value tells whether it changed.
+    pub async fn thread(&self, number: u64) -> CoordResult<(Thread, bool)> {
+        let path = self.path(&format!("issues/{number}"));
+        let token = self.token().await?;
+        let answer = self
+            .client
+            .get_conditional(&token, &path, options())
+            .await?;
+        let has_changed = !answer.is_not_modified();
+        let thread: Thread = answer.into_inner();
+        if thread.number != number {
+            return Err(CoordError::answer("GitHub", "a different issue"));
+        }
+        Ok((thread, has_changed))
+    }
+
+    /// Every comment of an issue, or those that changed at or after `since`. Fails if GitHub has more
+    /// than the read can hold or if one is malformed.
+    pub async fn issue_comments(
+        &self,
+        number: u64,
+        since: Option<DateTime<Utc>>,
+    ) -> CoordResult<Vec<IssueComment>> {
+        let mut endpoint = format!("issues/{number}/comments");
+        if let Some(since) = since {
+            let since = since.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let mut query = form_urlencoded::Serializer::new(String::new());
+            endpoint = format!("{endpoint}?{}", query.append_pair("since", &since).finish());
+        }
+        let (comments, truncated) = self.list(&endpoint, MAX_PAGES).await?;
+        if truncated {
+            return Err(CoordError::answer("GitHub", "too many issue comments"));
+        }
+        decode_issue_comments(&comments).map_err(|error| CoordError::answer("GitHub", error))
+    }
+
+    /// Reads one object of the repository for a probe.
+    pub async fn object(&self, endpoint: &str) -> CoordResult<serde_json::Value> {
+        let token = self.token().await?;
+        let path = self.path(endpoint);
+        Ok(self.client.get(&token, &path, options()).await?)
     }
 
     pub async fn pull(&self, number: u64) -> CoordResult<Pull> {

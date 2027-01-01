@@ -10,14 +10,14 @@ use serde_json::{Value, json};
 use crate::engine::CycleRecord;
 use crate::github::bounded;
 use crate::notify::{AlertReason, AlertStatus};
-use crate::state::{WorkState, day_scope, used};
+use crate::state::{CheckRecords, WorkState, day_scope, used};
 
 const VERSION: u32 = 1;
 const MAX_DETAILS: usize = 5;
 const MAX_DETAIL_BYTES: usize = 300;
 
 /// Most rows of each list that holds history, newest first.
-const MAX_RECENT: u32 = 20;
+pub(crate) const MAX_RECENT: u32 = 20;
 /// Most rows of each list that holds open work or issues.
 pub(crate) const MAX_OPEN: u32 = 100;
 
@@ -220,6 +220,8 @@ pub struct Records {
     pub(crate) recent_handoffs: Vec<Value>,
     recent_alerts: Vec<Value>,
     no_pr_exits: Vec<Value>,
+    #[serde(skip)]
+    pub(crate) checks: CheckRecords,
 }
 
 const ISSUE_BUDGETS: &str = "
@@ -329,6 +331,7 @@ impl Records {
             recent_handoffs: list(HANDOFFS, MAX_RECENT)?,
             recent_alerts: list(ALERTS, MAX_RECENT)?,
             no_pr_exits: list(NO_PR_EXITS, MAX_RECENT)?,
+            checks: CheckRecords::read(conn, issue, now)?,
         })
     }
 }

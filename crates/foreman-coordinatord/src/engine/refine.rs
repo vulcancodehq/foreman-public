@@ -843,7 +843,7 @@ impl Engine {
             if entry.disposition == RefineDisposition::Skip {
                 continue;
             }
-            let Some(issue) = self.admitted(entry.issue).await? else {
+            let Some(issue) = self.admitted(entry.issue, &pass.repo_config).await? else {
                 continue;
             };
             if entry.disposition == RefineDisposition::Refresh {

@@ -694,6 +694,7 @@ dependencies = [
 name = "foreman-coordinatord"
 version = "0.342.0"
 dependencies = [
+ "chrono",
  "clap",
  "foreman-contract",
  "foreman-github",

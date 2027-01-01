@@ -106,7 +106,7 @@ impl Engine {
                 attempt_id, issue, ..
             } = &entry.action
             {
-                self.report_stalled(*issue, attempt_id).await?;
+                self.report_stalled(pass, *issue, attempt_id).await?;
             }
         }
         self.report_lost_lanes(pass).await?;
@@ -114,7 +114,7 @@ impl Engine {
             return Ok(());
         }
         for cause in actions.iter().filter_map(|entry| cause_of(&entry.action)) {
-            let Some(issue) = self.admitted(cause.issue).await? else {
+            let Some(issue) = self.admitted(cause.issue, &pass.repo_config).await? else {
                 continue;
             };
             if Box::pin(self.wake(pass, &issue, &cause)).await? {
@@ -124,8 +124,8 @@ impl Engine {
         Ok(())
     }
 
-    async fn report_stalled(&self, issue: u64, attempt: &str) -> CoordResult<()> {
-        let Some(issue) = self.admitted(issue).await? else {
+    async fn report_stalled(&self, pass: &Pass, issue: u64, attempt: &str) -> CoordResult<()> {
+        let Some(issue) = self.admitted(issue, &pass.repo_config).await? else {
             return Ok(());
         };
         let source = format!("lane:{attempt}");
@@ -145,7 +145,7 @@ impl Engine {
             if lane.state != LaneState::Exited || lane.pr_number.is_some() {
                 continue;
             }
-            let Some(issue) = self.admitted(lane.issue).await? else {
+            let Some(issue) = self.admitted(lane.issue, &pass.repo_config).await? else {
                 continue;
             };
             let hand_back_revision = is_intentional_hand_back(lane.exit_cause.as_deref())
@@ -324,7 +324,7 @@ impl Engine {
                 .await?;
             return Ok(false);
         }
-        if !self.is_current(&stopped, cause).await? {
+        if !self.is_current(pass, &stopped, cause).await? {
             return Ok(false);
         }
         let attempt = (stopped.lane.attempt_id.as_str(), stopped.lane.attempt_num);
@@ -362,8 +362,13 @@ impl Engine {
     }
 
     /// Whether live facts still name the work and the lane that were judged.
-    async fn is_current(&self, judged: &StoppedPull<'_>, cause: &Cause) -> CoordResult<bool> {
-        let Some(issue) = self.admitted(cause.issue).await? else {
+    async fn is_current(
+        &self,
+        pass: &Pass,
+        judged: &StoppedPull<'_>,
+        cause: &Cause,
+    ) -> CoordResult<bool> {
+        let Some(issue) = self.admitted(cause.issue, &pass.repo_config).await? else {
             return Ok(false);
         };
         let lanes = self.services.lanes().await?;

@@ -28,6 +28,22 @@ pub struct HealthReport {
     pub counters: Counters,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_judge: Option<ActiveJudge>,
+    pub checks: CheckHealth,
+}
+
+/// A summary of the scheduled observation checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CheckHealth {
+    pub enabled: bool,
+    /// Whether nothing is admitted, evaluated or published until the anchor is readable again.
+    pub anchor_suspended: bool,
+    pub pending: u32,
+    pub completed: u32,
+    pub cancelled: u32,
+    pub last_poll_at: Option<i64>,
+    pub last_full_scan_at: Option<i64>,
+    pub check_wakes_today: u32,
+    pub uncertain_deliveries: u32,
 }
 
 pub fn write_health(path: &Path, report: &HealthReport) -> CoordResult<()> {

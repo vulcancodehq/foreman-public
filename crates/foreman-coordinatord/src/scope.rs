@@ -1,20 +1,28 @@
-//! The immutable goal of this daemon. Every issue is matched against it here before any action,
-//! whatever `foremand` planned.
+//! What this daemon may act on, whatever `foremand` planned: issues that match the immutable goal,
+//! and the observation checks that the founder signed. Neither authority extends the other.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use foreman_contract::config::MergeMethod;
+use foreman_contract::body::has_observations_issue_marker;
+use foreman_contract::check::{
+    CheckHistory, CheckPublicKey, CheckRecord, CheckSchedule, IssueComment, fold_check_history,
+    verify_check_marker,
+};
+use foreman_contract::config::{ForemanConfig, MergeMethod};
 use foreman_contract::goal::{
     ClosedGoalSelection, Expression, GoalInput, expression_leaves, validate_goal,
 };
+use foreman_contract::schema::validate_check_target_issue;
 use foreman_contract::snapshot::{Issue, Milestone, RepoSettings, Snapshot};
+use foreman_protocol::RepoSlug;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::config::{read_private, require_http};
+use crate::config::{ChecksConfig, read_private, require_http};
 use crate::error::{CoordError, CoordResult};
+use crate::github::Thread;
 
 const DEFAULT_CASE_TITLE_PREFIX: &str = "Performance regression: ";
 const MAX_CASE_TITLE_PREFIX: usize = 128;
@@ -219,6 +227,75 @@ impl GoalPolicy {
             }
         }
         snapshot
+    }
+}
+
+/// A schedule that the founder signed for this repository and its anchor.
+pub struct SignedSchedule {
+    pub marker: String,
+    pub digest: String,
+    pub schedule: CheckSchedule,
+}
+
+/// Authority over the signed checks of one observations issue. It admits no issue as work.
+pub struct CheckAuthority<'a> {
+    key: CheckPublicKey,
+    repo: RepoSlug,
+    repo_config: &'a ForemanConfig,
+    pub anchor: u64,
+}
+
+impl<'a> CheckAuthority<'a> {
+    /// Returns `None` if the repository names no `observations_issue`.
+    pub fn new(
+        checks: &ChecksConfig,
+        repo: &str,
+        repo_config: &'a ForemanConfig,
+    ) -> CoordResult<Option<Self>> {
+        let Some(anchor) = repo_config.observations_issue else {
+            return Ok(None);
+        };
+        let repo = RepoSlug::parse(repo).map_err(|error| CoordError::Config(error.to_string()))?;
+        Ok(Some(Self {
+            key: checks.public_key()?,
+            repo,
+            repo_config,
+            anchor,
+        }))
+    }
+
+    pub fn repo(&self) -> &RepoSlug {
+        &self.repo
+    }
+
+    /// Why `thread` cannot be the anchor, if it cannot.
+    pub fn anchor_refusal(&self, thread: &Thread) -> Option<&'static str> {
+        let marked = has_observations_issue_marker(thread.body());
+        let unmarked = (!marked).then_some("lacks the observations issue marker");
+        thread.comment_refusal().or(unmarked)
+    }
+
+    pub fn fold(&self, comments: &[IssueComment], app_id: u64) -> CheckHistory {
+        fold_check_history(&self.repo, self.anchor, comments, &self.key, app_id)
+    }
+
+    /// Verifies the schedule in a comment that [`Self::fold`] accepted, and its target.
+    pub fn admit(&self, body: &str) -> Result<SignedSchedule, String> {
+        let mut lines = body.lines().map(str::trim);
+        let marker = lines
+            .find(|line| line.starts_with("<!-- foreman-check:v1"))
+            .ok_or("the comment has no check marker")?;
+        let verified = verify_check_marker(&self.key, &self.repo, self.anchor, marker)
+            .map_err(|error| error.to_string())?;
+        validate_check_target_issue(&verified.payload, self.repo_config)?;
+        let CheckRecord::Schedule(schedule) = verified.record else {
+            return Err("the comment holds no schedule".to_owned());
+        };
+        Ok(SignedSchedule {
+            marker: marker.to_owned(),
+            digest: verified.digest,
+            schedule,
+        })
     }
 }
 

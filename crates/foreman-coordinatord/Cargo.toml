@@ -18,6 +18,7 @@ foreman-ipc = { workspace = true, features = ["async-server"] }
 foreman-protocol = { workspace = true, features = ["async-io"] }
 foreman-runtime.workspace = true
 foreman-store.workspace = true
+chrono.workspace = true
 clap.workspace = true
 libc.workspace = true
 reqwest.workspace = true

@@ -158,7 +158,7 @@ impl Engine {
             return Ok(());
         }
         for &number in &pass.snapshot.plan.batch {
-            let Some(issue) = self.admitted(number).await? else {
+            let Some(issue) = self.admitted(number, &pass.repo_config).await? else {
                 continue;
             };
             if self.may_launch(pass, &issue).await? && self.launch(pass, &issue).await? {

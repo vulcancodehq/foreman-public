@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use foreman_contract::check::render_result_marker;
 use foreman_contract::sha256::sha256_hex;
 use foreman_coordinatord::CoordResult;
 use foreman_coordinatord::config::{CoordinatorConfig, JudgeOverride};
@@ -31,6 +32,7 @@ pub const ISSUE: u64 = 3576;
 pub const PR: u64 = 40;
 pub const NOW: i64 = 1_800_000_000;
 pub const REVIEWER_APP: u64 = 77;
+pub const FOREMAN_APP: u64 = 1234;
 const BRIDGE_ISSUE: &str = include_str!("fixtures/bridge-issue.md");
 pub const DRAFT: &str = include_str!("fixtures/draft.md");
 pub const REPO_CONFIG: &str = "contract: 2
@@ -106,6 +108,30 @@ pub struct Facts {
     /// Statuses of the next Telegram answers, then 200.
     pub telegram_status: VecDeque<u16>,
     pub calls: Vec<(String, Value)>,
+    /// The comments of each issue, oldest first.
+    pub comments: BTreeMap<u64, Vec<Value>>,
+    /// The path and the query of every comment page that was read.
+    pub comment_reads: Vec<String>,
+    /// How many issue reads were answered with `304 Not Modified`.
+    pub unmodified_reads: u32,
+    pub telemetry: Value,
+    /// Runs while a telemetry read is answered.
+    pub during_telemetry: Option<Box<dyn Fn() + Send>>,
+    /// The query of every telemetry read.
+    pub telemetry_reads: Vec<String>,
+    /// How the next calls of `check.record_outcome` end. Later ones post the comment.
+    pub outcomes: VecDeque<Outcome>,
+}
+
+/// The end of one `check.record_outcome` call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The comment is posted, but the answer is lost.
+    LandsSilently,
+    /// Nothing is posted, and the answer is lost.
+    Vanishes,
+    /// `foremand` proves that it posted nothing.
+    Fails,
 }
 
 pub fn issue(number: u64, title: &str, labels: &[&str], body: &str) -> Value {
@@ -182,6 +208,13 @@ impl Facts {
             telegram: vec![],
             telegram_status: VecDeque::new(),
             calls: vec![],
+            comments: BTreeMap::new(),
+            comment_reads: vec![],
+            unmodified_reads: 0,
+            telemetry: Value::Null,
+            during_telemetry: None,
+            telemetry_reads: vec![],
+            outcomes: VecDeque::new(),
         }
     }
 
@@ -224,6 +257,52 @@ impl Facts {
 
     pub fn count(&self, op: &str) -> usize {
         self.calls.iter().filter(|(name, _)| name == op).count()
+    }
+
+    /// Adds a comment that GitHub stamps with `updated_at`, and returns its ID.
+    pub fn comment(&mut self, issue: u64, body: &str, app: Option<u64>, updated_at: &str) -> u64 {
+        let ids = self.comments.values().flatten();
+        let id = ids.filter_map(|comment| comment["id"].as_u64()).max();
+        let id = id.unwrap_or(0) + 1;
+        self.comments.entry(issue).or_default().push(json!({
+            "id": id, "body": body, "updated_at": updated_at,
+            "performed_via_github_app": app.map(|id| json!({"id": id})),
+        }));
+        id
+    }
+
+    fn record_outcome(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let lost = || Err(RpcError::new(ERR_INTERNAL, "the answer is lost"));
+        let result = &params["result"];
+        let anchor = result["issue"].as_u64().unwrap();
+        let is_anchor = params["delivery"]["mode"] == "anchor_only";
+        let outcome = self.outcomes.pop_front();
+        let delivery = match outcome {
+            Some(Outcome::Fails) => json!({"status": "failed", "reason": "fixture"}),
+            Some(Outcome::Vanishes) => return lost(),
+            Some(Outcome::LandsSilently) | None => {
+                let (issue, body) = if is_anchor {
+                    (anchor, render_result_marker(result).unwrap())
+                } else {
+                    (7, "summary".to_owned())
+                };
+                let id = self.comment(issue, &body, Some(FOREMAN_APP), "2027-01-15T08:00:00Z");
+                json!({"status": "delivered", "comment_id": id})
+            }
+        };
+        if outcome == Some(Outcome::LandsSilently) {
+            return lost();
+        }
+        let skipped = json!({"status": "skipped", "reason": "fixture"});
+        let (to_anchor, to_target) = if is_anchor {
+            (delivery, skipped)
+        } else {
+            (skipped, delivery)
+        };
+        Ok(json!({
+            "repo": REPO, "issue": anchor, "check_id": result["check_id"],
+            "anchor": to_anchor, "target": to_target, "dry_run": false,
+        }))
     }
 
     /// Calls of `launch` that were no preview.
@@ -308,6 +387,7 @@ impl Facts {
             "launch.queue_cancel" => {
                 json!({"cancelled": true, "dry_run": false, "issue": params["issue"]})
             }
+            "check.record_outcome" => return self.record_outcome(params),
             _ => return Err(RpcError::new("unknown_op", op)),
         })
     }
@@ -421,6 +501,10 @@ impl Facts {
             return None;
         }
         if let Some(number) = rest.strip_prefix("issues/") {
+            if let Some(number) = number.strip_suffix("/comments") {
+                let comments = self.comments.get(&number.parse().ok()?);
+                return Some(json!(comments.cloned().unwrap_or_default()));
+            }
             return self.issues.get(&number.parse().ok()?).cloned();
         }
         if rest == "pulls" && self.pulls_unlisted {
@@ -453,6 +537,19 @@ impl Facts {
 
 #[derive(Clone)]
 struct Web(Arc<Mutex<Facts>>);
+
+/// The comments that changed at or after the `since` of the request.
+fn changed_since(request: &Request, value: Value) -> Value {
+    let mut pairs = request.url.query_pairs();
+    let since = pairs.find_map(|(key, value)| (key == "since").then(|| value.into_owned()));
+    match (value, since) {
+        (Value::Array(rows), Some(since)) => rows
+            .into_iter()
+            .filter(|row| row["updated_at"].as_str().is_some_and(|at| at >= &*since))
+            .collect(),
+        (value, _) => value,
+    }
+}
 
 /// The requested page of a list, or `value` itself.
 fn page_of(request: &Request, value: Value) -> Value {
@@ -518,8 +615,42 @@ impl Respond for Web {
         if request.method.as_str() != "GET" {
             facts.calls.push(("github-write".into(), json!(path)));
         }
+        if path == "/telemetry" {
+            let query = request.url.query().unwrap_or_default().to_owned();
+            facts.telemetry_reads.push(query);
+            if let Some(during) = &facts.during_telemetry {
+                during();
+            }
+            return match &facts.telemetry {
+                Value::Null => ResponseTemplate::new(503),
+                snapshot => ResponseTemplate::new(200).set_body_json(snapshot),
+            };
+        }
+        if path.ends_with("/comments") {
+            let query = request.url.query().unwrap_or_default();
+            facts.comment_reads.push(format!("{path}?{query}"));
+        }
+        let issue = path
+            .rsplit_once("/issues/")
+            .and_then(|(_, number)| number.parse::<u64>().ok());
         match facts.github(path) {
-            Some(value) => ResponseTemplate::new(200).set_body_json(page_of(request, value)),
+            Some(mut value) if issue.is_some() => {
+                let comments = issue.and_then(|issue| facts.comments.get(&issue));
+                value["comments"] = json!(comments.map_or(0, Vec::len));
+                let content = json!([value, comments]).to_string();
+                let etag = format!("\"{}\"", sha256_hex(content.as_bytes()));
+                let known = request.headers.get("if-none-match");
+                if known.is_some_and(|known| known.as_bytes() == etag.as_bytes()) {
+                    facts.unmodified_reads += 1;
+                    return ResponseTemplate::new(304);
+                }
+                let answer = ResponseTemplate::new(200).set_body_json(value);
+                answer.insert_header("etag", etag.as_str())
+            }
+            Some(value) => {
+                let value = changed_since(request, value);
+                ResponseTemplate::new(200).set_body_json(page_of(request, value))
+            }
             None => ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
         }
     }
@@ -592,6 +723,7 @@ fn default_answer(request: &JudgeRequest) -> Result<Value, JudgeError> {
         JudgeRole::Drafter => json!({"draft_markdown": DRAFT}),
         JudgeRole::Verifier => pass_verdict(),
         JudgeRole::Wake => json!({"action": "resume", "reason_code": "fixable_in_scope"}),
+        JudgeRole::ObservationJudge => json!({"verdict": "pass", "reason_code": "consistent"}),
     })
 }
 
@@ -651,6 +783,8 @@ pub struct World {
     pub notifier: Value,
     pub protect_labels: Vec<String>,
     pub extra_checks: Value,
+    /// The `checks` key, if it is not null.
+    pub checks: Value,
     web: MockServer,
     _servers: [MockUnixRpcServer; 3],
     pub rt: Runtime,
@@ -671,6 +805,7 @@ fn serve(dir: &Path, name: &str, facts: &Arc<Mutex<Facts>>, handler: Handler) ->
 fn broker(_: &mut Facts, op: &str, _: &Value) -> Result<Value, RpcError> {
     match op {
         "broker.control_plane_token" => Ok(json!({"token": "ghs_fixture"})),
+        "broker.ping" => Ok(json!({"status": "ok", "control_plane_app_id": FOREMAN_APP})),
         "broker.capability.revoke" => Ok(json!({"revoked": true})),
         _ => Err(RpcError::new("forbidden", op)),
     }
@@ -730,6 +865,7 @@ impl World {
             notifier: Value::Null,
             protect_labels: Vec::new(),
             extra_checks: json!([]),
+            checks: Value::Null,
             web,
             _servers: servers,
             rt,
@@ -754,6 +890,9 @@ impl World {
                       "model": "opus", "exchange_dir": "/srv/foreman-judge"},
             "fallback_judge": self.fallback,
         });
+        if !self.checks.is_null() {
+            config["checks"] = self.checks.clone();
+        }
         if self.notifier.is_null() {
             config["telegram"] = self.telegram();
         } else {

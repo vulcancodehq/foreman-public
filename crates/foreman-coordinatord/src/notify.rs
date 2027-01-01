@@ -29,6 +29,12 @@ pub enum AlertStatus {
     PreArmedPrHalted,
     EmergencyStop,
     UiQaRequired,
+    CheckPassed,
+    CheckFailedFiled,
+    CheckNeedsFounder,
+    CheckReminder,
+    CheckExpired,
+    CheckInconclusive,
 }
 
 /// Why an alert was raised. Only these words can follow `reason` in a message.
@@ -69,6 +75,12 @@ pub enum AlertReason {
     HandoffHeld,
     PrOnlyPolicy,
     ArmedPr,
+    CheckFailed,
+    CheckAnchorUnavailable,
+    CheckReadFailed,
+    CheckUnverified,
+    CheckDeliveryRefused,
+    CheckDeliveryUncertain,
 }
 
 /// One alert. `source_id` and `occurrence` identify it, so it is sent at most once.
@@ -109,6 +121,21 @@ impl Alert {
         }
     }
 
+    /// An alert about one scheduled check. The message does not name the check.
+    pub(crate) fn check(status: AlertStatus, check_id: &str, occurrence: &str) -> Self {
+        Self::new(status, format!("check:{check_id}"), occurrence)
+    }
+
+    /// The summary of a check may be on its target issue, so it is not posted again.
+    pub(crate) fn uncertain_summary(check_id: &str) -> Self {
+        Self::check(
+            AlertStatus::CheckNeedsFounder,
+            check_id,
+            "summary-uncertain",
+        )
+        .reason(AlertReason::CheckDeliveryUncertain)
+    }
+
     #[must_use]
     pub fn reason(mut self, reason: AlertReason) -> Self {
         self.reason = Some(reason);
@@ -125,6 +152,12 @@ impl Alert {
     pub fn pull(mut self, pr: u64, head_sha: &str) -> Self {
         self.pr = Some(pr);
         self.head_sha = Some(head_sha.to_owned());
+        self
+    }
+
+    #[must_use]
+    pub fn commit(mut self, head_sha: Option<String>) -> Self {
+        self.head_sha = head_sha;
         self
     }
 

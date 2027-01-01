@@ -87,6 +87,7 @@ fn cycling_world(max_cycles: u32) -> (World, Engine) {
             JudgeRole::Drafter => json!({"draft_markdown": revised()}),
             JudgeRole::Verifier => crate::support::pass_verdict(),
             JudgeRole::Wake => json!({"action": "resume", "reason_code": "fixable_in_scope"}),
+            JudgeRole::ObservationJudge => unreachable!("no check is scheduled"),
         })
     });
     let engine = handed_back(&world);

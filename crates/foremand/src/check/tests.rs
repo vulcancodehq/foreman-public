@@ -486,3 +486,27 @@ async fn a_summary_needs_a_live_anchor_that_accepted_the_result() {
         assert_eq!(fixture.github.write_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn a_summary_retry_that_cannot_read_the_ledger_fails_without_a_write() {
+    let fixture = Fixture::new().await;
+    let marker = fixture.sign(&schedule());
+    fixture.seed_comment(&marker);
+    fixture.seed_comment(&render_result_marker(&passed(&schedule())).unwrap());
+    let respond = |call: &RecordedCall| match call {
+        RecordedCall::RestGet(path) if path.ends_with("/comments") => Some(Err(http(502))),
+        RecordedCall::RestGet(path) if path.ends_with("/issues/2") => Some(Ok(open_issue(2))),
+        RecordedCall::RestGet(path) if path.ends_with("/issues/7") => Some(Ok(open_issue(7))),
+        _ => None,
+    };
+    fixture
+        .github
+        .override_response(Arc::new(move |_, _, call| respond(call)));
+    let retry = CheckDeliveryTarget::TargetOnly {
+        anchor_comment_id: 2,
+    };
+    let retried = fixture.record(&marker, passed(&schedule()), retry).await;
+    let (_, target) = retried.unwrap();
+    assert_eq!(status(&target), "failed");
+    assert_eq!(fixture.github.write_count(), 0);
+}

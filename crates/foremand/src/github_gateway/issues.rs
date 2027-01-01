@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use foreman_contract::check::{IssueComment, decode_issue_comments};
 use foreman_contract::goal::Expression;
 use foreman_contract::snapshot::{Issue, IssueMilestone, IssueState};
 use foreman_contract::{GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureIssue};
@@ -306,6 +307,34 @@ struct Comment {
     id: Option<u64>,
     #[serde(default, deserialize_with = "default_if_invalid")]
     body: String,
+}
+
+/// An issue or pull request, as far as it decides whether foremand may comment on it.
+#[derive(Deserialize)]
+pub(crate) struct IssueThread {
+    number: u64,
+    state: String,
+    locked: bool,
+    body: Option<String>,
+    pull_request: Option<Value>,
+}
+
+impl IssueThread {
+    pub(crate) fn body(&self) -> &str {
+        self.body.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn comment_refusal(&self) -> Option<&'static str> {
+        if self.pull_request.is_some() {
+            Some("is a pull request")
+        } else if self.state != "open" {
+            Some("is not open")
+        } else if self.locked {
+            Some("is locked")
+        } else {
+            None
+        }
+    }
 }
 
 impl IssueNode {
@@ -925,6 +954,28 @@ impl GitHubGateway<'_> {
         Ok(decode_items::<Comment>(&comments)
             .filter_map(|comment| Some((comment.id.filter(|&n| n > 0)?, comment.body)))
             .collect())
+    }
+
+    /// Reads every comment, or fails if any page or field is unreadable.
+    pub(crate) async fn issue_comments_strict(
+        &self,
+        issue: u64,
+    ) -> ForemandResult<Vec<IssueComment>> {
+        let path = self.rest_path(&format!("issues/{issue}/comments"))?;
+        let comments = self.writer.rest_get_paginated(self.repo, &path).await?;
+        decode_issue_comments(&comments).map_err(ForemandError::Plan)
+    }
+
+    pub(crate) async fn issue_thread(&self, number: u64) -> ForemandResult<IssueThread> {
+        let path = self.rest_path(&format!("issues/{number}"))?;
+        let reply = self.writer.rest_get(self.repo, &path).await?;
+        IssueThread::deserialize(reply)
+            .map_err(|err| incomplete_reply("issue read", err))
+            .and_then(|thread| {
+                (thread.number == number)
+                    .then_some(thread)
+                    .ok_or_else(|| self.not_found("issue", number))
+            })
     }
 
     pub(crate) async fn post_comment(&self, issue: u64, body: &str) -> ForemandResult<Option<u64>> {

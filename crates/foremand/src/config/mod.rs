@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use foreman_contract::check::{CheckError, CheckPublicKey};
 use foreman_host_config::providers::{PROVIDERS_FILE_PATH, ProviderRegistry, read_providers};
 use foreman_host_config::roles::ROLES_FILE_PATH;
 use foreman_ipc::{
@@ -464,6 +465,10 @@ pub struct DaemonConfig {
     /// Empty (default) protects every armed open PR in the repository.
     #[serde(default)]
     pub pr_only_protect_labels: PrOnlyProtectLabels,
+    /// The founder's public key for scheduled observation checks (`ed25519:<base64url>`), printed
+    /// by `foreman check keygen`. Without it, every `check.*` operation is refused.
+    #[serde(default)]
+    pub check_founder_public_key: Option<String>,
     /// Global resource governor, build semaphore, and cross-repo quota router settings.
     pub governor: GovernorConfig,
 }
@@ -557,6 +562,7 @@ impl DaemonConfig {
             pr_check: PrCheckMode::default(),
             default_exclude_labels: BTreeMap::new(),
             pr_only_protect_labels: PrOnlyProtectLabels::None,
+            check_founder_public_key: None,
             governor: GovernorConfig::default(),
         }
     }
@@ -632,6 +638,11 @@ impl DaemonConfig {
         self.validate_lane_commands()?;
         self.validate_repo_label_map("default_exclude_labels", &self.default_exclude_labels)?;
         self.validate_pr_only_protect_labels()?;
+        if let Some(key) = &self.check_founder_public_key {
+            key.parse::<CheckPublicKey>().map_err(|error: CheckError| {
+                cfg_err(format!("check_founder_public_key: {error}"))
+            })?;
+        }
         #[cfg(not(target_os = "macos"))]
         if self.seatbelt_write_fence {
             return Err(cfg_err("seatbelt_write_fence is only supported on macOS"));

@@ -2,7 +2,7 @@
 
 ## Commands
 
-The native Rust `foreman` CLI (`crates/foreman-cli`) is a thin, synchronous binary (no async runtime) with `<5ms` cold-start latency. Local commands (`context`, `routes`, `skills`, `ci-profile`, `upgrade`, and offline `lint`/`state`/`plan`/`config`) run with no daemon. Control-plane commands communicate with `foremand` over a founder-only Unix domain socket. `run-diagnostic` connects to `foreman-diagd` and `relay-gh` connects to `foreman-relayd`. `logs review`, `logs qa`, `debug-bundle` and `telemetry export` also connect to `foreman-reviewerd` or `foreman-qad`.
+The native Rust `foreman` CLI (`crates/foreman-cli`) is a thin, synchronous binary (no async runtime) with `<5ms` cold-start latency. Local commands (`context`, `routes`, `skills`, `ci-profile`, `upgrade`, offline `lint`/`state`/`plan`/`config`, and `check` without `--publish` except `list` and `show`) run with no daemon. Control-plane commands communicate with `foremand` over a founder-only Unix domain socket. `run-diagnostic` connects to `foreman-diagd` and `relay-gh` connects to `foreman-relayd`. `logs review`, `logs qa`, `debug-bundle` and `telemetry export` also connect to `foreman-reviewerd` or `foreman-qad`.
 
 Top-level `-v`, `-V`, or `--version` prints the CLI, contract, and supported snapshot format versions (add `--json` for `version`, `contract`, and `snapshotFormats`). Pass `-h` or `--help` on the root binary or any subcommand for usage.
 
@@ -89,6 +89,7 @@ Exit status follows the Foreman CLI contract:
 | Tracker     | [rearm](#foreman-rearm)                       | Daemon RPC    | Re-arms GitHub auto-merge on eligible open pull requests                                   | `--dry-run` |
 | Tracker     | [disarm](#foreman-disarm)                     | Daemon RPC    | Disables auto-merge on approval-gated or late-conflicting pull requests                    | `--dry-run` |
 | Tracker     | [measure](#foreman-measure)                   | Daemon RPC    | Issues/claims performance tickets, imports observations, verifies, or refreshes PRs        | `--dry-run` |
+| Tracker     | [check](#foreman-check)                       | Local + RPC   | `keygen`: local key; `schedule`/`cancel --publish`: comment; others read-only              | Default     |
 | Reporting   | [activity](#foreman-activity)                 | Daemon RPC    | None; summarizes bounded lane and event activity over a time window                        | Read-only   |
 | Reporting   | [project-sync](#foreman-project-sync)         | Daemon RPC    | Syncs derived issue states to a GitHub ProjectV2 board via GraphQL                         | `--dry-run` |
 
@@ -1212,6 +1213,51 @@ Disables auto-merge on approval-gated or late-conflicting pull requests (`--late
 The PR stays disarmed after the gate or conflict clears. See [foreman rearm](#foreman-rearm).
 
 A `--late-conflict` disarm raises no `disarmed` or `clean-disarmed` alert until the PR gets a new head, is armed again or closes.
+
+#### foreman check
+
+```sh
+foreman check keygen [--key <PATH>] [--json]
+foreman check validate <REPO> --file <PATH|-> [--config <PATH>] [--json]
+foreman check schedule <REPO> --file <PATH|-> [--config <PATH>] [--key <PATH>] [--dry-run | --publish] [--json]
+foreman check cancel <REPO> <CHECK_ID> [--config <PATH>] [--key <PATH>] [--dry-run | --publish] [--json]
+foreman check list <REPO> [--json]
+foreman check show <REPO> <CHECK_ID> [--json]
+```
+
+Signs [scheduled observation checks](../contract/CONTRACT.md#2-repository-configuration) and reads the ledger on the repository's `observations_issue`. Set up the key and the issue first, as [Scheduled observation checks](setup.md#scheduled-observation-checks) describes.
+
+- `keygen` creates the private Ed25519 key `~/.config/foreman/check-signing.key` (mode `0600`) and prints its public key. It never replaces an existing key. Signing refuses a key file that is a symlink, belongs to another user or has another mode.
+- `validate` checks a draft offline against the check schema and `--config` (default `.github/foreman.yml`). It exits `1` for an invalid draft.
+- `schedule` and `cancel` sign a record and print its comment marker. Only `--publish` sends it to `foremand`, which verifies the signature against its own pinned key and posts the comment once.
+- `list` and `show` fold every comment on the issue. They fail if any page or comment cannot be read.
+
+A draft is YAML or JSON. The command fills in `version`, `op`, `repo` and `issue`:
+
+```yaml
+check_id: nightly-step-latency
+not_before: "2027-01-10T00:00:00Z"
+deadline: "2027-01-12T00:00:00Z"
+target_issue: 7
+spec:
+  probe: telemetry
+  view: step.latency
+  judge_mode: never
+  on_pass: comment_issue
+  on_fail: notify_only
+  assertions:
+    - { metric: p95_ms, op: lte, value: 50 }
+```
+
+`--publish` exits `1` unless the comment was delivered. `delivery.status` is one of:
+
+- `delivered`, with the `comment_id`;
+- `failed`: nothing was written, because the issue is closed, locked, a pull request or lacks its marker line, the `check_id` is already in use, the cancelled check is not pending, or GitHub refused the comment;
+- `uncertain`: GitHub may have written the comment. Run `foreman check list` before publishing again.
+
+The first schedule of a `check_id` is final, and so is its first cancellation or result. `anomalies` lists every check comment that was ignored and why: a bad signature, a copy from another repository or issue, a repeated schedule, or a result that the Foreman App did not post or that names other schedule terms.
+
+The founder socket also serves `check.record_outcome` for the coordinator host. It verifies the signed schedule again, posts the `foreman-check-result:v1` comment, and links it from `target_issue` when the signed `on_pass` is `comment_issue` and the verdict is `passed`. `anchor` and `target` report their deliveries separately. To retry only the link, send `delivery: {"mode": "target_only", "anchor_comment_id": <ID>}`.
 
 #### foreman measure
 

@@ -43,7 +43,7 @@ covered_files:
   crates/foreman-store/src/lanes.rs: "55ed76294fdb985856ee81605e45d0b6875adf3f"
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
   crates/foreman-store/src/sidecar.rs: "99c832a581e8c01e5f50d93a00e14f45b4fa76a4"
-  crates/foremand/src/config/mod.rs: "ef3b9305357ad0eeb93a8ea39d415a78ef6f9203"
+  crates/foremand/src/config/mod.rs: "8015e1339f68581c5a2e90df9faad6e4ea1b4e34"
   crates/foremand/src/daemon/catchup.rs: "786113456d3be6ba992b896d357dbb2d8096fd09"
   crates/foremand/src/lifecycle/mod.rs: "f463f9472b28a2fa688f378d744b9c3d9aa42b00"
   crates/foremand/src/lifecycle/launch.rs: "62e7a855fe884863761e098af8f44a5760630f5e"

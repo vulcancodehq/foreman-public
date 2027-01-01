@@ -41,6 +41,7 @@ use super::{
     wait_for_shutdown,
 };
 use crate::admin::{dispatch_admin_unary, handle_authority_readiness, handle_authority_show};
+use crate::check::dispatch_check_unary;
 use crate::core::wakes::{Wake, WakeCause, WakeKey};
 use crate::core::{AdmissionTrigger, DaemonCore, LoadedRepoState, RefinementProgress};
 use crate::daemon::BootSync;
@@ -458,6 +459,7 @@ async fn dispatch_by_namespace(
         "pr" => return handle_pr(core, op, params).await,
         "tracker" => dispatch_tracker_unary(core, lifecycle, op, params).await,
         "refine" => dispatch_refine(core, op, params).await,
+        "check" => Box::pin(dispatch_check_unary(core, op, params)).await,
         "measure" => Box::pin(dispatch_measure_unary(core, op, params)).await,
         "repo" | "activity" | "handover" | "recovery_prompt" | "project" => {
             dispatch_parity_unary(core, op, params).await

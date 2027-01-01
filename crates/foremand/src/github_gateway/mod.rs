@@ -15,8 +15,8 @@ use crate::error::{ForemandError, ForemandResult};
 pub use catalog::RepoCatalog;
 pub use client::{GitHubTrackerWriteClient, TrackerWriteClient, WriteMethod};
 pub(crate) use issues::{
-    CreatedIssue, LiveIssue, LiveSubIssue, NewIssue, StoredIssue, body_conflict, github_step,
-    plan_remove_label_op, store_created_issue, store_issue, store_issue_checked,
+    CreatedIssue, IssueThread, LiveIssue, LiveSubIssue, NewIssue, StoredIssue, body_conflict,
+    github_step, plan_remove_label_op, store_created_issue, store_issue, store_issue_checked,
     store_issue_version,
 };
 pub(crate) use projects::{ProjectItem, is_label_already_exists};
@@ -46,7 +46,7 @@ impl<'a> GitHubGateway<'a> {
             .foreman_app_id()
             .filter(|id| *id != 0)
             .ok_or_else(|| {
-                ForemandError::Plan("configured PR checks require Foreman App credentials".into())
+                ForemandError::Plan("this operation requires Foreman App credentials".into())
             })
     }
 

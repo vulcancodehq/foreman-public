@@ -675,12 +675,14 @@ dependencies = [
 name = "foreman-contract"
 version = "0.342.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "foreman-host-config",
  "foreman-protocol",
  "globset",
  "jsonschema",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -17,6 +17,7 @@ const FOREMAN_CLI_SOURCES = [
   "lib",
   "goal_flags",
   "admin",
+  "check",
   "tracker",
   "refine_measure",
   "routes",

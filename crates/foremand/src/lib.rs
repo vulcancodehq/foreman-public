@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod broker;
+mod check;
 pub mod config;
 pub mod core;
 pub mod daemon;

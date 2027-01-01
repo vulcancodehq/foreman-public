@@ -5,6 +5,7 @@
 
 mod admin;
 mod atomic_rename;
+mod check;
 mod coordinator_label;
 mod debug_bundle;
 mod doctor;
@@ -193,6 +194,11 @@ enum Command {
     Refine(Box<RefineArgs>),
     /// Issue/claim/import performance tickets, open post-merge verifications, or refresh PR decisions.
     Measure(MeasureArgs),
+    /// Sign, publish and inspect scheduled observation checks.
+    Check {
+        #[command(subcommand)]
+        action: check::CheckAction,
+    },
     /// Detect git checkout/origin/branch context and optional skill arguments locally.
     Context(ContextArgs),
     /// Discover installed local and user skills/routes.
@@ -1739,6 +1745,7 @@ fn dispatch(
         Command::IssueIntake(args) => run_issue_intake(rpc, args),
         Command::Refine(args) => run_refine(rpc, *args),
         Command::Measure(args) => run_measure(rpc, args),
+        Command::Check { action } => check::run(rpc, action),
         Command::Context(args) => run_context(rpc.json, args),
         Command::Skills { action } => skills::run(rpc.json, action),
         Command::Roles { action } => roles::run(rpc.json, action),

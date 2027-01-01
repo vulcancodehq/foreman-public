@@ -13,6 +13,7 @@ mod parity;
 mod refine_measure;
 mod refine_next;
 mod resource_governor;
+mod scheduled_checks;
 mod timed_alerts;
 mod tracker_ops;
 mod visual_qa_wakes;

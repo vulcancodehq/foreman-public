@@ -880,6 +880,16 @@ A host can prepare pull requests and leave every merge to the founder. It can al
 - Set `disable_pr_check: true` on secondary hosts so only one host schedules, retries and publishes configured `pr_check` Check Runs.
 - Set `visual_qa_scope: owned_lanes` (default `repo`) on hosts running advisory Visual QA so they reconcile Visual QA only on pull requests positively owned by a local lane. `foremand` refuses `visual_qa_scope: owned_lanes` for any tracked repository that lists `Visual QA` in `merge.required_checks`.
 
+### Scheduled observation checks
+
+Optional. A check is a signed comment on one permanent issue that asks for one observation after a change.
+
+1. Upgrade Foreman on every host. Open an issue whose body has the line `<!-- foreman: observations issue -->`, and set its number as `observations_issue` in `.github/foreman.yml`.
+2. Run `foreman check keygen` on your workstation. Keep `~/.config/foreman/check-signing.key` there; no other host needs it.
+3. Set the printed `check_founder_public_key` in `foremand.yml` on every host that publishes, reads or records checks, and restart `foremand`. `foremand` refuses every check operation without this key, and also needs [Foreman App credentials](#4-create-and-install-the-github-app-identity), because it accepts results only from that App.
+
+Checks signed with another key no longer verify once you change the setting. See [foreman check](commands.md#foreman-check).
+
 ## 13. Delegated authority
 
 Optional founder setup. First complete [lane identity](#12-lane-identity) and confirm `foreman doctor --strict --json` passes.

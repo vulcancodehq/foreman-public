@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod broker;
 pub mod capability;
+pub mod check;
 pub mod control;
 pub mod diag;
 pub mod events;
@@ -54,6 +55,12 @@ pub use capability::{
     WorkflowFileGrant, WorkflowGrantError, WorkflowTier, canonicalize_workflow_grants,
     is_issue_branch, is_workflow_grant_path, sign_capability, validate_workflow_grants,
     verify_capability,
+};
+pub use check::{
+    CheckAnomaly, CheckDelivery, CheckDeliveryTarget, CheckDetail, CheckListParams,
+    CheckListResult, CheckPublishParams, CheckPublishResult, CheckRecordOutcomeParams,
+    CheckRecordOutcomeResult, CheckShowParams, CheckShowResult, CheckState, CheckSummary,
+    CheckVerdict,
 };
 pub use control::{
     EventsSubscribeParams, LaneSelector, LaunchBatchResult, LaunchEntry, LaunchParams,

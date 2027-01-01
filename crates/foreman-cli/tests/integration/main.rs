@@ -1,3 +1,4 @@
+mod check_cli;
 mod daemon_rpc;
 mod debug_bundle_cli;
 mod exec_cli;

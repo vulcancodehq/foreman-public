@@ -13,6 +13,7 @@ macro_rules! static_regex {
 }
 
 pub mod body;
+pub mod check;
 mod closing_issues;
 mod closure;
 pub mod config;

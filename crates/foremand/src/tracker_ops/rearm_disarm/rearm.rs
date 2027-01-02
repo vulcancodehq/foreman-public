@@ -314,11 +314,7 @@ impl<'a> ArmingGates<'a> {
         state: &'a LoadedRepoState,
         cfg: Option<&'a ForemanConfig>,
     ) -> Self {
-        let catalog_usable = state
-            .repo_catalog
-            .as_ref()
-            .is_some_and(|catalog| catalog.usable_for(&repo.default_branch));
-        let repo_refusal = if catalog_usable {
+        let repo_refusal = if state.catalog_authorizes_arming(&repo.default_branch) {
             lint_snapshot(&state.build_snapshot(repo), None)
                 .findings
                 .into_iter()
@@ -333,7 +329,7 @@ impl<'a> ArmingGates<'a> {
                 })
                 .map(|f| format!("{}: {}", f.rule.as_str(), f.message))
         } else {
-            Some("repo-catalog-unavailable: repository catalog metadata is unavailable or incomplete".into())
+            Some("repo-catalog-unavailable: repository catalog metadata is unavailable, incomplete or being refreshed".into())
         };
         let by_num: HashMap<_, _> = state.issues.iter().map(|i| (i.number, i)).collect();
         let paused = cfg

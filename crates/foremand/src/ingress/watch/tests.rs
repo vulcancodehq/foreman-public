@@ -8,23 +8,27 @@ use foreman_contract::planner::state::DerivedState;
 use foreman_contract::pr_attention::PrAttentionDetail;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_protocol::tracker::{PrReadyAction, PrReadyParams};
-use foreman_protocol::{HealthStatus, LaneState, ReleaseLifecycleState};
+use foreman_protocol::{HealthStatus, LaneState, ReleaseLifecycleState, RpcPayload};
+use foreman_runtime::BoxFuture;
 use foreman_store::test_support::{TempStore, make_issue, make_pull, make_repo, starting_lane};
 use foreman_store::{IssueRecord, LaneRecord, PullRecord};
-use foreman_test_support::{AtomicClock, rpc_ok};
+use foreman_test_support::{AtomicClock, rpc_call, rpc_ok};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 use super::health::REMEMBERED_COMMITS;
 use super::*;
 use crate::core::pr_only::FOUNDER_HAND_BACK;
 use crate::ingress::engine::{CheckSnapshot, PrHydrationUpdate, VerificationResult};
+use crate::ingress::{MergePlanDecision, MergePlanEvaluator, MergePlanRequest};
 use crate::snapshot_builder::RelationCompleteness;
 use crate::test_support::{
-    MockTrackerClient, REVIEWER_APP_ID, TEST_BASE_UNIX, complete_repo_catalog, test_daemon_config,
+    MockPull, MockTrackerClient, REVIEWER_APP_ID, RecordedCall, TEST_BASE_UNIX,
+    complete_repo_catalog, seed_repo_catalog, test_daemon_config,
 };
 use crate::tracker_ops::handle_pr_ready;
-use crate::{ForemandBuilder, InMemoryBrokerClient, ReconcileAction};
+use crate::{ForemandBuilder, ForemandDaemon, InMemoryBrokerClient, ReconcileAction};
 
 #[test]
 fn refinable_changed_tracks_actionable_payload_and_idle_transition() {
@@ -1027,4 +1031,166 @@ async fn every_pair_review_reader_trusts_only_the_latest_run_of_the_reviewer_app
     }
     daemon.shutdown().await.unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+struct DecliningMergePlan;
+
+impl MergePlanEvaluator for DecliningMergePlan {
+    fn evaluate(
+        &self,
+        request: MergePlanRequest,
+    ) -> BoxFuture<'_, ForemandResult<MergePlanDecision>> {
+        Box::pin(async move {
+            Ok(MergePlanDecision {
+                repo: request.repo,
+                pr: request.pr,
+                head_sha: request.head_sha,
+                arm: false,
+                reasons: Vec::new(),
+            })
+        })
+    }
+}
+
+async fn planning_failures(daemon: &ForemandDaemon, repo: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    for select in [json!({ "type": "Feature" }), json!({ "priority": "p1" })] {
+        for op in ["bootstrap", "plan", "reconcile", "refine.next"] {
+            let params = json!({ "repo": repo, "goal": { "version": 1, "select": select } });
+            match rpc_call(daemon.socket_path(), op, params).await.payload {
+                RpcPayload::Ok { .. } => {}
+                other => failures.push(format!("{op} {select}: {other:?}")),
+            }
+        }
+    }
+    failures
+}
+
+async fn rearm_lacks_catalog(daemon: &ForemandDaemon, repo: &str, pr: u64) -> bool {
+    let params = json!({ "repo": repo, "pr": pr, "dry_run": true });
+    let rearm = rpc_ok(daemon.socket_path(), "tracker.rearm", params).await;
+    let reason = rearm["results"][0]["reason"].as_str().unwrap();
+    reason.contains("repo-catalog-unavailable")
+}
+
+#[tokio::test]
+async fn a_catalog_refresh_keeps_goal_planning_available_and_holds_arming() {
+    const PR: u64 = 7;
+    const CONFIG: &str =
+        "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  required_checks: [Pair review]\n";
+    let is_catalog_query = |call: &RecordedCall| matches!(call, RecordedCall::GraphqlQuery(query, _) if query.contains("autoMergeAllowed"));
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(1));
+    let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(AtomicClock::arc(TEST_BASE_UNIX))
+        .with_tracker_write(writer.clone())
+        .with_merge_planner(Arc::new(DecliningMergePlan))
+        .start()
+        .await
+        .unwrap();
+    let core = daemon.core();
+    let store = &core.store;
+    let tracker = daemon.sync_context().unwrap().tracker();
+
+    for outcome in ["usable", "failed", "incomplete"] {
+        let repo = format!("acme/{outcome}");
+        let head = "a".repeat(40);
+        let record = RepoRecord {
+            config_yaml: Some(CONFIG.into()),
+            ..make_repo(&repo)
+        };
+        store.upsert_repo(record.clone()).await.unwrap();
+        let usable = seed_repo_catalog(core, &repo, "main", Some(CONFIG));
+        core.set_relation_completeness(&repo, RelationCompleteness::complete());
+        let issue = IssueRecord {
+            labels: vec!["area: core".into(), "priority: p1".into()],
+            ..make_issue(&repo, 42, "open")
+        };
+        store.upsert_issue(issue).await.unwrap();
+        let lane = LaneRecord {
+            state: LaneState::Running,
+            pr_number: Some(PR),
+            ..starting_lane(&format!("attempt-{outcome}"), &repo, 42, 1)
+        };
+        store.insert_lane(lane).await.unwrap();
+        let pull = PullRecord {
+            closing_issues: vec![42],
+            ..make_pull(&repo, PR, &head, &"b".repeat(40))
+        };
+        writer.seed_pull(&repo, PR, MockPull::open(&pull.branch, &head, vec![42]));
+        writer.arm_pull(&repo, PR);
+        store.upsert_pull(pull).await.unwrap();
+        let approval = json!([
+            { "id": 1, "name": "Pair review", "state": "SUCCESS", "app_id": REVIEWER_APP_ID },
+        ]);
+        let update = PrHydrationUpdate {
+            head_sha: &head,
+            checks: Some(CheckSnapshot {
+                fence: core.check_fence(&repo, PR).await.unwrap(),
+                checks: serde_json::from_value(approval).unwrap(),
+            }),
+            reviews: None,
+        };
+        let applied = tracker.apply_pr_checks_and_reviews(&record, PR, update);
+        let VerificationResult::Applied { owed, .. } = applied.await.unwrap() else {
+            panic!("{outcome}: the approval was not applied");
+        };
+        assert_eq!(owed.len(), 1, "{outcome}: {owed:?}");
+        let arm_is_held = async || {
+            tracker.settle_all(&repo, &owed).await;
+            !store.owed_follow_ups(&repo).await.unwrap().is_empty()
+        };
+
+        let mut published = usable.clone();
+        published.complete = outcome != "incomplete";
+        writer.state().catalog = Some(published);
+        if outcome == "failed" {
+            writer.fail_when(is_catalog_query);
+        }
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let gate = (entered.clone(), release.clone());
+        writer.delay_answers(move |call| {
+            let (entered, release) = gate.clone();
+            is_catalog_query(call).then(|| {
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                }) as _
+            })
+        });
+        let (refreshed, ()) = tokio::join!(core.refresh_repo_catalog(&record), async {
+            entered.notified().await;
+            let failures = planning_failures(&daemon, &repo).await;
+            assert!(failures.is_empty(), "{outcome} in flight: {failures:#?}");
+            assert!(
+                rearm_lacks_catalog(&daemon, &repo, PR).await,
+                "{outcome} in flight"
+            );
+            assert!(arm_is_held().await, "{outcome} in flight");
+            release.notify_one();
+        });
+        assert_eq!(refreshed.is_err(), outcome == "failed", "{refreshed:?}");
+        writer.clear_faults();
+
+        if outcome != "usable" {
+            let failures = planning_failures(&daemon, &repo).await;
+            assert_eq!(failures.len(), 8, "{outcome} published: {failures:#?}");
+            assert!(
+                rearm_lacks_catalog(&daemon, &repo, PR).await,
+                "{outcome} published"
+            );
+            assert!(arm_is_held().await, "{outcome} published");
+            writer.state().catalog = Some(usable);
+            core.refresh_repo_catalog(&record).await.unwrap();
+        }
+        let failures = planning_failures(&daemon, &repo).await;
+        assert!(failures.is_empty(), "{outcome} recovered: {failures:#?}");
+        assert!(
+            !rearm_lacks_catalog(&daemon, &repo, PR).await,
+            "{outcome} recovered"
+        );
+        assert!(!arm_is_held().await, "{outcome} recovered");
+    }
+    daemon.shutdown().await.unwrap();
 }

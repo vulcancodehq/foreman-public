@@ -156,6 +156,7 @@ pub(crate) struct LoadedRepoState {
     pub late_conflict_disarms: BTreeMap<u64, LateConflictDisarmRecord>,
     pub relation_completeness: RelationCompleteness,
     pub repo_catalog: Option<RepoCatalog>,
+    pub repo_catalog_fresh: bool,
     pub now_utc: DateTime<Utc>,
     pub reviewer_app_id: Option<u64>,
 }
@@ -168,14 +169,17 @@ pub(crate) struct RepoCatalogCache {
 
 struct CachedRepoCatalog {
     generation: u64,
+    published_generation: Option<u64>,
     catalog: Option<RepoCatalog>,
 }
 
 impl RepoCatalogCache {
-    fn get(&self, key: &str) -> Option<RepoCatalog> {
-        self.entries
-            .get(key)
-            .and_then(|entry| entry.catalog.clone())
+    /// The last published catalog, and whether no newer refresh has started since.
+    fn snapshot(&self, key: &str) -> (Option<RepoCatalog>, bool) {
+        self.entries.get(key).map_or((None, false), |entry| {
+            let is_fresh = entry.published_generation == Some(entry.generation);
+            (entry.catalog.clone(), is_fresh)
+        })
     }
 
     fn set(&mut self, key: String, catalog: Option<RepoCatalog>) {
@@ -187,6 +191,7 @@ impl RepoCatalogCache {
                     key,
                     CachedRepoCatalog {
                         generation,
+                        published_generation: Some(generation),
                         catalog: Some(catalog),
                     },
                 );
@@ -202,10 +207,10 @@ impl RepoCatalogCache {
         self.next_generation = generation;
         let entry = self.entries.entry(key).or_insert(CachedRepoCatalog {
             generation,
+            published_generation: None,
             catalog: None,
         });
         entry.generation = generation;
-        entry.catalog = None;
         generation
     }
 
@@ -216,12 +221,21 @@ impl RepoCatalogCache {
         if entry.generation != generation {
             return false;
         }
+        entry.published_generation = Some(generation);
         entry.catalog = catalog;
         true
     }
 }
 
 impl LoadedRepoState {
+    /// Whether the catalog may authorize arming: usable for `default_branch`, with no newer
+    /// refresh started when this state was loaded.
+    pub(crate) fn catalog_authorizes_arming(&self, default_branch: &str) -> bool {
+        self.repo_catalog_fresh
+            && (self.repo_catalog.as_ref())
+                .is_some_and(|catalog| catalog.usable_for(default_branch))
+    }
+
     pub(crate) fn build_snapshot(&self, repo: &RepoRecord) -> Snapshot {
         build_snapshot(self.snapshot_input(repo))
     }
@@ -489,13 +503,18 @@ impl DaemonCore {
         guard.get(&key).copied().unwrap_or_default()
     }
 
-    /// Returns the cached live repository catalog, if a complete read populated it.
+    /// Returns the last published repository catalog, which a refresh in flight may be about to
+    /// replace. It does not authorize arming.
     pub fn repo_catalog(&self, repo: &str) -> Option<RepoCatalog> {
+        self.repo_catalog_snapshot(repo).0
+    }
+
+    fn repo_catalog_snapshot(&self, repo: &str) -> (Option<RepoCatalog>, bool) {
         let key = canonical_repo_key(repo);
         self.repo_catalog
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .snapshot(&key)
     }
 
     /// Replaces the in-memory repository catalog cache entry for `repo`.
@@ -508,7 +527,8 @@ impl DaemonCore {
     }
 
     /// Fetches the live catalog for `repo_rec.default_branch` and publishes it only if no newer
-    /// refresh started meanwhile. Failed or superseded reads never restore stale metadata.
+    /// refresh started meanwhile. Until then planning keeps the previous catalog. A failed read
+    /// clears it, and a superseded one changes nothing.
     pub(crate) async fn refresh_repo_catalog(
         &self,
         repo_rec: &RepoRecord,
@@ -656,6 +676,7 @@ impl DaemonCore {
                     .then_some((pr.number, e.files))
             })
             .collect();
+        let (repo_catalog, repo_catalog_fresh) = self.repo_catalog_snapshot(&repo_rec.repo);
         LoadedRepoState {
             issues,
             relations,
@@ -667,7 +688,8 @@ impl DaemonCore {
             main_commits: main_commits.map(main_commits_from_stored),
             late_conflict_disarms,
             relation_completeness: self.relation_completeness(&repo_rec.repo),
-            repo_catalog: self.repo_catalog(&repo_rec.repo),
+            repo_catalog,
+            repo_catalog_fresh,
             now_utc: self.clock.now_utc(),
             reviewer_app_id: self.reviewer_app_id(),
         }
@@ -1217,21 +1239,36 @@ mod tests {
         );
         let new =
             crate::test_support::complete_repo_catalog("main", Some("contract: 2\nareas: [app]\n"));
+        let key = "acme/app";
         let mut cache = RepoCatalogCache::default();
-        cache.set("acme/app".into(), Some(old.clone()));
-        let first = cache.begin("acme/app".into());
-        assert_eq!(cache.get("acme/app"), None);
-        let second = cache.begin("acme/app".into());
-        assert!(!cache.publish("acme/app", first, Some(old)));
-        assert_eq!(cache.get("acme/app"), None);
-        assert!(cache.publish("acme/app", second, Some(new.clone())));
-        assert_eq!(cache.get("acme/app"), Some(new.clone()));
+        assert_eq!(cache.snapshot(key), (None, false));
+        let initial = cache.begin(key.into());
+        assert_eq!(cache.snapshot(key), (None, false));
+        assert!(cache.publish(key, initial, Some(old.clone())));
+        assert_eq!(cache.snapshot(key), (Some(old.clone()), true));
 
-        let older_failure = cache.begin("acme/app".into());
-        let newer_success = cache.begin("acme/app".into());
-        assert!(!cache.publish("acme/app", older_failure, None));
-        assert!(cache.publish("acme/app", newer_success, Some(new.clone())));
-        assert_eq!(cache.get("acme/app"), Some(new));
+        let first = cache.begin(key.into());
+        assert_eq!(cache.snapshot(key), (Some(old.clone()), false));
+        let second = cache.begin(key.into());
+        assert!(!cache.publish(key, first, Some(new.clone())));
+        assert_eq!(cache.snapshot(key), (Some(old), false));
+        assert!(cache.publish(key, second, Some(new.clone())));
+        assert_eq!(cache.snapshot(key), (Some(new.clone()), true));
+
+        let older_failure = cache.begin(key.into());
+        let newer_success = cache.begin(key.into());
+        assert!(cache.publish(key, newer_success, Some(new.clone())));
+        assert!(!cache.publish(key, older_failure, None));
+        assert_eq!(cache.snapshot(key), (Some(new.clone()), true));
+
+        let latest_failure = cache.begin(key.into());
+        assert!(cache.publish(key, latest_failure, None));
+        assert_eq!(cache.snapshot(key).0, None);
+
+        cache.set(key.into(), Some(new.clone()));
+        assert_eq!(cache.snapshot(key), (Some(new), true));
+        cache.set(key.into(), None);
+        assert_eq!(cache.snapshot(key), (None, false));
     }
 
     #[test]

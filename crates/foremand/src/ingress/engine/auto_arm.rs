@@ -201,15 +201,11 @@ fn approval_config(config_yaml: &str) -> ForemandResult<Option<ForemanConfig>> {
 }
 
 fn require_catalog_for_arming(repo: &RepoRecord, state: &LoadedRepoState) -> ForemandResult<()> {
-    if state
-        .repo_catalog
-        .as_ref()
-        .is_some_and(|catalog| catalog.usable_for(&repo.default_branch))
-    {
+    if state.catalog_authorizes_arming(&repo.default_branch) {
         return Ok(());
     }
     Err(ForemandError::Plan(format!(
-        "repo-catalog-unavailable: repository catalog metadata for {} on {} is unavailable or incomplete",
+        "repo-catalog-unavailable: repository catalog metadata for {} on {} is unavailable, incomplete or being refreshed",
         repo.repo, repo.default_branch
     )))
 }

@@ -83,12 +83,29 @@ impl FromStr for CheckPublicKey {
     }
 }
 
+/// What motivated a check. It grants no authority.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CheckRefs {
+    #[serde(default)]
+    pub pr: Option<u64>,
+    #[serde(default)]
+    pub issue: Option<u64>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub doc: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CheckSchedule {
     pub check_id: String,
     pub not_before: String,
     pub deadline: String,
     pub target_issue: Option<u64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub refs: Option<CheckRefs>,
     pub spec: Value,
 }
 
@@ -268,6 +285,50 @@ pub fn verify_check_result(
     Ok(record.verdict)
 }
 
+/// Returns whether a result may record `value` as an `observed` string.
+pub fn is_observed_token(value: &str) -> bool {
+    value.len() <= 64 && static_regex!(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$").is_match(value)
+}
+
+fn check_evidence(spec: &Value, result: &Value) -> Result<(), CheckError> {
+    let refuse = |reason: String| Err(CheckError::Invalid(reason));
+    let asserted = |metric: &str| {
+        let mut assertions = spec["assertions"].as_array().into_iter().flatten();
+        assertions.any(|assertion| assertion["metric"] == metric)
+    };
+    let mut observed = result["observed"].as_object().into_iter().flatten();
+    if let Some((metric, _)) = observed.find(|(name, value)| value.is_string() && !asserted(name)) {
+        return refuse(format!("no assertion names the observed string {metric}"));
+    }
+    let Some(sample) = result.get("sample") else {
+        return Ok(());
+    };
+    let forbidden: &[&str] = match (spec["probe"].as_str(), spec["target"]["kind"].as_str()) {
+        (Some("github"), Some("check_run")) => &["deployed_sha", "deployed_at"],
+        (Some("github"), _) => &["deployed_sha", "deployed_at", "run_id"],
+        (Some("telemetry"), _) => &["run_id"],
+        _ => return refuse("the probe takes no sample".to_owned()),
+    };
+    match forbidden.iter().find(|key| sample.get(key).is_some()) {
+        Some(key) => refuse(format!("the probe takes no sample.{key}")),
+        None => Ok(()),
+    }
+}
+
+/// Validates a result like [`verify_check_result`], and its `observed` strings and `sample`
+/// against the probe and assertions of `schedule`, the payload that `digest` identifies.
+pub fn verify_check_result_for_schedule(
+    repo: &RepoSlug,
+    anchor: u64,
+    bound: (&str, &str),
+    schedule: &Value,
+    result: &Value,
+) -> Result<CheckVerdict, CheckError> {
+    let verdict = verify_check_result(repo, anchor, bound, result)?;
+    check_evidence(&schedule["spec"], result)?;
+    Ok(verdict)
+}
+
 /// Returns the single-line HTML comment marker of a valid result.
 pub fn render_result_marker(result: &Value) -> Result<String, CheckError> {
     let record = parse_result(result)?;
@@ -393,16 +454,18 @@ impl CheckHistory {
 
     fn apply_result(
         &mut self,
+        (repo, anchor): (&RepoSlug, u64),
         comment_id: u64,
-        record: &ResultRecord,
+        check_id: &str,
         result: Value,
-    ) -> Result<(), &'static str> {
-        let check = self.pending(&record.check_id)?;
-        if check.schedule_digest != record.schedule_digest {
-            return Err("the result names other schedule terms");
-        }
+    ) -> Result<(), String> {
+        let check = self.pending(check_id)?;
+        let bound = (check_id, check.schedule_digest.as_str());
+        let verdict =
+            verify_check_result_for_schedule(repo, anchor, bound, &check.schedule, &result)
+                .map_err(|error| error.to_string())?;
         check.summary.state = CheckState::Completed;
-        check.summary.verdict = Some(record.verdict);
+        check.summary.verdict = Some(verdict);
         check.result_comment_id = Some(comment_id);
         check.result = Some(result);
         Ok(())
@@ -457,8 +520,9 @@ pub fn fold_check_history(
         let (check_id, applied) = match entry {
             Err(reason) => (None, Err(reason)),
             Ok(Entry::Result(record, result)) => {
-                let applied = history.apply_result(comment_id, &record, result);
-                (Some(record.check_id), applied.map_err(str::to_owned))
+                let origin = (repo, anchor);
+                let applied = history.apply_result(origin, comment_id, &record.check_id, result);
+                (Some(record.check_id), applied)
             }
             Ok(Entry::Signed(verified)) => {
                 let check_id = verified.record.check_id().to_owned();

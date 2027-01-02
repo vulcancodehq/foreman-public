@@ -274,13 +274,37 @@ pub fn validate_confirmation_result(value: &Value) -> Result<(), String> {
 }
 
 /// Validates a `foreman-check:v1` schedule or cancellation against `foreman-check.schema.json`.
+/// Also refuses control characters and HTML comment delimiters in `summary`, and `.` or `..`
+/// segments in `refs.doc`.
 pub fn validate_check_record(value: &Value) -> Result<(), String> {
-    validate_schema("foreman-check", value)
+    validate_schema("foreman-check", value)?;
+    if let Some(summary) = value["summary"].as_str() {
+        if summary.contains(char::is_control) {
+            return Err("/summary has a control character".to_owned());
+        }
+        if summary.contains("<!--") || summary.contains("-->") {
+            return Err("/summary has an HTML comment delimiter".to_owned());
+        }
+    }
+    if let Some(doc) = value["refs"]["doc"].as_str()
+        && doc.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(format!("/refs/doc {doc} has a . or .. segment"));
+    }
+    Ok(())
 }
 
-/// Validates a `foreman-check-result:v1` record against `foreman-check-result.schema.json`.
+/// Validates a `foreman-check-result:v1` record against `foreman-check-result.schema.json`, and
+/// its `sample.data_day` as a calendar date. Rules that depend on the schedule are checked by
+/// [`verify_check_result_for_schedule`](crate::check::verify_check_result_for_schedule).
 pub fn validate_check_result(value: &Value) -> Result<(), String> {
-    validate_schema("foreman-check-result", value)
+    validate_schema("foreman-check-result", value)?;
+    match value["sample"]["data_day"].as_str() {
+        Some(day) if !is_valid_calendar_date(day) => {
+            Err(format!("/sample/data_day {day} is not a calendar date"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a check record whose `target_issue` is the repository's control or observations issue.

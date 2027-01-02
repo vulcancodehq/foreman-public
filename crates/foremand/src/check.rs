@@ -10,7 +10,8 @@ use foreman_contract::body::{
 };
 use foreman_contract::check::{
     CheckError, CheckHistory, CheckPublicKey, CheckRecord, CheckSchedule, VerifiedCheck,
-    fold_check_history, render_result_marker, verify_check_marker, verify_check_result,
+    fold_check_history, render_result_marker, verify_check_marker,
+    verify_check_result_for_schedule,
 };
 use foreman_contract::schema::validate_check_target_issue;
 use foreman_contract::vocab::{area_label, vocabulary};
@@ -773,8 +774,10 @@ pub async fn handle_check_record_outcome(
         ));
     };
     let bound = (schedule.check_id.as_str(), verified.digest.as_str());
-    let verdict = verify_check_result(&ledger.repo, ledger.issue, bound, &p.result)
-        .map_err(refused_record)?;
+    let terms = &verified.payload;
+    let verdict =
+        verify_check_result_for_schedule(&ledger.repo, ledger.issue, bound, terms, &p.result)
+            .map_err(refused_record)?;
     let marker = render_result_marker(&p.result).map_err(refused_record)?;
     let github = GitHubGateway::for_repo(core, ledger.repo.as_str())?;
     let _guard = ledger.lock(core).await;

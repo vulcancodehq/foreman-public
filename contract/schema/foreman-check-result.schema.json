@@ -34,13 +34,47 @@
     "verdict": { "enum": ["passed", "failed", "expired", "inconclusive"] },
     "evaluated_at": { "type": "string", "format": "date-time" },
     "observed": {
-      "description": "Scalar metrics by name. Strings are refused so that a result carries no prose.",
+      "description": "Scalar metrics by name. A string is one bounded lowercase token, so that a result carries no prose, and names a metric that the schedule asserts.",
       "type": "object",
       "propertyNames": {
         "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
         "maxLength": 200
       },
-      "additionalProperties": { "type": ["number", "boolean"] }
+      "additionalProperties": {
+        "type": ["number", "boolean", "string"],
+        "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+        "maxLength": 64
+      }
+    },
+    "sample": {
+      "description": "Provenance of the sample that settled the check. A reminder has none.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sampled_at"],
+      "properties": {
+        "sampled_at": { "type": "string", "format": "date-time" },
+        "started_at": { "type": "string", "format": "date-time" },
+        "finish_at": { "type": "string", "format": "date-time" },
+        "data_day": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "run_id": {
+          "description": "The GitHub check run; only for a github probe of a check_run.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "deployed_sha": {
+          "description": "Never for a github probe.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{7,40}$"
+        },
+        "deployed_at": {
+          "description": "Never for a github probe.",
+          "type": "string",
+          "format": "date-time"
+        }
+      }
     },
     "filed_issue": { "type": "integer", "minimum": 1 },
     "linked_issue": { "type": "integer", "minimum": 1 }

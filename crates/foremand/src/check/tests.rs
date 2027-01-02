@@ -362,6 +362,38 @@ async fn an_outcome_is_written_only_for_its_signed_pending_schedule() {
 }
 
 #[tokio::test]
+async fn an_outcome_carries_only_the_evidence_its_schedule_allows() {
+    let spec = json!({
+        "probe": "github", "judge_mode": "never",
+        "on_pass": "record_only", "on_fail": "notify_only",
+        "target": {"kind": "check_run", "name": "CI"},
+        "assertions": [{"metric": "conclusion", "op": "eq", "value": "success"}]
+    });
+    let check_run = with(&schedule(), "/spec", spec);
+    let pr = with(
+        &check_run,
+        "/spec/target",
+        json!({"kind": "pr", "number": 3}),
+    );
+    let sample = json!({"sampled_at": "2027-01-11T00:00:00Z", "run_id": 91});
+    for (case, schedule, metric, accepted) in [
+        ("asserted token and run", &check_run, "conclusion", true),
+        ("unasserted token", &check_run, "title", false),
+        ("run of another target", &pr, "conclusion", false),
+    ] {
+        let fixture = Fixture::new().await;
+        let marker = fixture.sign(schedule);
+        fixture.seed_comment(&marker);
+        let mut result = with(&passed(schedule), "/observed", json!({metric: "success"}));
+        result["sample"] = sample.clone();
+        let recorded = fixture.record(&marker, result, CheckDeliveryTarget::Both);
+        assert_eq!(recorded.await.is_ok(), accepted, "{case}");
+        let writes = fixture.github.write_count();
+        assert_eq!(writes, usize::from(accepted), "{case}");
+    }
+}
+
+#[tokio::test]
 async fn each_outcome_destination_reports_its_own_delivery() {
     let silent = with(&schedule(), "/spec/on_pass", json!("record_only"));
     let commenting = schedule();

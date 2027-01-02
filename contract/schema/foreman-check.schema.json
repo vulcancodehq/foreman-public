@@ -29,6 +29,24 @@
       "description": "Names the failure, to link an open Bug for it instead of filing a duplicate.",
       "$ref": "#/$defs/identifier"
     },
+    "refs": {
+      "description": "What motivated the check. Grants no authority.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "pr": { "type": "integer", "minimum": 1 },
+        "issue": { "type": "integer", "minimum": 1 },
+        "commit": { "$ref": "#/$defs/sha" },
+        "doc": {
+          "description": "Repository-relative path without . or .. segments.",
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\\.md$"
+        }
+      }
+    },
     "spec": {
       "oneOf": [
         {
@@ -201,6 +219,13 @@
           "type": "integer",
           "minimum": 1
         },
+        "summary": {
+          "description": "Why the check exists: one line without control characters or HTML comment delimiters. Grants no authority.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "refs": { "$ref": "#/$defs/refs" },
         "spec": { "$ref": "#/$defs/spec" }
       }
     },

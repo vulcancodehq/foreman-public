@@ -111,7 +111,16 @@ For each lifecycle, scan default-branch commits newest-first for the latest deci
   - A `github` probe names one `target`: a `pr` or `issue` by `number`, a `check_run` by `name` and optional `ref`, or a `commit` by `sha`. A `telemetry` probe names one allowlisted `view`, never a query. A `reminder` takes no probe inputs.
   - `github` and `telemetry` probes declare 1–32 `assertions` of `metric`, `op` and `value`. `eq` and `ne` compare a number, boolean or short string; `lt`, `lte`, `gt` and `gte` compare a number. Code evaluates them, and a judge MUST NOT overturn one that fails.
   - Their optional `ready_when` holds evaluation until every listed condition is met: `min_finish_at`, `data_day`, `deployed_sha`, `deployed_before_start` and `max_sample_age_secs`.
-- [`schema/foreman-check-result.schema.json`](schema/foreman-check-result.schema.json) (`urn:foreman:check-result:1`, marker `foreman-check-result:v1`) records the verdict and numeric or boolean metrics for the schedule named by `schedule_digest`. It carries no prose.
+  - Optional `summary` (one line of 1–240 characters) and `refs` (any of `pr`, `issue`, `commit` and `doc`, a relative `.md` path of at most 200 characters) record why the check exists. They grant no authority and MUST NOT change how a check is evaluated, delivered or filed. A `summary` MUST NOT hold control characters or HTML comment delimiters, and a `doc` MUST NOT hold `.` or `..` segments.
+- [`schema/foreman-check-result.schema.json`](schema/foreman-check-result.schema.json) (`urn:foreman:check-result:1`, marker `foreman-check-result:v1`) records the verdict and the observed metrics for the schedule named by `schedule_digest`. It carries no prose.
+  - An `observed` value is a number, a boolean or a token: a string of at most 64 characters that matches `^[a-z0-9]+(?:[._-][a-z0-9]+)*$`. A token MUST belong to a metric that an assertion of the schedule names. Accepted trade-off: a compromised source can still publish a hyphenated or domain-shaped token of up to 64 characters in an asserted metric, so readers MUST render tokens in code spans, which GitHub does not link.
+  - Optional `sample` records where the settling sample came from: `sampled_at`, and optionally `started_at`, `finish_at`, `data_day` (a real calendar date), `run_id`, `deployed_sha` and `deployed_at`. A `reminder` result MUST NOT carry a `sample`. A `github` result MUST NOT carry `deployed_sha` or `deployed_at`. Only a `github` result whose target is a `check_run` MAY carry `run_id`, the GitHub check run.
+  - `foremand` refuses to post a result that breaks these rules, and every reader of the ledger ignores one as an anomaly.
+
+**Readers first.** Earlier releases refuse tokens, `sample`, `summary` and `refs`, because both formats are closed. Both stay at version 1, and records without these fields stay valid. Before these fields are used in a repository:
+
+1. Upgrade every `foremand` and every `foreman-coordinatord` that reads the repository before any coordinator emits tokens or `sample`.
+2. Upgrade all of them and every signing workstation before anyone publishes a schedule with `summary` or `refs`.
 
 The founder's signature on a schedule with `on_fail: file_issue` is the authority to file an issue for that check's failure. It covers that `check_id` only and grants no other filing, closing or editing. This authority is independent of `foreman measure` (§6.2), whose tickets, confirmations and Bugs are unchanged: neither one authorizes the other.
 

@@ -161,6 +161,135 @@ fn a_valid_signature_does_not_excuse_an_invalid_record_or_marker() {
 }
 
 #[test]
+fn a_schedule_exposes_its_optional_context() {
+    let bare = schedule("a");
+    let mut described = edited(&bare, "summary", json!("Watch p95"));
+    described["refs"] = json!({"pr": 5, "doc": "docs/a.md"});
+    let refs = CheckRefs {
+        pr: Some(5),
+        issue: None,
+        commit: None,
+        doc: Some("docs/a.md".to_owned()),
+    };
+    for (record, summary, refs) in [
+        (bare, None, None),
+        (described, Some("Watch p95".to_owned()), Some(refs)),
+    ] {
+        let CheckRecord::Schedule(parsed) = CheckRecord::parse(&record).unwrap() else {
+            panic!("{record}");
+        };
+        assert_eq!((parsed.summary, parsed.refs), (summary, refs));
+    }
+}
+
+#[test]
+fn observed_tokens_match_the_result_schema() {
+    for (value, valid) in [
+        ("timed_out".to_owned(), true),
+        ("a".repeat(64), true),
+        ("a".repeat(65), false),
+        (String::new(), false),
+        ("Success".to_owned(), false),
+        ("looks fine".to_owned(), false),
+        ("a\n".to_owned(), false),
+    ] {
+        assert_eq!(is_observed_token(&value), valid, "{value:?}");
+        let record = edited(&result(&schedule("a")), "observed", json!({"m": value}));
+        assert_eq!(validate_check_result(&record).is_ok(), valid, "{value:?}");
+    }
+}
+
+#[test]
+fn a_result_carries_only_the_evidence_its_schedule_allows() {
+    let key = key();
+    let public: CheckPublicKey = key.public_key().parse().unwrap();
+    let probe = |probe: &str, inputs: Value| {
+        let mut spec = json!({
+            "probe": probe, "judge_mode": "never",
+            "on_pass": "record_only", "on_fail": "notify_only"
+        });
+        for (name, value) in inputs.as_object().unwrap() {
+            spec[name] = value.clone();
+        }
+        edited(&schedule("a"), "spec", spec)
+    };
+    let assertions = json!([
+        {"metric": "conclusion", "op": "ne", "value": "failure"},
+        {"metric": "conclusion", "op": "ne", "value": "cancelled"}
+    ]);
+    let github = |target| {
+        probe(
+            "github",
+            json!({"target": target, "assertions": assertions}),
+        )
+    };
+    let telemetry = probe(
+        "telemetry",
+        json!({"view": "step.latency", "assertions": assertions}),
+    );
+    let check_run = github(json!({"kind": "check_run", "name": "CI"}));
+    let issue = github(json!({"kind": "issue", "number": 3}));
+    let pr = github(json!({"kind": "pr", "number": 3}));
+    let commit = github(json!({"kind": "commit", "sha": "abc1234"}));
+    let reminder = probe("reminder", json!({}));
+    let sample = |key: &str, value: Value| {
+        let mut sample = json!({"sampled_at": "2027-01-11T00:00:00Z"});
+        sample[key] = value;
+        ("sample", sample)
+    };
+    let timed = sample("data_day", json!("2027-01-10"));
+    let run = sample("run_id", json!(91));
+    let sha = sample("deployed_sha", json!("abc1234"));
+    let deployed = sample("deployed_at", json!("2027-01-10T00:00:00Z"));
+    let token = ("observed", json!({"conclusion": "success"}));
+    let unasserted = ("observed", json!({"conclusion": "success", "other": "x"}));
+    let scalars = ("observed", json!({"other": 1, "fresh": true}));
+
+    for (case, schedule, (field, value), valid) in [
+        ("token for a repeated metric", &telemetry, &token, true),
+        ("unasserted token", &telemetry, &unasserted, false),
+        ("unasserted scalars", &telemetry, &scalars, true),
+        ("token on a reminder", &reminder, &token, false),
+        ("scalars on a reminder", &reminder, &scalars, true),
+        ("sample on a reminder", &reminder, &timed, false),
+        ("telemetry sample", &telemetry, &timed, true),
+        ("telemetry deployed_sha", &telemetry, &sha, true),
+        ("telemetry deployed_at", &telemetry, &deployed, true),
+        ("telemetry run_id", &telemetry, &run, false),
+        ("check_run sample", &check_run, &timed, true),
+        ("check_run run_id", &check_run, &run, true),
+        ("github deployed_sha", &check_run, &sha, false),
+        ("github deployed_at", &check_run, &deployed, false),
+        ("issue run_id", &issue, &run, false),
+        ("pr run_id", &pr, &run, false),
+        ("commit run_id", &commit, &run, false),
+    ] {
+        let result = edited(&result(schedule), field, value.clone());
+        let digest = canonical_json_digest(schedule);
+        let bound = ("a", digest.as_str());
+        match verify_check_result_for_schedule(&repo(), ANCHOR, bound, schedule, &result) {
+            Ok(verdict) => assert!(valid && verdict == CheckVerdict::Passed, "{case}"),
+            Err(CheckError::Invalid(_)) => assert!(!valid, "{case}"),
+            Err(error) => panic!("{case}: {error}"),
+        }
+
+        let signed = sign_check_marker(&key, schedule).unwrap();
+        let posted = render_result_marker(&result).unwrap();
+        let comments = [comment(1, signed, None), comment(2, posted, Some(APP))];
+        let comments = decode_issue_comments(&comments).unwrap();
+        let history = fold_check_history(&repo(), ANCHOR, &comments, &public, APP);
+        let (state, flagged) = if valid {
+            (CheckState::Completed, vec![])
+        } else {
+            (CheckState::Scheduled, vec![2])
+        };
+        assert_eq!(history.checks[0].summary.state, state, "{case}");
+        let anomalies: Vec<_> = history.anomalies.iter().map(|a| a.comment_id).collect();
+        assert_eq!(anomalies, flagged, "{case}");
+    }
+}
+
+#[test]
 fn comments_decode_only_when_every_field_is_well_formed() {
     let good = comment(5, "text", Some(APP));
     let decoded = decode_issue_comments(&[good.clone(), comment(6, "", None)]).unwrap();

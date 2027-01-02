@@ -414,7 +414,8 @@ fn check_records_accept_only_the_closed_v1_vocabulary() {
     let schedule = json!({
         "version": 1, "op": "schedule", "repo": "acme/app", "issue": 2, "check_id": "slow-step.1",
         "not_before": "2027-01-10T00:00:00Z", "deadline": "2027-01-12T00:00:00Z",
-        "target_issue": 7,
+        "target_issue": 7, "summary": "Watch p95 after the index change",
+        "refs": {"pr": 5, "issue": 4, "commit": "abc1234", "doc": "docs/rfcs/a-1.v2.md"},
         "spec": {
             "probe": "reminder", "judge_mode": "never",
             "on_pass": "record_only", "on_fail": "notify_only"
@@ -427,15 +428,21 @@ fn check_records_accept_only_the_closed_v1_vocabulary() {
         "version": 1, "repo": "acme/app", "issue": 2, "check_id": "slow-step.1",
         "schedule_digest": "a".repeat(64), "verdict": "passed",
         "evaluated_at": "2027-01-11T00:00:00Z",
-        "observed": {"p95_ms": 41.5, "fresh": true}, "filed_issue": 9, "linked_issue": 8
+        "observed": {"p95_ms": 41.5, "fresh": true, "conclusion": "timed_out"},
+        "sample": {
+            "sampled_at": "2027-01-11T00:00:00Z", "started_at": "2027-01-10T22:00:00Z",
+            "finish_at": "2027-01-10T23:00:00Z", "data_day": "2027-01-10", "run_id": 91,
+            "deployed_sha": "abc1234", "deployed_at": "2027-01-10T21:00:00Z"
+        },
+        "filed_issue": 9, "linked_issue": 8
     });
     type Validate = fn(&Value) -> Result<(), String>;
     const CHECK: Validate = validate_check_record;
     const RESULT: Validate = validate_check_result;
     for (validate, record, optional) in [
-        (CHECK, &schedule, &["target_issue"][..]),
+        (CHECK, &schedule, &["target_issue", "summary", "refs"][..]),
         (CHECK, &cancel, &[]),
-        (RESULT, &result, &["filed_issue", "linked_issue"]),
+        (RESULT, &result, &["sample", "filed_issue", "linked_issue"]),
     ] {
         validate(record).unwrap();
         for key in record.as_object().unwrap().keys() {
@@ -478,6 +485,8 @@ fn check_records_accept_only_the_closed_v1_vocabulary() {
         (CHECK, &schedule, "deadline", json!("soon")),
         (CHECK, &schedule, "note", json!("prose")),
         (CHECK, &cancel, "deadline", json!("2027-01-12T00:00:00Z")),
+        (CHECK, &cancel, "summary", json!("why")),
+        (CHECK, &cancel, "refs", json!({"pr": 5})),
         (RESULT, &result, "verdict", json!("maybe")),
         (RESULT, &result, "schedule_digest", json!("abc")),
         (
@@ -491,6 +500,122 @@ fn check_records_accept_only_the_closed_v1_vocabulary() {
         let mut edited = record.clone();
         edited[key] = value;
         assert!(validate(&edited).is_err(), "{edited}");
+    }
+}
+
+#[test]
+fn check_context_and_evidence_fields_are_bounded() {
+    let schedule = json!({
+        "version": 1, "op": "schedule", "repo": "acme/app", "issue": 2, "check_id": "c",
+        "not_before": "2027-01-10T00:00:00Z", "deadline": "2027-01-12T00:00:00Z",
+        "spec": {
+            "probe": "reminder", "judge_mode": "never",
+            "on_pass": "record_only", "on_fail": "notify_only"
+        }
+    });
+    let result = json!({
+        "version": 1, "repo": "acme/app", "issue": 2, "check_id": "c",
+        "schedule_digest": "a".repeat(64), "verdict": "passed",
+        "evaluated_at": "2027-01-11T00:00:00Z", "observed": {}
+    });
+    let accepts = |field: &str, value: &Value| {
+        let is_record = matches!(field, "summary" | "refs");
+        let mut edited = if is_record { &schedule } else { &result }.clone();
+        edited[field] = value.clone();
+        if is_record {
+            validate_check_record(&edited).is_ok()
+        } else {
+            validate_check_result(&edited).is_ok()
+        }
+    };
+
+    for (summary, valid) in [
+        ("é".repeat(240), true),
+        ("a <b> -- c".into(), true),
+        (String::new(), false),
+        ("é".repeat(241), false),
+        ("two\nlines".into(), false),
+        ("tab\there".into(), false),
+        ("bell\u{7}".into(), false),
+        ("next\u{85}line".into(), false),
+        ("open <!-- x".into(), false),
+        ("close --> x".into(), false),
+    ] {
+        assert_eq!(accepts("summary", &json!(summary)), valid, "{summary:?}");
+    }
+
+    for (refs, valid) in [
+        (json!({"pr": 1}), true),
+        (json!({"issue": 1}), true),
+        (json!({"commit": "a".repeat(40)}), true),
+        (json!({}), false),
+        (json!({"pr": 0}), false),
+        (json!({"issue": "1"}), false),
+        (json!({"commit": "main"}), false),
+        (json!({"url": "https://example.com"}), false),
+    ] {
+        assert_eq!(accepts("refs", &refs), valid, "{refs}");
+    }
+
+    for (doc, valid) in [
+        ("README.md".to_owned(), true),
+        ("docs/.hidden/a..b.md".to_owned(), true),
+        (format!("{}.md", "a".repeat(197)), true),
+        (format!("{}.md", "a".repeat(198)), false),
+        (".md".to_owned(), false),
+        ("/docs/a.md".to_owned(), false),
+        ("docs//a.md".to_owned(), false),
+        ("./a.md".to_owned(), false),
+        ("docs/./a.md".to_owned(), false),
+        ("../a.md".to_owned(), false),
+        ("docs/../a.md".to_owned(), false),
+        ("docs/a b.md".to_owned(), false),
+        ("docs/a.txt".to_owned(), false),
+    ] {
+        assert_eq!(accepts("refs", &json!({"doc": doc})), valid, "{doc:?}");
+    }
+
+    for (observed, valid) in [
+        (json!("success"), true),
+        (json!("v1.2_rc-3"), true),
+        (json!("a".repeat(64)), true),
+        (json!("a".repeat(65)), false),
+        (json!(""), false),
+        (json!("Success"), false),
+        (json!("looks fine"), false),
+        (json!("https://example.com"), false),
+        (json!("a..b"), false),
+        (json!("-a"), false),
+        (json!("a\n"), false),
+        (json!(null), false),
+        (json!(["a"]), false),
+    ] {
+        let metric = json!({"conclusion": observed});
+        assert_eq!(accepts("observed", &metric), valid, "{metric}");
+    }
+
+    assert!(accepts(
+        "sample",
+        &json!({"sampled_at": "2027-01-11T00:00:00Z"})
+    ));
+    assert!(!accepts("sample", &json!({"run_id": 1})));
+    for (key, value, valid) in [
+        ("data_day", json!("2028-02-29"), true),
+        ("data_day", json!("2027-02-29"), false),
+        ("data_day", json!("2027-13-01"), false),
+        ("data_day", json!("2027-1-1"), false),
+        ("run_id", json!(0), false),
+        ("run_id", json!("1"), false),
+        ("deployed_sha", json!("ABC1234"), false),
+        ("sampled_at", json!("yesterday"), false),
+        ("started_at", json!("yesterday"), false),
+        ("finish_at", json!("yesterday"), false),
+        ("deployed_at", json!("yesterday"), false),
+        ("note", json!("prose"), false),
+    ] {
+        let mut sample = json!({"sampled_at": "2027-01-11T00:00:00Z"});
+        sample[key] = value;
+        assert_eq!(accepts("sample", &sample), valid, "{sample}");
     }
 }
 

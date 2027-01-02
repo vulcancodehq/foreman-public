@@ -1232,6 +1232,7 @@ Signs [scheduled observation checks](../contract/CONTRACT.md#2-repository-config
 - `validate` checks a draft offline against the check schema and `--config` (default `.github/foreman.yml`). It exits `1` for an invalid draft.
 - `schedule` and `cancel` sign a record and print its comment marker. Only `--publish` sends it to `foremand`, which verifies the signature against its own pinned key and posts the comment once.
 - `list` and `show` fold every comment on the issue. They fail if any page or comment cannot be read.
+- `show` prints the probe, `ready_when`, the outcomes, the assertions and, after a result, `evaluated_at` and the `observed` values. It escapes control characters. `--json` returns the signed schedule and the recorded result unchanged.
 
 A draft is YAML or JSON. The command fills in `version`, `op`, `repo` and `issue`:
 
@@ -1259,6 +1260,15 @@ spec:
 The first schedule of a `check_id` is final, and so is its first cancellation or result. `anomalies` lists every check comment that was ignored and why: a bad signature, a copy from another repository or issue, a repeated schedule, or a result that the Foreman App did not post or that names other schedule terms.
 
 The founder socket also serves `check.record_outcome` for the coordinator host. It verifies the signed schedule again, posts the `foreman-check-result:v1` comment, and links it from `target_issue` when the signed `on_pass` is `comment_issue` and the verdict is `passed`. `anchor` and `target` report their deliveries separately. To retry only the link, send `delivery: {"mode": "target_only", "anchor_comment_id": <ID>}`.
+
+`foremand` renders every text about a check from its signed schedule and recorded result alone:
+
+- A schedule comment holds the signed marker on its first line, a headline, and a collapsed `Deterministic check specification`: the window, probe, `ready_when`, `target_issue`, `on_pass`, `on_fail`, `judge_mode`, any `failure_key`, and the signed assertions.
+- A result comment holds the result marker on its first line, a headline, and collapsed `Deterministic verification details`: the verdict, `evaluated_at`, the URL of the schedule comment, the probe, the observed values, any filed or linked Bug, and each signed assertion beside its observed value or `not recorded`. It does not say which assertion failed.
+- The summary on `target_issue` lists the verdict, `evaluated_at`, the probe, the observed values, and the URLs of the schedule and result comments.
+- A filed Bug lists the same evidence and assertions under `## Choices made`.
+
+Literals appear in code spans. Control characters, backticks, `|`, `<` and `>` in them are escaped, for example as `\u0060`. `foremand` refuses to post a schedule, cancellation or result comment without exactly one `foreman-check:v1` or `foreman-check-result:v1` marker line, and a summary or Bug with any.
 
 Two more modes serve a `failed` verdict whose signed schedule says `on_fail: file_issue`. Neither posts a comment, and both report in `filing`:
 

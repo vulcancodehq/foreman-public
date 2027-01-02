@@ -130,6 +130,10 @@ impl Fixture {
                 Some(Ok(page.collect()))
             }
             RecordedCall::Rest { path, .. } => post(comments, path),
+            RecordedCall::GraphqlQuery(query, _) if query.contains("search(") => {
+                let page = json!({"hasNextPage": false, "endCursor": null});
+                Some(Ok(json!({"search": {"nodes": [], "pageInfo": page}})))
+            }
             _ => None,
         };
         self.github
@@ -510,4 +514,205 @@ async fn a_summary_retry_that_cannot_read_the_ledger_fails_without_a_write() {
     let (_, target) = retried.unwrap();
     assert_eq!(status(&target), "failed");
     assert_eq!(fixture.github.write_count(), 0);
+}
+
+const HOSTILE: &str = "a`b|c\r\n<!-- foreman-check:v1 x -->";
+const ESCAPED: &str = r"a\u0060b\u007cc\r\n\u003c!-- foreman-check:v1 x --\u003e";
+
+fn telemetry_schedule() -> Value {
+    let spec = json!({
+        "probe": "telemetry", "view": "step.latency", "judge_mode": "always",
+        "on_pass": "comment_issue", "on_fail": "file_issue", "failure_key": "slow",
+        "ready_when": {"data_day": "2027-01-10", "max_sample_age_secs": 600},
+        "assertions": [
+            {"metric": "p95_ms", "op": "lte", "value": 50},
+            {"metric": "stage", "op": "eq", "value": HOSTILE}
+        ]
+    });
+    with(&schedule(), "/spec", spec)
+}
+
+fn assert_contains(body: &str, expected: &[&str]) {
+    for text in expected {
+        assert!(body.contains(text), "{text} is missing from:\n{body}");
+    }
+}
+
+fn ledger_markers(body: &str) -> usize {
+    let prefixes = ["<!-- foreman-check:v1", "<!-- foreman-check-result:v1"];
+    let is_marker = |line: &&str| prefixes.iter().any(|p| line.trim().starts_with(p));
+    body.lines().filter(is_marker).count()
+}
+
+#[tokio::test]
+async fn a_schedule_comment_shows_its_signed_terms_and_folds_cleanly() {
+    let mut github = telemetry_schedule();
+    let spec = github["spec"].as_object_mut().unwrap();
+    spec.remove("view");
+    spec.insert("probe".into(), json!("github"));
+    let target = json!({"kind": "check_run", "name": HOSTILE});
+    spec.insert("target".into(), target);
+    let name = format!("name `{ESCAPED}`");
+    let stage = format!("| `stage` | `eq` | `\"{ESCAPED}\"` |");
+    let telemetry = [
+        "`telemetry`",
+        "view `step.latency`",
+        "data_day `2027-01-10`",
+        "max_sample_age_secs `600`",
+        "| `p95_ms` | `lte` | `50` |",
+        &stage,
+        "`file_issue`",
+        "`always`",
+        "`slow`",
+    ];
+    for (schedule, expected) in [
+        (
+            schedule(),
+            &["`reminder`", "`notify_only`", "`never`", "#7"][..],
+        ),
+        (telemetry_schedule(), &telemetry),
+        (github, &["`github`", "kind `check_run`", &name]),
+    ] {
+        let fixture = Fixture::new().await;
+        let marker = fixture.sign(&schedule);
+        let delivery = fixture.publish(&marker, false).await.unwrap();
+        assert_eq!(status(&delivery), "delivered");
+        let body = fixture.bodies(2).remove(0);
+        assert_eq!(body.lines().next(), Some(marker.as_str()));
+        assert_eq!(ledger_markers(&body), 1, "{body}");
+        let (headline, details) = body.split_once("<details>").expect(&body);
+        assert_contains(headline, &["`slow-step`"]);
+        let window = ["`2027-01-10T00:00:00Z`", "`2027-01-12T00:00:00Z`"];
+        assert_contains(details, &window);
+        assert_contains(details, &["`comment_issue`", "</details>"]);
+        assert_contains(details, expected);
+        let list = CheckListParams { repo: REPO.into() };
+        let listed = handle_check_list(&fixture.core, list).await.unwrap();
+        assert_eq!(listed.checks[0].state, CheckState::Scheduled);
+        assert!(listed.anomalies.is_empty(), "{:?}", listed.anomalies);
+    }
+}
+
+#[tokio::test]
+async fn an_outcome_shows_its_evidence_and_links_its_schedule() {
+    let schedule = telemetry_schedule();
+    let stage = format!("| `stage` | `eq` | `\"{ESCAPED}\"` | not recorded |");
+    let evidence = [
+        "https://github.com/acme/app/issues/2#issuecomment-1",
+        "`2027-01-11T00:00:00Z`",
+        "view `step.latency`",
+    ];
+    for (verdict, issue, reference, reads) in [
+        ("passed", None, "", 2),
+        ("failed", Some("filed_issue"), "Filed #9", 1),
+        ("failed", Some("linked_issue"), "Already reported in #9", 1),
+    ] {
+        let fixture = Fixture::new().await;
+        let marker = fixture.sign(&schedule);
+        fixture.seed_comment(&marker);
+        let mut result = with(&passed(&schedule), "/verdict", json!(verdict));
+        if let Some(key) = issue {
+            result[key] = json!(9);
+        }
+        let both = CheckDeliveryTarget::Both;
+        let recorded = fixture.record(&marker, result, both).await.unwrap();
+        let CheckDelivery::Delivered { comment_id } = recorded.0 else {
+            panic!("{recorded:?}");
+        };
+        let result_url = format!("https://github.com/acme/app/issues/2#issuecomment-{comment_id}");
+        let calls = fixture.github.calls();
+        let is_ledger_read = |call: &&RecordedCall| matches!(call, RecordedCall::RestGet(path) if path.ends_with("/issues/2/comments"));
+        assert_eq!(calls.iter().filter(is_ledger_read).count(), reads);
+
+        let body = fixture.bodies(2).remove(1);
+        assert_eq!(ledger_markers(&body), 1, "{body}");
+        let (headline, details) = body.split_once("<details>").expect(&body);
+        assert_contains(headline, &["`slow-step`", verdict]);
+        assert_contains(details, &evidence);
+        let latency = "| `p95_ms` | `lte` | `50` | `40` |";
+        assert_contains(details, &[latency, &stage, reference]);
+
+        let summaries = fixture.bodies(7);
+        assert_eq!(summaries.len(), usize::from(verdict == "passed"));
+        for summary in summaries {
+            assert_eq!(ledger_markers(&summary), 0, "{summary}");
+            assert_contains(&summary, &evidence);
+            assert_contains(&summary, &["passed", "p95_ms `40`", &result_url]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_filed_bug_shows_its_evidence_and_keeps_its_markers() {
+    let fixture = Fixture::new().await;
+    let mut schedule = telemetry_schedule();
+    schedule.as_object_mut().unwrap().remove("target_issue");
+    let marker = fixture.sign(&schedule);
+    fixture.seed_comment(&marker);
+    let params = CheckRecordOutcomeParams {
+        repo: REPO.into(),
+        signed_schedule_marker: marker,
+        result: with(&passed(&schedule), "/verdict", json!("failed")),
+        delivery: CheckDeliveryTarget::FileFailure,
+        filing: Some(CheckFilingOptions {
+            area: "app".into(),
+            priority: "p2".into(),
+            milestone: None,
+            case_title_prefix: None,
+        }),
+        dry_run: false,
+    };
+    let recorded = handle_check_record_outcome(&fixture.core, params).await;
+    let filing = recorded.unwrap().filing;
+    let is_filed = matches!(filing, CheckIssueDelivery::Filed { .. });
+    assert!(is_filed, "{filing:?}");
+    let mut calls = fixture.github.calls().into_iter();
+    let posted = calls.find_map(|call| match call {
+        RecordedCall::Rest { body, .. } => body,
+        _ => None,
+    });
+    let posted = posted.unwrap();
+    let body = posted["body"].as_str().unwrap();
+    assert_eq!(ledger_markers(body), 0, "{body}");
+    let dedup = check_dedup_marker("slow-step");
+    for marker in [dedup, check_failure_key_marker("slow")] {
+        assert!(has_marker_line(body, &marker), "{body}");
+    }
+    for section in ["Goal", "Done when", "Out of scope", "Choices made"] {
+        let heading = format!("## {section}");
+        assert!(body.lines().any(|line| line == heading), "{body}");
+    }
+    let stage = format!("| `stage` | `eq` | `\"{ESCAPED}\"` | not recorded |");
+    let schedule_url = "https://github.com/acme/app/issues/2#issuecomment-1";
+    let latency = "| `p95_ms` | `lte` | `50` | `40` |";
+    assert_contains(body, &[schedule_url, latency, &stage]);
+}
+
+#[tokio::test]
+async fn a_comment_with_an_unexpected_number_of_ledger_records_is_not_posted() {
+    let fixture = Fixture::new().await;
+    let github = GitHubGateway::for_repo(&fixture.core, REPO).unwrap();
+    let (record, result) = (
+        "<!-- foreman-check:v1 x -->",
+        "<!-- foreman-check-result:v1 x -->",
+    );
+    let others = format!(
+        "{}\n{}",
+        check_dedup_marker("a"),
+        check_failure_key_marker("b")
+    );
+    for (body, expected, outcome) in [
+        (record.to_owned(), 1, "delivered"),
+        (format!("{result}\n\n{others}"), 1, "delivered"),
+        (format!("{others}\nQuoted {record}"), 0, "delivered"),
+        (format!("{record}\n  {result}"), 1, "failed"),
+        (others, 1, "failed"),
+        (format!("text\n {result}"), 0, "failed"),
+    ] {
+        fixture.github.clear();
+        let delivery = post(&github, 7, &body, expected).await;
+        assert_eq!(status(&delivery), outcome, "{body}");
+        let writes = usize::from(outcome == "delivered");
+        assert_eq!(fixture.github.write_count(), writes, "{body}");
+    }
 }

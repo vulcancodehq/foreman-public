@@ -14,7 +14,7 @@ use foreman_contract::schema::validate_check_target_issue;
 use foreman_ipc::cli::{CliError, emit_json_or};
 use foreman_ipc::{TrustedFilePolicy, current_euid, read_trusted_bytes};
 use foreman_protocol::{
-    CheckAnomaly, CheckDelivery, CheckListParams, CheckListResult, CheckPublishParams,
+    CheckAnomaly, CheckDelivery, CheckDetail, CheckListParams, CheckListResult, CheckPublishParams,
     CheckPublishResult, CheckShowParams, CheckShowResult, CheckSummary, EXIT_FINDINGS, EXIT_OK,
     RepoSlug,
 };
@@ -340,6 +340,65 @@ fn run_list(rpc: RpcOptions<'_>, args: &ListArgs) -> Result<i32, CliError> {
     })
 }
 
+fn escape_controls(line: &str) -> String {
+    let mut escaped = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+/// Renders a field without the quotes of a JSON string.
+fn field(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+fn fields(object: &Value) -> String {
+    let entries = object.as_object().into_iter().flatten();
+    let entries: Vec<_> = entries
+        .map(|(name, value)| format!("{name} {}", field(value)))
+        .collect();
+    if entries.is_empty() {
+        return "none".to_owned();
+    }
+    entries.join(", ")
+}
+
+fn detail_lines(check: &CheckDetail) -> Vec<String> {
+    let spec = &check.schedule["spec"];
+    let probe = match (&spec["view"], &spec["target"]) {
+        (Value::Null, Value::Null) => String::new(),
+        (Value::Null, target) => format!(", {}", fields(target)),
+        (view, _) => format!(", view {}", field(view)),
+    };
+    let mut lines = vec![
+        summary_line(&check.summary),
+        format!("probe: {}{probe}", field(&spec["probe"])),
+        format!("ready_when: {}", fields(&spec["ready_when"])),
+    ];
+    for name in ["on_pass", "on_fail", "judge_mode", "failure_key"] {
+        if let Some(value) = spec[name].as_str() {
+            lines.push(format!("{name}: {value}"));
+        }
+    }
+    let assertions = spec["assertions"].as_array().into_iter().flatten();
+    lines.extend(assertions.map(|assertion| {
+        let (metric, op) = (field(&assertion["metric"]), field(&assertion["op"]));
+        format!("assertion: {metric} {op} {}", assertion["value"])
+    }));
+    if let Some(result) = &check.result {
+        lines.push(format!("evaluated_at: {}", field(&result["evaluated_at"])));
+        lines.push(format!("observed: {}", fields(&result["observed"])));
+    }
+    lines
+}
+
 fn run_show(rpc: RpcOptions<'_>, args: ShowArgs) -> Result<i32, CliError> {
     let params = CheckShowParams {
         repo: args.repo.to_string(),
@@ -347,15 +406,9 @@ fn run_show(rpc: RpcOptions<'_>, args: ShowArgs) -> Result<i32, CliError> {
     };
     let result: CheckShowResult = call_tracker(rpc, "check.show", &params)?;
     emit_json_or(rpc.json, &result, || {
-        let check = &result.check;
-        let mut lines = vec![
-            summary_line(&check.summary),
-            format!("spec: {}", check.schedule["spec"]),
-        ];
-        if let Some(record) = &check.result {
-            lines.push(format!("observed: {}", record["observed"]));
-        }
-        lines.extend(result.anomalies.iter().map(anomaly_line));
+        let anomalies = result.anomalies.iter().map(anomaly_line);
+        let lines = detail_lines(&result.check).into_iter().chain(anomalies);
+        let lines: Vec<_> = lines.map(|line| escape_controls(&line)).collect();
         lines.join("\n  ")
     })
 }

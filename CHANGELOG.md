@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.346.1 — 2027-01-02
+
+### docs(rfcs): add RFC for Tier 3 E2E self-healing and dual-view catalog cache
+
+#### What changed
+
+Added the settled RFC `docs/rfcs/2027-01-02-tier3-e2e-autofix-and-catalog-cache.md` and indexed it under `## RFCs` in `docs/README.md`.
+
+#### Why
+
+Records the verified dual-view `RepoCatalogCache` fix for periodic `invalid goal: unknown native issue type Bug` warnings and the settled Tier 3 autonomous E2E self-healing rollout plan before filing downstream implementation issues.
+
+#### Decisions
+
+- Selected automated split-job macOS Tier 3 PR proofs (credential-free Git bundle, digest verification, staged suite rollout, release-token exclusion) for the external verification rollout.
+- Deferred a host-local `budgets.max_open_prs` cap in `foreman-coordinatord` for initial Tier 3 rollout in favor of existing repo `max_parallel` / `touches`-overlap bounds and optional single-episode external throttling.
+
+### docs(unattended): cover Tier 3 suites in E2E cycle guidance
+
+#### What changed
+
+The E2E cycle guidance tells judges on Linux to reproduce failures with Rust or Node tests that run there, to send defects that only macOS shows to the founder, and to limit a fix to the root cause of the assigned case. It no longer names private repositories. The unattended guide explains how Linux smoke and Tier 3 proofs share one check entry and its pending timeout, and how a replacement proof ends a timeout hold.
+
+#### Why
+
+Unattended Linux hosts are about to handle Tier 3 failures, whose harness runs only on disposable macOS runners.
+
+### fix(foremand): keep the repository catalog for planning during a refresh
+
+#### What changed
+
+- While `foremand` refreshes a repository's catalog, `bootstrap`, `plan`, `reconcile` and `refine.next` keep using the last published catalog. Goals that select by `type` or `priority` no longer fail during each catch-up sync.
+- Automatic arming and `rearm` still refuse with `repo-catalog-unavailable` while a refresh is in flight, and after one that failed or was incomplete.
+
+#### Why
+
+Each refresh cleared the cached catalog before it asked GitHub for a new one. Until the answer arrived, planning knew no issue types or labels.
+
+#### Decisions
+
+- One read under one lock returns the catalog and whether it is fresh, so an old catalog is never paired with a newer refresh's freshness.
+- A confirmed refresh failure still clears the catalog for planning too, so the failure stays visible.
+
+### docs(rfcs): add RFC for scheduled observation checks v1.1
+
+#### What changed
+
+Added the verified RFC `docs/rfcs/2027-01-02-scheduled-checks-v1-1.md` and indexed it under `## RFCs` in `docs/README.md`.
+
+#### Why
+
+Records the settled Scheduled Observation Checks v1.1 specification before filing the downstream implementation Epic and leaves, covering deterministic human-readable Markdown rendering, backwards-compatible string-token and sample provenance extensions, opt-in per-issue observation lifecycle with clean cutover, and optional open-weights informational edge summaries.
+
+#### Decisions
+
+- Adopted per-issue observation storage (`observations:` in `.github/foreman.yml`, mutually exclusive with `observations_issue`) with two non-reserved labels (`observation` and `observation-failed`) and clean manual cutover instead of a migration CLI or dual-source drain.
+- Kept optional `checks.summary_judge` built on Foreman's `/etc/foreman/providers.json` + `ClaudeProviderRoute` + `foremand lane-exec` stack with `ReadonlyTools::None` and an isolated daily summary counter separate from `max_daily_wakes`.
+
 ## 0.346.0 — 2027-01-01
 
 ### fix(contract): exclude RFC citations from draft path overlap

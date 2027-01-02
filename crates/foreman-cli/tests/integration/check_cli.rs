@@ -12,11 +12,14 @@ const CONFIG: &str = "contract: 2\nareas: [app]\ncontrol_issue: 1\nobservations_
 const SCHEDULE: [&str; 5] = ["check", "schedule", "acme/app", "--file", "check.json"];
 
 fn foreman(dir: &Path, args: &[&str]) -> Output {
+    foreman_human(dir, &[args, &["--json"]].concat())
+}
+
+fn foreman_human(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_foreman"))
         .current_dir(dir)
         .env("HOME", dir)
         .args(args)
-        .arg("--json")
         .output()
         .unwrap()
 }
@@ -147,5 +150,51 @@ fn schedule_and_cancel_reach_foremand_only_with_publish() {
             assert_eq!(called, "check.publish");
             assert_eq!(params["signed_marker"], preview["marker"]);
         }
+    }
+}
+
+#[test]
+fn show_prints_the_evidence_of_a_check_without_control_characters() {
+    let reply = json!({
+        "repo": "acme/app", "issue": 2, "anomalies": [],
+        "check": {
+            "check_id": "slow-step", "state": "completed", "verdict": "failed",
+            "not_before": "2027-01-10T00:00:00Z", "deadline": "2027-01-12T00:00:00Z",
+            "schedule_digest": "a", "schedule_comment_id": 5, "result_comment_id": 6,
+            "schedule": {"spec": {
+                "probe": "github", "judge_mode": "never",
+                "on_pass": "record_only", "on_fail": "notify_only",
+                "target": {"kind": "check_run", "name": "e2e\u{1b}[31m\u{9b}\nforged"},
+                "ready_when": {"max_sample_age_secs": 600},
+                "assertions": [
+                    {"metric": "p95_ms", "op": "lte", "value": 50},
+                    {"metric": "stage", "op": "eq", "value": "done\u{7f}"}
+                ]
+            }},
+            "result": {"evaluated_at": "2027-01-11T00:00:00Z", "observed": {"p95_ms": 90}}
+        }
+    });
+    let served = reply.clone();
+    let server = MockUnixRpcServer::start("foremand.sock", move |_, _| Ok(served.clone()));
+    let dir = TempDir::new().unwrap();
+    let socket = server.socket_path.to_str().unwrap();
+    let args = ["check", "show", "acme/app", "slow-step", "--socket", socket];
+    assert_eq!(json_of(&foreman(dir.path(), &args)), reply);
+
+    let output = foreman_human(dir.path(), &args);
+    assert_eq!(output.status.code(), Some(EXIT_OK), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let is_raw = |c: char| c.is_control() && c != '\n';
+    assert!(!text.contains(is_raw), "{text:?}");
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    for expected in [
+        "evaluated_at: 2027-01-11T00:00:00Z",
+        r"probe: github, kind check_run, name e2e\u{1b}[31m\u{9b}\nforged",
+        "ready_when: max_sample_age_secs 600",
+        "assertion: p95_ms lte 50",
+        r#"assertion: stage eq "done\u{7f}""#,
+        "observed: p95_ms 90",
+    ] {
+        assert!(lines.contains(&expected), "{expected} is missing: {text}");
     }
 }

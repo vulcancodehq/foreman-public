@@ -31,6 +31,9 @@ use crate::github_gateway::{GitHubGateway, IssueLookup, IssueThread};
 use crate::rpc_dispatch::call;
 use crate::tracker_ops::{ManagedBug, load_repo, norm_repo, open_milestone, parse_repo_cfg};
 
+/// The line prefixes that make `fold_check_history` read a comment as a record.
+const LEDGER_MARKERS: [&str; 2] = ["<!-- foreman-check:v1", "<!-- foreman-check-result:v1"];
+
 static LEDGER_WRITES: LazyLock<WeakLockMap<(PathBuf, String)>> =
     LazyLock::new(|| WeakLockMap::new(128));
 
@@ -194,7 +197,26 @@ async fn writable_thread(
     }
 }
 
-async fn post(github: &GitHubGateway<'_>, issue: u64, body: &str) -> CheckDelivery {
+/// Why `body` must not be written, when it does not hold exactly `expected` ledger records.
+fn marker_refusal(body: &str, expected: usize) -> Option<String> {
+    let is_record = |line: &&str| {
+        let line = line.trim();
+        LEDGER_MARKERS.iter().any(|marker| line.starts_with(marker))
+    };
+    let found = body.lines().filter(is_record).count();
+    (found != expected)
+        .then(|| format!("the text holds {found} ledger record markers, expected {expected}"))
+}
+
+async fn post(
+    github: &GitHubGateway<'_>,
+    issue: u64,
+    body: &str,
+    expected_markers: usize,
+) -> CheckDelivery {
+    if let Some(reason) = marker_refusal(body, expected_markers) {
+        return failed(reason);
+    }
     match github.post_comment(issue, body).await {
         Ok(Some(comment_id)) => CheckDelivery::Delivered { comment_id },
         Ok(None) => CheckDelivery::Uncertain {
@@ -265,15 +287,110 @@ fn publish_refusal(record: &CheckRecord, history: &CheckHistory) -> Option<Check
     }
 }
 
-fn published_body(marker: &str, record: &CheckRecord) -> String {
-    let line = match record {
-        CheckRecord::Schedule(check) => format!(
-            "Foreman check `{}` scheduled from {} until {}.",
-            check.check_id, check.not_before, check.deadline
-        ),
-        CheckRecord::Cancel { check_id } => format!("Foreman check `{check_id}` cancelled."),
+/// Renders `literal` as a code span that fits in a table cell and cannot end early.
+fn code(literal: impl ToString) -> String {
+    let mut span = "`".to_owned();
+    for c in literal.to_string().chars() {
+        match c {
+            '\n' => span.push_str("\\n"),
+            '\r' => span.push_str("\\r"),
+            c if c.is_control() || "`|<>".contains(c) => {
+                span.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => span.push(c),
+        }
+    }
+    span.push('`');
+    span
+}
+
+/// Renders a field without the quotes of a JSON string.
+fn field(value: &Value) -> String {
+    value.as_str().map_or_else(|| code(value), code)
+}
+
+fn fields(object: &Value) -> String {
+    let entries = object.as_object().into_iter().flatten();
+    let entries: Vec<_> = entries
+        .map(|(name, value)| format!("{name} {}", field(value)))
+        .collect();
+    if entries.is_empty() {
+        return "none".to_owned();
+    }
+    entries.join(", ")
+}
+
+fn probe(spec: &Value) -> String {
+    let probe = field(&spec["probe"]);
+    match (&spec["view"], &spec["target"]) {
+        (Value::Null, Value::Null) => probe,
+        (Value::Null, target) => format!("{probe}, {}", fields(target)),
+        (view, _) => format!("{probe}, view {}", field(view)),
+    }
+}
+
+/// The signed assertions, beside their recorded values when there is a result.
+fn assertion_table(spec: &Value, observed: Option<&Value>) -> String {
+    let Some(assertions) = spec["assertions"].as_array() else {
+        return "No signed assertions.".to_owned();
     };
-    format!("{marker}\n\n{line}")
+    let mut table = match observed {
+        Some(_) => "| Metric | Op | Value | Observed |\n| --- | --- | --- | --- |",
+        None => "| Metric | Op | Value |\n| --- | --- | --- |",
+    }
+    .to_owned();
+    for assertion in assertions {
+        let metric = &assertion["metric"];
+        let (op, value) = (field(&assertion["op"]), code(&assertion["value"]));
+        table.push_str(&format!("\n| {} | {op} | {value} |", field(metric)));
+        if let Some(observed) = observed {
+            let recorded = observed.get(metric.as_str().unwrap_or_default());
+            let recorded = recorded.map_or_else(|| "not recorded".to_owned(), code);
+            table.push_str(&format!(" {recorded} |"));
+        }
+    }
+    table
+}
+
+fn published_body(marker: &str, record: &CheckRecord) -> String {
+    let check = match record {
+        CheckRecord::Schedule(check) => check,
+        CheckRecord::Cancel { check_id } => {
+            return format!("{marker}\n\nForeman check {} cancelled.", code(check_id));
+        }
+    };
+    let (id, spec) = (code(&check.check_id), &check.spec);
+    let (from, until) = (code(&check.not_before), code(&check.deadline));
+    let target = check.target_issue;
+    let target = target.map_or_else(|| "none".to_owned(), |issue| format!("#{issue}"));
+    let failure_key = match &spec["failure_key"] {
+        Value::Null => String::new(),
+        key => format!("- Failure key: {}\n", field(key)),
+    };
+    format!(
+        "{marker}\n\nForeman check {id} scheduled from {from} until {until}.\n\n\
+         <details><summary>Deterministic check specification</summary>\n\n\
+         - Window: {from} to {until}\n- Probe: {}\n- Ready when: {}\n- Target issue: {target}\n\
+         - On pass: {}\n- On fail: {}\n- Judge mode: {}\n{failure_key}\n{}\n\n</details>",
+        probe(spec),
+        fields(&spec["ready_when"]),
+        field(&spec["on_pass"]),
+        field(&spec["on_fail"]),
+        field(&spec["judge_mode"]),
+        assertion_table(spec, None),
+    )
+}
+
+/// The facts of a result that every comment and Bug about it lists.
+fn evidence(spec: &Value, result: &Value, schedule_url: &str) -> String {
+    format!(
+        "- Verdict: {}\n- Evaluated at: {}\n- Schedule: {schedule_url}\n- Probe: {}\n\
+         - Observed: {}",
+        field(&result["verdict"]),
+        field(&result["evaluated_at"]),
+        probe(spec),
+        fields(&result["observed"]),
+    )
 }
 
 pub async fn handle_check_publish(
@@ -296,7 +413,7 @@ pub async fn handle_check_publish(
         None if p.dry_run => skipped("dry_run"),
         None => {
             let body = published_body(&p.signed_marker, &verified.record);
-            post(&github, ledger.issue, &body).await
+            post(&github, ledger.issue, &body, 1).await
         }
     };
     Ok(CheckPublishResult {
@@ -326,18 +443,22 @@ fn summary_target(
     schedule.target_issue.ok_or("no_target_issue")
 }
 
-fn outcome_refusal(verified: &VerifiedCheck, history: &CheckHistory) -> Option<CheckDelivery> {
+/// The pending check that `verified` scheduled, or why it takes no result.
+fn pending_check<'a>(
+    verified: &VerifiedCheck,
+    history: &'a CheckHistory,
+) -> Result<&'a CheckDetail, CheckDelivery> {
     let check_id = verified.record.check_id();
     match history.check(check_id) {
-        None => Some(failed(format!("check {check_id} is not scheduled"))),
-        Some(check) if check.schedule_digest != verified.digest => Some(failed(format!(
+        None => Err(failed(format!("check {check_id} is not scheduled"))),
+        Some(check) if check.schedule_digest != verified.digest => Err(failed(format!(
             "check {check_id} was scheduled with other terms"
         ))),
-        Some(check) if check.summary.state != CheckState::Scheduled => Some(failed(format!(
+        Some(check) if check.summary.state != CheckState::Scheduled => Err(failed(format!(
             "check {check_id} is already {}",
             check.summary.state
         ))),
-        Some(_) => None,
+        Some(check) => Ok(check),
     }
 }
 
@@ -373,39 +494,44 @@ async fn post_summary(
         Ok(history) => history,
         Err(error) => return failed_read(&error),
     };
-    let check_id = match accepted(&history, comment_id, &p.result) {
-        Ok(check) => &check.summary.check_id,
+    let check = match accepted(&history, comment_id, &p.result) {
+        Ok(check) => check,
         Err(error) => return failed(error.to_string()),
     };
     if p.dry_run {
         return skipped("dry_run");
     }
-    let url = ledger.result_url(comment_id);
-    let body = format!("Foreman check `{check_id}` passed: {url}");
-    post(github, target, &body).await
+    let schedule_url = ledger.result_url(check.schedule_comment_id);
+    let body = format!(
+        "Foreman check {} passed.\n\n{}\n- Result: {}",
+        code(&check.summary.check_id),
+        evidence(&check.schedule["spec"], &p.result, &schedule_url),
+        ledger.result_url(comment_id),
+    );
+    post(github, target, &body, 0).await
 }
 
-/// Why the anchor result must not be written, or `None` when it may be.
+/// The pending check whose result may be written to the anchor, or why it must not be.
 async fn anchor_write_refusal(
     ledger: &Ledger,
     github: &GitHubGateway<'_>,
     verified: &VerifiedCheck,
     p: &CheckRecordOutcomeParams,
-) -> ForemandResult<Option<CheckDelivery>> {
+) -> ForemandResult<Result<CheckDetail, CheckDelivery>> {
     if let CheckDeliveryTarget::TargetOnly { anchor_comment_id } = p.delivery {
         let history = match ledger.history(github).await {
             Ok(history) => history,
-            Err(error) => return Ok(Some(failed_read(&error))),
+            Err(error) => return Ok(Err(failed_read(&error))),
         };
         accepted(&history, anchor_comment_id, &p.result)?;
-        return Ok(Some(skipped("already_delivered")));
+        return Ok(Err(skipped("already_delivered")));
     }
     if let Some(refusal) = ledger.anchor_refusal(github).await {
-        return Ok(Some(refusal));
+        return Ok(Err(refusal));
     }
     Ok(match ledger.history(github).await {
-        Ok(history) => outcome_refusal(verified, &history),
-        Err(error) => Some(failed_read(&error)),
+        Ok(history) => pending_check(verified, &history).cloned(),
+        Err(error) => Err(failed_read(&error)),
     })
 }
 
@@ -456,18 +582,20 @@ async fn find_reported(
     matches.await
 }
 
-fn failure_text(ledger: &Ledger, schedule: &CheckSchedule, result: &Value) -> (String, String) {
-    let (id, anchor, observed) = (&schedule.check_id, ledger.issue, &result["observed"]);
+fn failure_text(schedule: &CheckSchedule, result: &Value, schedule_url: &str) -> (String, String) {
+    let (id, spec) = (&schedule.check_id, &schedule.spec);
     let mut markers = check_dedup_marker(id);
-    if let Some(key) = schedule.spec["failure_key"].as_str() {
+    if let Some(key) = spec["failure_key"].as_str() {
         markers = format!("{markers}\n{}", check_failure_key_marker(key));
     }
     let body = format!(
         "{markers}\n\n## Goal\n\nFix the failure that the observation check `{id}` found.\n\n\
          ## Done when\n\n- [ ] The conditions of the check `{id}` hold again.\n\n\
          ## Out of scope\n\n- Changes to the signed check.\n\n\
-         ## Choices made\n\n- Filed under the founder-signed `on_fail: file_issue` of the check, \
-         whose schedule is on #{anchor}.\n- Observed: `{observed}`\n"
+         ## Choices made\n\n- Filed under the founder-signed `on_fail: file_issue` of the check.\n\
+         {}\n\n{}\n",
+        evidence(spec, result, schedule_url),
+        assertion_table(spec, Some(&result["observed"])),
     );
     (format!("Observation check failed: {id}"), body)
 }
@@ -477,7 +605,7 @@ async fn failure_bug(
     ledger: &Ledger,
     github: &GitHubGateway<'_>,
     schedule: &CheckSchedule,
-    (options, result): (&CheckFilingOptions, &Value),
+    (options, text): (&CheckFilingOptions, (String, String)),
 ) -> ForemandResult<ManagedBug> {
     let (inherited, milestone) = match schedule.target_issue {
         Some(target) => {
@@ -510,12 +638,7 @@ async fn failure_bug(
             options.milestone.clone().zip(number)
         }
     };
-    ManagedBug::new(
-        areas,
-        failure_text(ledger, schedule, result),
-        labels,
-        milestone,
-    )
+    ManagedBug::new(areas, text, labels, milestone)
 }
 
 /// Files the Bug of a failed check, unless an issue for the check or its failure exists.
@@ -528,11 +651,11 @@ async fn file_failure(
     let options = p.filing.as_ref().ok_or_else(|| {
         ForemandError::InvalidParams("file_failure needs the filing options".to_owned())
     })?;
-    match anchor_write_refusal(ledger, github, verified, p).await? {
-        Some(CheckDelivery::Failed { reason, .. }) => return Ok(unfiled(reason)),
-        Some(_) => return Ok(unfiled("the anchor takes no result")),
-        None => {}
-    }
+    let check = match anchor_write_refusal(ledger, github, verified, p).await? {
+        Ok(check) => check,
+        Err(CheckDelivery::Failed { reason, .. }) => return Ok(unfiled(reason)),
+        Err(_) => return Ok(unfiled("the anchor takes no result")),
+    };
     let truncated = || Ok(unfiled("too many issues match the search for duplicates"));
     match find_filed(ledger, github, &schedule.check_id).await? {
         IssueLookup::Found(issue) => return Ok(CheckIssueDelivery::Filed { issue }),
@@ -547,7 +670,12 @@ async fn file_failure(
             IssueLookup::Absent => {}
         }
     }
-    let bug = failure_bug(ledger, github, schedule, (options, &p.result)).await?;
+    let schedule_url = ledger.result_url(check.schedule_comment_id);
+    let text = failure_text(schedule, &p.result, &schedule_url);
+    if let Some(reason) = marker_refusal(&text.1, 0) {
+        return Ok(unfiled(reason));
+    }
+    let bug = failure_bug(ledger, github, schedule, (options, text)).await?;
     if p.dry_run {
         return Ok(CheckIssueDelivery::Skipped {
             reason: "dry_run".to_owned(),
@@ -608,14 +736,29 @@ async fn deliver_filing(
     }
 }
 
-fn result_line(check_id: &str, verdict: CheckVerdict, result: &Value) -> String {
+fn result_body(
+    marker: &str,
+    (schedule, verdict): (&CheckSchedule, CheckVerdict),
+    result: &Value,
+    schedule_url: &str,
+) -> String {
     let named = ["filed_issue", "linked_issue"].map(|key| result[key].as_u64());
-    let issue = match named {
-        [Some(issue), _] => format!(" Filed #{issue}."),
-        [None, Some(issue)] => format!(" Already reported in #{issue}."),
-        [None, None] => String::new(),
+    let bug = match named {
+        [Some(issue), _] => Some(format!("Filed #{issue}.")),
+        [None, Some(issue)] => Some(format!("Already reported in #{issue}.")),
+        [None, None] => None,
     };
-    format!("Foreman check `{check_id}`: {verdict}.{issue}")
+    let (headline, detail) = bug.map_or_else(Default::default, |bug| {
+        (format!(" {bug}"), format!("\n- Bug: {bug}"))
+    });
+    format!(
+        "{marker}\n\nForeman check {}: {verdict}.{headline}\n\n\
+         <details><summary>Deterministic verification details</summary>\n\n\
+         {}{detail}\n\n{}\n\n</details>",
+        code(&schedule.check_id),
+        evidence(&schedule.spec, result, schedule_url),
+        assertion_table(&schedule.spec, Some(&result["observed"])),
+    )
 }
 
 pub async fn handle_check_record_outcome(
@@ -651,18 +794,19 @@ pub async fn handle_check_record_outcome(
         return Ok(outcome(skip.clone(), skip, filing));
     }
 
-    let anchor_refusal = anchor_write_refusal(&ledger, &github, &verified, &p).await?;
+    let pending = anchor_write_refusal(&ledger, &github, &verified, &p).await?;
     let target = match summary_target(schedule, verdict, p.delivery) {
         Err(reason) => Err(skipped(reason)),
         Ok(issue) => writable_thread(&github, issue).await.map(|_| issue),
     };
 
-    let anchor = match anchor_refusal {
-        Some(refusal) => refusal,
-        None if p.dry_run => skipped("dry_run"),
-        None => {
-            let line = result_line(&schedule.check_id, verdict, &p.result);
-            post(&github, ledger.issue, &format!("{marker}\n\n{line}")).await
+    let anchor = match pending {
+        Err(refusal) => refusal,
+        Ok(_) if p.dry_run => skipped("dry_run"),
+        Ok(check) => {
+            let schedule_url = ledger.result_url(check.schedule_comment_id);
+            let body = result_body(&marker, (schedule, verdict), &p.result, &schedule_url);
+            post(&github, ledger.issue, &body, 1).await
         }
     };
     let result_comment = match (&anchor, p.delivery) {

@@ -597,7 +597,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "foreman-bench"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "clap",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-brokerd"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-cli"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-contract"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-coordinatord"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "clap",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-diagd"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "clap",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-e2e"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "foreman-brokerd",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-git"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "foreman-protocol",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-github"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-harness"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "foreman-host-config",
  "foreman-protocol",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-host-config"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "foreman-ipc",
  "foreman-protocol",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-ipc"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-pane-bridge"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-protocol"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-qa"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-qad"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-relayd"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "apollo-parser",
  "base64 0.22.1",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-reviewerd"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-roles-helper"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "foreman-host-config",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-rundir-helper"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "foreman-ipc",
  "foreman-protocol",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-runtime"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "foreman-protocol",
  "libc",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-store"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "fastrand",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "foreman-test-support"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "chrono",
  "foreman-ipc",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "foremand"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1918,7 +1918,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "pair-cli"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "clap",
  "foreman-host-config",
@@ -3086,7 +3086,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vps-observe"
-version = "0.346.0"
+version = "0.346.1"
 dependencies = [
  "foreman-ipc",
  "foreman-protocol",

@@ -11,7 +11,7 @@ use foreman_store::{
     WatchCommit,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as TokioMutex, Notify, broadcast};
+use tokio::sync::{Mutex as TokioMutex, Notify, broadcast, watch};
 use tracing::info;
 use uuid::Uuid;
 
@@ -23,7 +23,6 @@ use crate::scheduler::ResourceGovernor;
 use crate::sidecar::{
     DEFAULT_SIDECAR_PROBE_TIMEOUT, SidecarEndpoints, SidecarProbe, probe_all_sidecars,
 };
-use crate::snapshot_builder::RelationCompleteness;
 use crate::tracker_write::TrackerWriteClient;
 
 mod auth;
@@ -243,7 +242,7 @@ pub struct DaemonCore {
     #[cfg(any(test, feature = "test-support"))]
     no_workflow_changes: bool,
     auth: LaneAuth,
-    relation_completeness: std::sync::Mutex<HashMap<String, RelationCompleteness>>,
+    relations: watch::Sender<planning::RelationStates>,
     repo_catalog: std::sync::Mutex<planning::RepoCatalogCache>,
     base_comparisons: BaseComparisonCache,
     admission_sessions: std::sync::Mutex<planning::AdmissionSessions>,
@@ -330,7 +329,7 @@ impl DaemonCore {
             #[cfg(any(test, feature = "test-support"))]
             no_workflow_changes: false,
             auth,
-            relation_completeness: std::sync::Mutex::new(HashMap::new()),
+            relations: watch::Sender::default(),
             repo_catalog: std::sync::Mutex::new(planning::RepoCatalogCache::default()),
             base_comparisons: BaseComparisonCache::default(),
             admission_sessions: std::sync::Mutex::default(),

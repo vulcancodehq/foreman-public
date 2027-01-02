@@ -44,7 +44,7 @@ use crate::admin::{dispatch_admin_unary, handle_authority_readiness, handle_auth
 use crate::check::dispatch_check_unary;
 use crate::core::wakes::{Wake, WakeCause, WakeKey};
 use crate::core::{AdmissionTrigger, DaemonCore, LoadedRepoState, RefinementProgress};
-use crate::daemon::BootSync;
+use crate::daemon::CatchupCoordinator;
 use crate::error::{
     ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_IMPLEMENTED, ForemandError,
     ForemandResult,
@@ -63,7 +63,7 @@ struct FounderRpcHandler {
     shutdown: watch::Receiver<bool>,
     core: Arc<DaemonCore>,
     founder_policy: FounderPeerPolicy,
-    boot_sync: Option<watch::Receiver<BootSync>>,
+    catchup: Option<Arc<CatchupCoordinator>>,
     lifecycle: Option<Arc<LaneLifecycle>>,
 }
 
@@ -105,10 +105,8 @@ impl RpcHandler for FounderRpcHandler {
                     handle_slot_acquire_conn(req.id, params, &self.core, conn, None).await
                 }
                 _ => {
-                    if matches!(
-                        op,
-                        "launch" | "launch.queue" | "bootstrap" | "bootstrap.startup" | "lint"
-                    ) && let Err(err) = self.wait_for_boot_sync(op, &params).await
+                    if needs_boot_sync(op, &params)
+                        && let Err(err) = self.wait_for_boot_sync(op, &params).await
                     {
                         let err = if op == "bootstrap.startup" {
                             startup_error("bootstrap", err)
@@ -117,36 +115,84 @@ impl RpcHandler for FounderRpcHandler {
                         };
                         return respond(req.id, Err(err));
                     }
-                    respond(
-                        req.id,
-                        Box::pin(dispatch_unary(
-                            &self.core,
-                            self.lifecycle.as_ref(),
-                            op,
-                            params,
-                        ))
-                        .await,
-                    )
+                    if is_goal_scoped_read(op, &params)
+                        && let Err(err) = self.wait_for_relations(&params).await
+                    {
+                        return respond(req.id, Err(err));
+                    }
+                    let result = Box::pin(dispatch_unary(
+                        &self.core,
+                        self.lifecycle.as_ref(),
+                        op,
+                        params,
+                    ))
+                    .await;
+                    if let (Some(catchup), Ok(result)) = (&self.catchup, &result)
+                        && let Some(repo) = registered_repo(op, result)
+                    {
+                        catchup.queue_registered(repo);
+                    }
+                    respond(req.id, result)
                 }
             }
         })
     }
 }
 
+fn needs_boot_sync(op: &str, params: &Value) -> bool {
+    matches!(
+        op,
+        "launch" | "launch.queue" | "bootstrap" | "bootstrap.startup" | "lint"
+    ) || is_goal_scoped_read(op, params)
+}
+
+/// Reads that need the issue relations, which a sync loads. Without a goal they answer from local
+/// state at once.
+fn is_goal_scoped_read(op: &str, params: &Value) -> bool {
+    matches!(
+        op,
+        "plan" | "reconcile" | "refine.next" | "refine.brief" | "handover.generate"
+    ) && params.get("goal").is_some_and(|goal| !goal.is_null())
+}
+
+/// The repository that a successful command registered, or registered again.
+fn registered_repo<'a>(op: &str, result: &'a Value) -> Option<&'a str> {
+    match op {
+        "repo.register" => result["repo"]["repo"].as_str(),
+        "repo.init" if result["registered"] == true && result["dry_run"] == false => {
+            result["repo"].as_str()
+        }
+        _ => None,
+    }
+}
+
 impl FounderRpcHandler {
+    async fn wait_for_relations(&self, params: &Value) -> Result<(), RpcError> {
+        let Some(repo) = params.get("repo").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(self.shutdown.clone()) => {
+                Err(RpcError::new(ERR_SHUTTING_DOWN, "daemon is shutting down"))
+            }
+            () = self.core.relations_settled(repo) => Ok(()),
+        }
+    }
+
     /// `lint` also needs the startup sync to have succeeded, because it would report an unsynced
     /// ledger as findings.
     async fn wait_for_boot_sync(&self, op: &str, params: &Value) -> Result<(), RpcError> {
-        let Some(boot_sync) = &self.boot_sync else {
+        let Some(catchup) = &self.catchup else {
             return Ok(());
         };
+        let mut boot_sync = catchup.boot_sync();
         let repo = params
             .get("repo")
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
         let repo = repo.as_deref();
         if boot_sync.borrow().is_pending(repo) {
-            let mut boot_sync = boot_sync.clone();
             let ended = tokio::select! {
                 biased;
                 () = wait_for_shutdown(self.shutdown.clone()) => false,
@@ -181,7 +227,7 @@ pub struct RpcServer {
     core: Arc<DaemonCore>,
     authenticator: Arc<dyn PeerAuthenticator>,
     founder_policy: FounderPeerPolicy,
-    boot_sync: Option<watch::Receiver<BootSync>>,
+    catchup: Option<Arc<CatchupCoordinator>>,
     lifecycle: Option<Arc<LaneLifecycle>>,
 }
 
@@ -216,13 +262,14 @@ impl RpcServer {
             core,
             authenticator,
             founder_policy,
-            boot_sync: None,
+            catchup: None,
             lifecycle: None,
         }
     }
 
-    pub(crate) fn with_boot_sync(mut self, boot_sync: watch::Receiver<BootSync>) -> Self {
-        self.boot_sync = Some(boot_sync);
+    /// `catchup` is absent when this daemon does not sync with GitHub.
+    pub(crate) fn with_catchup(mut self, catchup: Option<Arc<CatchupCoordinator>>) -> Self {
+        self.catchup = catchup;
         self
     }
 
@@ -241,7 +288,7 @@ impl RpcServer {
         let handler = Arc::new(FounderRpcHandler {
             core: self.core,
             founder_policy: self.founder_policy,
-            boot_sync: self.boot_sync,
+            catchup: self.catchup,
             shutdown: shutdown.clone(),
             lifecycle: self.lifecycle,
         });

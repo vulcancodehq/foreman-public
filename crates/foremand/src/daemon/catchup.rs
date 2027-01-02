@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use foreman_store::RepoRecord;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
@@ -35,7 +35,8 @@ struct RepoSync {
     running: bool,
 }
 
-/// The startup syncs that commands wait for, and those that `lint` cannot rely on.
+/// The startup syncs, and the first syncs of repositories registered since, that commands wait for,
+/// and those that `lint` cannot rely on.
 #[derive(Default)]
 pub(crate) struct BootSync {
     pending: BTreeSet<String>,
@@ -84,6 +85,7 @@ impl BootSync {
 pub struct CatchupCoordinator {
     state: Mutex<CatchupState>,
     boot_sync: watch::Sender<BootSync>,
+    registered: Notify,
 }
 
 impl CatchupCoordinator {
@@ -100,6 +102,7 @@ impl CatchupCoordinator {
                 last_delivery_prune_at: None,
             }),
             boot_sync: watch::Sender::default(),
+            registered: Notify::new(),
         }
     }
 
@@ -109,12 +112,33 @@ impl CatchupCoordinator {
 
     /// Queues the startup sync of `repos`, which ignores host pressure because commands wait for
     /// it.
-    pub(super) fn queue_boot(&self, repos: BTreeSet<String>) -> watch::Receiver<BootSync> {
+    pub(super) fn queue_boot(&self, repos: BTreeSet<String>) {
         self.state().queue.extend(repos.iter().cloned());
         self.boot_sync.send_replace(BootSync {
             pending: repos,
             unsynced: BTreeMap::new(),
         });
+    }
+
+    /// Starts the first sync of a repository registered since startup, and makes commands wait for
+    /// it like a startup sync. Does nothing once a sync of the repository has ended.
+    pub(crate) fn queue_registered(&self, repo: &str) {
+        let mut state = self.state();
+        let sync = state.syncs.get(repo);
+        if sync.is_some_and(|sync| sync.finished_at.is_some()) {
+            return;
+        }
+        let running = sync.is_some_and(|sync| sync.running);
+        if !running && !state.queue.iter().any(|queued| queued == repo) {
+            state.queue.push_back(repo.to_owned());
+        }
+        self.boot_sync
+            .send_if_modified(|boot| boot.pending.insert(repo.to_owned()));
+        drop(state);
+        self.registered.notify_one();
+    }
+
+    pub(crate) fn boot_sync(&self) -> watch::Receiver<BootSync> {
         self.boot_sync.subscribe()
     }
 
@@ -135,6 +159,7 @@ impl CatchupCoordinator {
                     Some(ended) = syncs.tasks.join_next_with_id() => {
                         syncs.finish(ended);
                     }
+                    () = self.registered.notified() => {}
                     running = ticks.next() => {
                         if !running {
                             break;
@@ -251,6 +276,7 @@ impl<'a> RunningSyncs<'a> {
         queue(&mut state, suppressed || quota_paused);
         if quota_paused {
             boot_sync.send_if_modified(BootSync::pause_pending);
+            self.ctx.core.release_relation_waits();
             return;
         }
         while let Some(repo) =
@@ -527,7 +553,8 @@ mod tests {
         ] {
             let time = HostTime::new();
             let coordinator = CatchupCoordinator::new(time.clone(), 60);
-            let boot_sync = coordinator.queue_boot(BTreeSet::from([name.to_owned()]));
+            coordinator.queue_boot(BTreeSet::from([name.to_owned()]));
+            let boot_sync = coordinator.boot_sync();
             let next = || coordinator.state().next_start(|_| true);
             let mut syncs = RunningSyncs::new(&coordinator, ctx);
             let sync = syncs.start(next().unwrap(), async move {
@@ -642,7 +669,8 @@ mod tests {
         }
         let time = HostTime::new();
         let coordinator = CatchupCoordinator::new(time.clone(), 60);
-        let boot_sync = coordinator.queue_boot(names.map(str::to_owned).into());
+        coordinator.queue_boot(names.map(str::to_owned).into());
+        let boot_sync = coordinator.boot_sync();
         let mut syncs = RunningSyncs::new(&coordinator, ctx);
         let running = coordinator.state().next_start(|_| true).unwrap();
         let (wake, asleep) = oneshot::channel::<()>();
@@ -652,10 +680,17 @@ mod tests {
             sync_syncer.sync_repo(&sync_ctx, "acme/running").await
         });
 
+        let follow_up = ctx.core.begin_relation_follow_up(names[0]);
+        let mut relations = Box::pin(ctx.core.relations_settled(names[0]));
+        let waits = poll_fn(|cx| Poll::Ready(relations.as_mut().poll(cx).is_pending())).await;
+        assert!(waits);
+
         ctx.quota_pause.extend(START + 100);
         ctx.quota_pause.extend(START + 50);
         time.wall.advance(99);
         syncs.start_queued(syncer);
+        relations.await;
+        drop(follow_up);
         assert_eq!(syncs.tasks.len(), 1);
         assert!(!boot_sync.borrow().is_pending(None));
         for name in names {

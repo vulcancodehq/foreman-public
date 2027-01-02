@@ -404,6 +404,25 @@ impl LabelExclusionPolicy {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RelationStates {
+    completeness: HashMap<String, RelationCompleteness>,
+    following_up: HashSet<String>,
+}
+
+pub(crate) struct RelationFollowUp<'a> {
+    core: &'a DaemonCore,
+    repo: String,
+}
+
+impl Drop for RelationFollowUp<'_> {
+    fn drop(&mut self) {
+        self.core
+            .relations
+            .send_if_modified(|relations| relations.following_up.remove(&self.repo));
+    }
+}
+
 impl DaemonCore {
     pub(crate) fn label_exclusion_policy(
         &self,
@@ -496,11 +515,12 @@ impl DaemonCore {
     }
     pub fn relation_completeness(&self, repo: &str) -> RelationCompleteness {
         let key = canonical_repo_key(repo);
-        let guard = self
-            .relation_completeness
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.get(&key).copied().unwrap_or_default()
+        let relations = self.relations.borrow();
+        relations
+            .completeness
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Returns the last published repository catalog, which a refresh in flight may be about to
@@ -606,11 +626,36 @@ impl DaemonCore {
 
     pub fn set_relation_completeness(&self, repo: &str, completeness: RelationCompleteness) {
         let key = canonical_repo_key(repo);
-        let mut guard = self
-            .relation_completeness
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(key, completeness);
+        self.relations.send_modify(|relations| {
+            relations.completeness.insert(key, completeness);
+        });
+    }
+
+    /// Withdraws completeness while a sync reads the relations of issues that opened during it.
+    /// Goal-scoped reads wait until the result is dropped.
+    pub(crate) fn begin_relation_follow_up(&self, repo: &str) -> RelationFollowUp<'_> {
+        let repo = canonical_repo_key(repo);
+        self.relations.send_modify(|relations| {
+            relations
+                .completeness
+                .insert(repo.clone(), RelationCompleteness::default());
+            relations.following_up.insert(repo.clone());
+        });
+        RelationFollowUp { core: self, repo }
+    }
+
+    pub(crate) async fn relations_settled(&self, repo: &str) {
+        let repo = canonical_repo_key(repo);
+        let mut relations = self.relations.subscribe();
+        let _ = relations
+            .wait_for(|relations| !relations.following_up.contains(&repo))
+            .await;
+    }
+
+    /// Ends every wait for a follow-up read, which may be sleeping until the GitHub quota resets.
+    pub(crate) fn release_relation_waits(&self) {
+        self.relations
+            .send_if_modified(|relations| !std::mem::take(&mut relations.following_up).is_empty());
     }
 
     pub(crate) async fn load_repo_state(

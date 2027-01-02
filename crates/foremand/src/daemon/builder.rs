@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 #[cfg(any(test, feature = "test-support"))]
 use std::os::unix::fs::MetadataExt;
 #[cfg(any(test, feature = "test-support"))]
@@ -15,7 +14,7 @@ use tracing::warn;
 
 use super::reconciler::ReconcilerTask;
 use super::runtime::{spawn_maintenance_loop, spawn_pressure_poll_loop};
-use super::{BootSync, CatchupCoordinator, ForemandDaemon};
+use super::{CatchupCoordinator, ForemandDaemon};
 use crate::broker::{BrokerClient, UnixBrokerClient};
 use crate::config::DaemonConfig;
 use crate::core::{CoreServices, DaemonCore, ReviewerProvenance, spawn_revocation_retry_loop};
@@ -253,8 +252,9 @@ impl ForemandBuilder {
                 .unwrap_or_else(|| Arc::new(SystemTimeSource::new())),
             core.config.webhook.catchup_silence_secs,
         ));
-        let boot_sync = catchup.queue_boot(boot_repos(&core, delta_syncer.is_some()).await?);
-        let (rpc, lane_rpc) = self.build_rpc_servers(&core, lifecycle.as_ref(), bound, boot_sync);
+        let synced = delta_syncer.is_some().then(|| Arc::clone(&catchup));
+        queue_boot_syncs(&core, synced.as_deref()).await?;
+        let (rpc, lane_rpc) = self.build_rpc_servers(&core, lifecycle.as_ref(), bound, synced);
         let (shutdown_tx, stop) = watch::channel(false);
         if let Some(ctx) = &sync_ctx {
             ctx.bind_pr_check_shutdown(stop.clone());
@@ -510,7 +510,7 @@ impl ForemandBuilder {
         core: &Arc<DaemonCore>,
         lifecycle: Option<&Arc<LaneLifecycle>>,
         bound: RpcListeners,
-        boot_sync: watch::Receiver<BootSync>,
+        catchup: Option<Arc<CatchupCoordinator>>,
     ) -> (RpcServer, Option<LaneRpcServer>) {
         let auth = self
             .authenticator
@@ -527,7 +527,7 @@ impl ForemandBuilder {
             Arc::clone(&auth),
             policy,
         )
-        .with_boot_sync(boot_sync);
+        .with_catchup(catchup);
         let mut lane = bound.lane.map(|(path, listener)| {
             let policy = LanePeerPolicy::new(policy.expected_uid(), core.allowed_lane_uids());
             LaneRpcServer::from_bound(&path, listener, Arc::clone(core), auth, policy)
@@ -557,15 +557,15 @@ impl RpcListeners {
     }
 }
 
-async fn boot_repos(core: &DaemonCore, sync_enabled: bool) -> ForemandResult<BTreeSet<String>> {
-    if !sync_enabled {
-        return Ok(BTreeSet::new());
+async fn queue_boot_syncs(
+    core: &DaemonCore,
+    catchup: Option<&CatchupCoordinator>,
+) -> ForemandResult<()> {
+    if let Some(catchup) = catchup {
+        let repos = core.store.list_repos().await?.into_iter();
+        catchup.queue_boot(repos.map(|repo| repo.repo.to_ascii_lowercase()).collect());
     }
-    let repos = core.store.list_repos().await?;
-    Ok(repos
-        .into_iter()
-        .map(|repo| repo.repo.to_ascii_lowercase())
-        .collect())
+    Ok(())
 }
 
 /// Compares directories by identity, so another spelling of `dir` on a case-insensitive volume

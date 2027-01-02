@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -134,6 +134,7 @@ struct MockDeltaState {
     relations_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The next answer about relations. Without one, GitHub has none.
     relations: Option<HydratedRelations>,
+    follow_up_relations: VecDeque<HydratedRelations>,
     relation_requests: Vec<Vec<u64>>,
     sync_calls: Vec<String>,
     on_sync: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -329,7 +330,9 @@ impl TrackerDeltaClient for MockDeltaClient {
                 release.await.unwrap();
             }
             self.check_read("relations")?;
-            let answer = self.0.lock().unwrap().relations.take();
+            let mut state = self.0.lock().unwrap();
+            let answer = state.relations.take();
+            let answer = answer.or_else(|| state.follow_up_relations.pop_front());
             Ok(answer.unwrap_or_else(|| HydratedRelations::complete(Vec::new())))
         })
     }
@@ -761,7 +764,6 @@ async fn boot_sync_serves_sockets_and_releases_admission_per_repo() {
     let store = &daemon.core().store;
     assert!(store.get_pull("acme/alpha", 91).await.unwrap().is_some());
     assert!(!store.has_repo_watch_state("acme/alpha").await.unwrap());
-    delta.0.lock().unwrap().pulls = Some(vec![watch_delta_pull(92, "open", &head, vec![92])]);
 
     let launch = rpc_ok(
         sock,
@@ -822,6 +824,7 @@ async fn boot_sync_serves_sockets_and_releases_admission_per_repo() {
         issue_type: Some("Task".into()),
         updated_at: BOOT_NOW,
     };
+    delta.0.lock().unwrap().pulls = Some(vec![watch_delta_pull(92, "open", &head, vec![92])]);
     alpha.send(Ok(vec![issue])).unwrap();
     let (plan, digest, batch) = tokio::join!(first, startup, launch);
     assert!(plan["repo"]["last_sync_at"].is_number());
@@ -957,6 +960,123 @@ async fn lint_waits_for_boot_sync_and_fails_closed() {
     rpc_ok(sock, "bootstrap", json!({"repo":"acme/paused"})).await;
     rpc_ok(sock, "lint", json!({"repo":"acme/synced"})).await;
     daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_scoped_reads_wait_for_boot_sync_and_then_know_the_relations() {
+    let tmp = TempDir::new().unwrap();
+    let delta = Arc::new(MockDeltaClient::new());
+    let repos = ["acme/app", "acme/failed"];
+    let [app, failed] = repos.map(|repo| delta.gate(repo));
+    let daemon = restart_with_delta(&tmp, &repos, delta).await;
+    for entered in [app.0, failed.0] {
+        entered.await.unwrap();
+    }
+    for repo in repos {
+        let issue = make_issue(repo, 7, "open");
+        daemon.core().store.upsert_issue(issue).await.unwrap();
+    }
+    let sock = daemon.socket_path().to_owned();
+    let goal = json!({"version": 1, "select": {"issue": 7}});
+    let mut reads = JoinSet::new();
+    for op in [
+        "plan",
+        "reconcile",
+        "refine.next",
+        "refine.brief",
+        "handover.generate",
+    ] {
+        let mut params = json!({"repo": "ACME/App", "goal": goal});
+        if op == "refine.brief" {
+            params["issue"] = json!(7);
+        }
+        let sock = sock.clone();
+        reads.spawn(async move { rpc_ok(&sock, op, params).await });
+    }
+    let failed_plan = rpc_err(&sock, "plan", json!({"repo": "acme/failed", "goal": goal}));
+    tokio::pin!(failed_plan);
+    for params in [
+        json!({"repo": "acme/app"}),
+        json!({"repo": "acme/app", "goal": null}),
+    ] {
+        rpc_ok(&sock, "plan", params).await;
+    }
+    assert_still_pending(&daemon, async {
+        tokio::select! {
+            _ = reads.join_next() => {}
+            _ = &mut failed_plan => {}
+        }
+    })
+    .await;
+
+    let offline = ForemandError::BrokerUnavailable("offline".into());
+    failed.1.send(Err(offline)).unwrap();
+    let refused = failed_plan.await;
+    assert_eq!(
+        refused.code,
+        foreman_protocol::ERR_INVALID_PARAMS,
+        "{refused:?}"
+    );
+    assert_still_pending(&daemon, reads.join_next()).await;
+
+    app.1.send(Ok(vec![changed_issue(7, BOOT_NOW)])).unwrap();
+    while let Some(read) = reads.join_next().await {
+        read.unwrap();
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_scoped_reads_wait_for_the_first_sync_of_a_repository_registered_after_startup() {
+    for (op, registration) in [
+        ("repo.register", json!({"repo": "ACME/Late"})),
+        (
+            "repo.init",
+            json!({"repo": "ACME/Late", "areas": ["core"], "dry_run": false}),
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let delta = Arc::new(MockDeltaClient::new());
+        let (entered, release) = delta.gate("acme/late");
+        let daemon = ForemandBuilder::new(test_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_sidecar_endpoints(test_sidecars(&tmp))
+            .with_clock(Arc::new(AtomicClock::new(BOOT_NOW)))
+            .with_delta_client(delta.clone())
+            .with_tracker_write(Arc::new(MockTrackerClient::new(100)))
+            .start()
+            .await
+            .unwrap();
+        let sock = &daemon.socket_path().to_owned();
+        let store = &daemon.core().store;
+        let mut record = make_repo("acme/late");
+        record.config_yaml = Some(TEST_CFG_YAML.into());
+        store.upsert_repo(record).await.unwrap();
+        let issue = make_issue("acme/late", 7, "open");
+        store.upsert_issue(issue).await.unwrap();
+        rpc_ok(sock, op, registration.clone()).await;
+        let scoped = json!({"repo": "acme/late", "goal": {"version": 1, "select": {"issue": 7}}});
+        let plan = rpc_ok(sock, "plan", scoped.clone());
+        tokio::pin!(plan);
+        tokio::select! {
+            biased;
+            _ = &mut plan => panic!("{op}: the plan ran before the first sync"),
+            _ = rpc_ok(sock, "plan", json!({"repo": "acme/late"})) => {}
+        }
+        assert_still_pending(&daemon, &mut plan).await;
+
+        tokio::time::timeout(HANG_GUARD, entered)
+            .await
+            .unwrap_or_else(|_| panic!("{op} started no sync"))
+            .unwrap();
+        release.send(Ok(vec![changed_issue(7, BOOT_NOW)])).unwrap();
+        plan.await;
+
+        rpc_ok(sock, op, registration).await;
+        rpc_ok(sock, "plan", scoped).await;
+        assert_eq!(delta.take_calls(), ["acme/late"], "{op}: one first sync");
+        daemon.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -7956,15 +8076,16 @@ async fn an_issue_first_stored_from_an_old_version_has_its_relations_read() {
 #[tokio::test]
 async fn issues_that_close_or_open_during_a_relation_read_are_judged_when_it_is_stored() {
     let incoming = make_relation(2, 1, IssueRelationKind::SubIssue);
-    let kept = [(1, 11), (2, 1), (2, 21), (1, 12), (2, 22)];
     let cleared = [(2, 1), (2, 21), (2, 22)];
     let added = [(1, 15), (2, 1), (2, 21), (2, 22)];
-    for (case, during, expected, complete) in [
-        ("closed", None, &cleared[..], true),
-        ("closed, then given a sub-issue", None, &added, true),
-        ("reopened", Some((1, "open")), &kept, false),
-        ("another opened", Some((4, "open")), &cleared, false),
-        ("the requested one closed", Some((2, "closed")), &[], true),
+    let reread = [(1, 11), (2, 1), (2, 21), (1, 13), (2, 22)];
+    let opened = [(2, 1), (2, 21), (2, 22), (4, 2)];
+    for (case, during, requested, expected) in [
+        ("closed", None, &[2][..], &cleared[..]),
+        ("closed, then given a sub-issue", None, &[2], &added),
+        ("reopened", Some((1, "open")), &[2, 1], &reread),
+        ("another opened", Some((4, "open")), &[2, 4], &opened),
+        ("the requested one closed", Some((2, "closed")), &[2], &[]),
     ] {
         for repair in [false, true] {
             let case = format!("{case}, repair: {repair}");
@@ -7980,7 +8101,16 @@ async fn issues_that_close_or_open_during_a_relation_read_are_judged_when_it_is_
             }
             let (entered, started) = oneshot::channel();
             let (release, released) = oneshot::channel();
-            rig.delta.0.lock().unwrap().relations_gate = Some((entered, released));
+            {
+                let mut delta = rig.delta.0.lock().unwrap();
+                delta.relations_gate = Some((entered, released));
+                let follow_up = HydratedRelations::complete(vec![
+                    make_relation(1, 11, IssueRelationKind::SubIssue),
+                    make_relation(1, 13, IssueRelationKind::BlockedBy),
+                    make_relation(4, 2, IssueRelationKind::BlockedBy),
+                ]);
+                delta.follow_up_relations.push_back(follow_up);
+            }
             let closed = DeltaIssue {
                 state: "closed".into(),
                 ..changed_issue(1, BOOT_NOW + 350)
@@ -8007,17 +8137,13 @@ async fn issues_that_close_or_open_during_a_relation_read_are_judged_when_it_is_
                     .unwrap();
             }
             release.send(()).unwrap();
-            assert_eq!(sync.await, [[2]], "{case}");
+            let requested: Vec<_> = requested.iter().map(|&issue| vec![issue]).collect();
+            assert_eq!(sync.await, requested, "{case}");
             assert_eq!(rig.relation_edges().await, expected, "{case}");
             let stored = rig.daemon.core().relation_completeness("acme/app");
-            assert_eq!(stored.is_fully_complete(), complete, "{case}");
-            assert_eq!(stored.sub_issues_complete, complete, "{case}");
+            assert!(stored.is_fully_complete(), "{case}");
             let next = rig.sync_relations(Vec::new(), answer).await;
-            let opened = during.filter(|_| !complete).map(|(number, _)| number);
-            let mut owed: Vec<_> = opened.into_iter().chain([2]).collect();
-            owed.sort_unstable();
-            let owed = if complete { vec![] } else { vec![owed] };
-            assert_eq!(next, owed, "{case}");
+            assert!(next.is_empty(), "{case}: {next:?}");
             rig.daemon.shutdown().await.unwrap();
         }
     }
@@ -8033,6 +8159,210 @@ async fn issues_that_close_or_open_during_a_relation_read_are_judged_when_it_is_
     assert!(read.is_empty(), "no open issue changed");
     assert_eq!(rig.relation_edges().await, [(2, 21), (2, 22)]);
     rig.daemon.shutdown().await.unwrap();
+}
+
+enum DuringRead {
+    Issue(u64, &'static str),
+    SubIssueAdded(u64, u64),
+    Failure,
+}
+
+#[tokio::test]
+async fn relations_are_complete_only_once_every_read_of_a_sync_covers_the_open_issues() {
+    use DuringRead::{Failure, Issue, SubIssueAdded};
+    let complete = || HydratedRelations::complete(Vec::new());
+    let partial = |issue| {
+        let fetched = [(issue, IssueRelationKind::SubIssue)].into();
+        HydratedRelations::partial(Vec::new(), fetched)
+    };
+    let opens = || vec![Issue(4, "open")];
+    let all = RelationCompleteness::complete();
+    let none = RelationCompleteness::default();
+    let only_sub_issues = RelationCompleteness {
+        sub_issues_complete: true,
+        ..none
+    };
+    for (case, answers, during, requested, expected) in [
+        (
+            "issues open during two reads",
+            [complete(), complete()],
+            vec![opens(), vec![Issue(5, "open")]],
+            vec![2, 4, 5],
+            all,
+        ),
+        (
+            "issues open during every read",
+            [complete(), complete()],
+            vec![opens(), vec![Issue(5, "open")], vec![Issue(6, "open")]],
+            vec![2, 4, 5],
+            none,
+        ),
+        (
+            "an issue already read closes and reopens",
+            [complete(), complete()],
+            vec![
+                vec![Issue(4, "open"), Issue(2, "closed")],
+                vec![Issue(2, "open")],
+            ],
+            vec![2, 4],
+            none,
+        ),
+        (
+            "an unchanged issue closes and reopens",
+            [complete(), complete()],
+            vec![
+                vec![Issue(4, "open"), Issue(1, "closed")],
+                vec![Issue(1, "open")],
+            ],
+            vec![2, 4, 1],
+            all,
+        ),
+        (
+            "the first answer is partial",
+            [partial(2), complete()],
+            vec![opens()],
+            vec![2, 4],
+            only_sub_issues,
+        ),
+        (
+            "the follow-up answer is partial",
+            [complete(), partial(4)],
+            vec![opens()],
+            vec![2, 4],
+            only_sub_issues,
+        ),
+        (
+            "a webhook arrives during the follow-up",
+            [complete(), complete()],
+            vec![opens(), vec![SubIssueAdded(4, 15)]],
+            vec![2, 4],
+            all,
+        ),
+        (
+            "the follow-up fails",
+            [complete(), complete()],
+            vec![opens(), vec![Failure]],
+            vec![2, 4],
+            none,
+        ),
+    ] {
+        let rig = CatchupRig::start().await;
+        rig.seed_relations().await;
+        let store = &rig.daemon.core().store;
+        let gate = || {
+            let (entered, started) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            rig.delta.0.lock().unwrap().relations_gate = Some((entered, released));
+            (started, release)
+        };
+        let [first, follow_up] = answers;
+        rig.delta.0.lock().unwrap().follow_up_relations = [follow_up].into();
+        let mut read = Some(gate());
+        let changed = vec![changed_issue(2, BOOT_NOW + 50)];
+        let mut sync = Box::pin(rig.sync_relations(changed, first));
+        let last = during.len() - 1;
+        for (index, events) in during.into_iter().enumerate() {
+            let (started, release) = read.take().unwrap();
+            tokio::select! {
+                reads = &mut sync => panic!("{case}: the sync ended after reading {reads:?}"),
+                started = started => started.unwrap(),
+            }
+            let known = rig.daemon.core().relation_completeness("acme/app");
+            assert_eq!(
+                known,
+                if index == 0 { all } else { none },
+                "{case}: read {index}"
+            );
+            for event in events {
+                match event {
+                    Issue(number, state) => {
+                        let issue = make_issue("acme/app", number, state);
+                        store.upsert_issue(issue).await.unwrap();
+                    }
+                    SubIssueAdded(parent, child) => {
+                        let event = json!({
+                            "action": "sub_issue_added",
+                            "repository": {"full_name": "acme/app"},
+                            "parent_issue": {"number": parent}, "sub_issue": {"number": child}
+                        });
+                        assert_eq!(rig.deliver("sub_issues", &event).await.0, 200, "{case}");
+                    }
+                    Failure => rig.delta.fail_read(Some("relations")),
+                }
+            }
+            if index < last {
+                read = Some(gate());
+            }
+            release.send(()).unwrap();
+        }
+        let requested: Vec<_> = requested.into_iter().map(|issue| vec![issue]).collect();
+        assert_eq!(sync.await, requested, "{case}");
+        let stored = rig.daemon.core().relation_completeness("acme/app");
+        assert_eq!(stored, expected, "{case}");
+        let webhook_edge = rig.relation_edges().await.contains(&(4, 15));
+        assert_eq!(webhook_edge, case.starts_with("a webhook"), "{case}");
+
+        rig.delta.fail_read(None);
+        let next = rig.sync_relations(Vec::new(), complete()).await;
+        assert_eq!(next.is_empty(), expected.is_fully_complete(), "{case}");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn goal_scoped_reads_wait_while_a_sync_reads_the_relations_of_opened_issues() {
+    for fails in [false, true] {
+        let rig = CatchupRig::start().await;
+        rig.seed_relations().await;
+        let gate = || {
+            let (entered, started) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            rig.delta.0.lock().unwrap().relations_gate = Some((entered, released));
+            (started, release)
+        };
+        let (started, release) = gate();
+        let changed = vec![changed_issue(2, BOOT_NOW + 50)];
+        let answer = HydratedRelations::complete(Vec::new());
+        let mut sync = Box::pin(rig.sync_relations(changed, answer));
+        tokio::select! {
+            _ = &mut sync => panic!("the sync did not wait for GitHub"),
+            started = started => started.unwrap(),
+        }
+        let opened = make_issue("acme/app", 4, "open");
+        let store = &rig.daemon.core().store;
+        store.upsert_issue(opened).await.unwrap();
+        let (started, follow_up) = gate();
+        release.send(()).unwrap();
+        tokio::select! {
+            _ = &mut sync => panic!("the sync did not read the opened issue"),
+            started = started => started.unwrap(),
+        }
+
+        let sock = &rig.daemon.socket_path().to_owned();
+        let scoped = json!({"repo": "ACME/App", "goal": {"version": 1, "select": {"issue": 4}}});
+        let plan = async {
+            if fails {
+                let refused = rpc_err(sock, "plan", scoped).await;
+                assert_eq!(refused.code, foreman_protocol::ERR_INVALID_PARAMS);
+            } else {
+                rpc_ok(sock, "plan", scoped).await;
+            }
+        };
+        tokio::pin!(plan);
+        tokio::select! {
+            biased;
+            () = &mut plan => panic!("the plan ran during the read, fails: {fails}"),
+            _ = rpc_ok(sock, "plan", json!({"repo": "acme/app"})) => {}
+        }
+        assert_still_pending(&rig.daemon, &mut plan).await;
+        if fails {
+            rig.delta.fail_read(Some("relations"));
+        }
+        follow_up.send(()).unwrap();
+        assert_eq!(sync.await, [[2], [4]]);
+        plan.await;
+        rig.daemon.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -8538,6 +8868,7 @@ fn watch_delta_pull(number: u64, state: &str, head: &str, issues: Vec<u64>) -> D
 async fn first_sync_seeds_registered_repo_after_webhook_without_replaying_pr_history() {
     let tmp = TempDir::new().unwrap();
     let delta = Arc::new(MockDeltaClient::new());
+    let (entered, first_sync) = delta.gate("acme/app");
     let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(Arc::new(AtomicClock::new(BOOT_NOW)))
@@ -8555,6 +8886,7 @@ async fn first_sync_seeds_registered_repo_after_webhook_without_replaying_pr_his
         }),
     )
     .await;
+    entered.await.unwrap();
     let head = "a".repeat(40);
     let base = "b".repeat(40);
     let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
@@ -8575,6 +8907,7 @@ async fn first_sync_seeds_registered_repo_after_webhook_without_replaying_pr_his
             .map(|(pr, state)| watch_delta_pull(pr, state, &head, vec![pr]))
             .into(),
     );
+    first_sync.send(Ok(Vec::new())).unwrap();
     sync_watch_repo(&daemon).await;
     for (pr, state) in history {
         assert_eq!(get_pull(&daemon, pr).await.state, state);

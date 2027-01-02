@@ -1,6 +1,6 @@
 mod pulls;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
@@ -8,7 +8,9 @@ use foreman_contract::config::parse_config;
 use foreman_contract::health::detect_release_source;
 use foreman_git::RepoSlug;
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
-use foreman_store::{IssueRecord, PrFilesUpdate, PullRecord, RepoRecord};
+use foreman_store::{
+    IssueRecord, IssueRelation, PrFilesUpdate, PullRecord, RelationRead, RepoRecord,
+};
 use tracing::{info, warn};
 
 use crate::core::{DaemonCore, WeakLockMap, quota_reset};
@@ -27,6 +29,7 @@ use super::{
 use self::pulls::SyncPullsOutcome;
 
 const RELATION_REFRESH_INTERVAL_SECS: i64 = 300;
+const MAX_RELATION_FOLLOW_UPS: usize = 2;
 /// How far GitHub's clock may lag foremand's when an issue's time is compared with the last sync.
 const ISSUE_CHANGE_SKEW_SECS: i64 = 60;
 const MAIN_HEALTH_REFRESH_INTERVAL_SECS: i64 = 300;
@@ -522,8 +525,9 @@ impl DeltaSyncer {
     }
 
     /// Reads the relations of the open issues in `issues`. When a repair is due it reads every open
-    /// issue, because GitHub need not report a relation change as an issue change. An issue that
-    /// opens meanwhile leaves the relations incomplete.
+    /// issue, because GitHub need not report a relation change as an issue change. Issues that open
+    /// meanwhile are read too, each once and in at most [`MAX_RELATION_FOLLOW_UPS`] more reads. Any
+    /// that remain leave the relations incomplete.
     async fn sync_relations(
         &self,
         pass: &mut SyncPass<'_>,
@@ -544,44 +548,51 @@ impl DeltaSyncer {
             return Ok((false, completeness));
         }
         let open = core.store.list_issues(name, Some("open")).await?;
-        let (requested, skipped): (Vec<u64>, Vec<u64>) = open
+        let (asked, skipped): (Vec<u64>, Vec<u64>) = open
             .into_iter()
             .map(|issue| issue.number)
             .partition(|number| repair || issues.changed.contains(number));
+        let mut settled = skipped
+            .into_iter()
+            .flat_map(|issue| IssueRelation::KINDS.map(|kind| (issue, kind)))
+            .collect();
+        let mut hydrated = repair || !asked.is_empty();
         let read = core.store.begin_relation_read(name);
-        let hydrate = repair || !requested.is_empty();
-        let hydrated = if hydrate {
-            self.client.fetch_issue_relations(slug, &requested).await?
+        let answer = if hydrated {
+            self.client.fetch_issue_relations(slug, &asked).await?
         } else {
             HydratedRelations::complete(Vec::new())
         };
-        let (fetched, relations) = hydrated.into_fetched(&requested);
-        let applied = core
-            .store
-            .apply_relation_read(read, fetched, relations)
-            .await?;
-        let completeness = applied.map_or_else(RelationCompleteness::default, |applied| {
-            for relation in applied.changed {
-                if requested.contains(&relation.parent_or_blocked) {
-                    let change = match relation.kind {
-                        IssueRelationKind::SubIssue => "sub_issue_changed",
-                        IssueRelationKind::BlockedBy => "blocked_by_changed",
-                    };
-                    pass.found.add(change, 1);
-                }
-            }
-            let missed: HashSet<_> = applied
-                .unread
-                .into_iter()
-                .filter(|(issue, _)| skipped.binary_search(issue).is_err())
-                .map(|(_, kind)| kind)
+        let mut missed = store_relations(pass, read, &asked, answer, &mut settled).await?;
+        let mut requested: HashSet<_> = asked.into_iter().collect();
+        let mut follow_up = None;
+        for _ in 0..MAX_RELATION_FOLLOW_UPS {
+            let opened: BTreeSet<_> = missed
+                .iter()
+                .flatten()
+                .map(|&(issue, _)| issue)
+                .filter(|issue| !requested.contains(issue))
                 .collect();
+            if opened.is_empty() {
+                break;
+            }
+            follow_up.get_or_insert_with(|| core.begin_relation_follow_up(name));
+            requested.extend(&opened);
+            hydrated = true;
+            let asked: Vec<_> = opened.into_iter().collect();
+            let read = core.store.begin_relation_read(name);
+            let answer = self.client.fetch_issue_relations(slug, &asked).await?;
+            missed = store_relations(pass, read, &asked, answer, &mut settled).await?;
+        }
+        let completeness = missed.map_or_else(RelationCompleteness::default, |missed| {
+            let complete = |kind| missed.iter().all(|&(_, missed)| missed != kind);
             RelationCompleteness {
-                sub_issues_complete: !missed.contains(&IssueRelationKind::SubIssue),
-                blocked_by_complete: !missed.contains(&IssueRelationKind::BlockedBy),
+                sub_issues_complete: complete(IssueRelationKind::SubIssue),
+                blocked_by_complete: complete(IssueRelationKind::BlockedBy),
             }
         });
         core.set_relation_completeness(name, completeness);
+        drop(follow_up);
         if !completeness.is_fully_complete() {
             pass.ctx.owe_recovery(name);
         } else if repair {
@@ -590,7 +601,7 @@ impl DeltaSyncer {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(name.to_owned(), now);
         }
-        Ok((hydrate, completeness))
+        Ok((hydrated, completeness))
     }
 
     pub(super) async fn refresh_pull_files(
@@ -696,6 +707,41 @@ async fn refresh_sync_catalog(pass: &SyncPass<'_>, record: &RepoRecord) -> Forem
         }
     }
     Ok(())
+}
+
+type RelationOwners = HashSet<(u64, IssueRelationKind)>;
+
+/// Stores GitHub's `answer` about the relations of `asked` and returns the open issues whose
+/// relations are still unknown, or `None` if a later read was already stored. `settled` holds those
+/// whose stored relations are current. An issue leaves it on closing, which removes its relations.
+async fn store_relations(
+    pass: &mut SyncPass<'_>,
+    read: RelationRead,
+    asked: &[u64],
+    answer: HydratedRelations,
+    settled: &mut RelationOwners,
+) -> ForemandResult<Option<RelationOwners>> {
+    let (fetched, relations) = answer.into_fetched(asked);
+    let store = &pass.ctx.core.store;
+    let Some(applied) = store.apply_relation_read(read, fetched, relations).await? else {
+        return Ok(None);
+    };
+    for relation in applied.changed {
+        if asked.contains(&relation.parent_or_blocked) {
+            let change = match relation.kind {
+                IssueRelationKind::SubIssue => "sub_issue_changed",
+                IssueRelationKind::BlockedBy => "blocked_by_changed",
+            };
+            pass.found.add(change, 1);
+        }
+    }
+    let (kept, missed) = applied
+        .unread
+        .into_iter()
+        .partition(|owner| settled.contains(owner));
+    *settled = kept;
+    settled.extend(applied.read);
+    Ok(Some(missed))
 }
 
 /// Returns `None` if the stored issue was newer or the same version. Otherwise returns the kind of

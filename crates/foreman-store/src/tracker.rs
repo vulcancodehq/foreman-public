@@ -127,6 +127,8 @@ pub struct RelationRead {
 pub struct AppliedRelationRead {
     /// The edges added or removed.
     pub changed: Vec<IssueRelation>,
+    /// Open issues, with the kind of relations that the read fetched in full.
+    pub read: HashSet<(u64, IssueRelationKind)>,
     /// Open issues, with the kind of relations that the read did not fetch in full.
     pub unread: Vec<(u64, IssueRelationKind)>,
 }
@@ -594,7 +596,11 @@ impl Store {
                 .flat_map(|number| IssueRelation::KINDS.map(|kind| (number, kind)))
                 .filter(|owner| !fetched.contains(owner))
                 .collect();
-            Ok(Some(AppliedRelationRead { changed, unread }))
+            Ok(Some(AppliedRelationRead {
+                changed,
+                read: fetched,
+                unread,
+            }))
         };
         self.write_relations(published, apply, move |applied, writes, _| {
             if applied.is_some() {

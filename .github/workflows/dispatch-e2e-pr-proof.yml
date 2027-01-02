@@ -1,0 +1,70 @@
+name: Dispatch E2E PR proof poll
+
+on:
+  check_run:
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  eligibility:
+    name: Check E2E poll eligibility
+    if: >-
+      ${{ github.repository == 'vulcancodehq/foreman'
+      && github.event.check_run.name == 'Pair review'
+      && github.event.check_run.conclusion == 'success'
+      && github.event.check_run.app.id == 5044937 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.match.outputs.eligible }}
+    steps:
+      - name: Check whether an open lanes-bot PR matches this approved head
+        id: match
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.check_run.head_sha }}
+          LANES_BOT: vulcan-crafter[bot]
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          matched=$(gh api --paginate "repos/vulcancodehq/foreman/commits/$HEAD_SHA/pulls" \
+            --jq "[.[] | select(.state == \"open\" and .base.ref == \"main\" and .head.sha == \"$HEAD_SHA\" and .user.login == \"$LANES_BOT\")] | length" \
+            | awk '{sum += $1} END {print sum + 0}')
+          if [[ "$matched" == "0" ]]; then
+            echo "No open $LANES_BOT PR matches $HEAD_SHA; skipping."
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+  dispatch:
+    name: Dispatch E2E PR proof poll
+    needs: [eligibility]
+    if: ${{ needs.eligibility.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: dispatch-e2e-pr-proof
+      cancel-in-progress: false
+    steps:
+      - name: Dispatch sandbox PR proof poller
+        shell: bash
+        env:
+          SANDBOX_POLL_DISPATCH_TOKEN: ${{ secrets.SANDBOX_POLL_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SANDBOX_POLL_DISPATCH_TOKEN:-}" ]]; then
+            echo "SANDBOX_POLL_DISPATCH_TOKEN is unset; skipping poll-e2e-prs dispatch."
+            exit 0
+          fi
+          GH_TOKEN="$SANDBOX_POLL_DISPATCH_TOKEN" gh api -X POST \
+            repos/vulcancodehq/foreman-sandbox/actions/workflows/poll-e2e-prs.yml/dispatches \
+            -f ref=main
+          echo "Dispatched poll-e2e-prs.yml in vulcancodehq/foreman-sandbox."

@@ -8,7 +8,7 @@ Start with the task's issue, the relevant code, and the adjacent tests. Issues t
 - **Deterministic core, LLM at the edges.** Computing state, ordering, conflicts, resource allocation, launching, watching and re-arming is code. Refinement, rulings, diagnosis and escalation belong to the coordinator skill. Do not move a mechanical decision into a prompt.
 - **GitHub is the truth; foreman derives state.** Never read state back from labels, the project board, or foreman's own projections. The local ledger records only what foreman itself is doing.
 - **Reads by default.** `lint`, `state` and `plan` never write. A command that writes to GitHub or launches a process says so in its name or its flags, and has a dry run.
-- **No writes to other repositories** from tests, lanes or CI. Private CI may sync `vulcancodehq/foreman-public` for validation and native builds and dispatch `verify-candidate` and `sync-viewer` to `vulcancodehq/foreman-sandbox`. Pilot changes to another tracker are human items and need the founder's go-ahead.
+- **No writes to other repositories** from tests, lanes or CI. Private CI may sync `vulcancodehq/foreman-public` for validation and native builds and dispatch `verify-candidate`, `sync-viewer` and `poll-e2e-prs` to `vulcancodehq/foreman-sandbox`. Pilot changes to another tracker are human items and need the founder's go-ahead.
 - **Private data stays out of git.** Never commit snapshots of real repositories, issue bodies copied from them, lane transcripts or tokens. `.snapshots/` is ignored. Fixtures are synthetic.
 
 ## Architecture invariants (Foreman v2)

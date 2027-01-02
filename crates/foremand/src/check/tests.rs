@@ -561,7 +561,46 @@ fn telemetry_schedule() -> Value {
             {"metric": "stage", "op": "eq", "value": HOSTILE}
         ]
     });
-    with(&schedule(), "/spec", spec)
+    let mut schedule = with(&schedule(), "/spec", spec);
+    schedule["summary"] = json!("Watch `p95` | #5 after <b>the</b> change");
+    schedule["refs"] = json!({
+        "pr": 3, "issue": 4, "commit": "0123abc", "doc": "docs/latency.md",
+    });
+    schedule
+}
+
+const CONTEXT: [&str; 5] = [
+    r"`Watch \u0060p95\u0060 \u007c #5 after \u003cb\u003ethe\u003c/b\u003e change`",
+    "PR #3",
+    "Issue #4",
+    "commit `0123abc`",
+    "doc `docs/latency.md`",
+];
+
+/// The fields of a full `sample` that a target summary shows, then those that it leaves out.
+const SAMPLE: [&str; 6] = [
+    "sampled_at `2027-01-10T23:59:00Z`",
+    "data_day `2027-01-10`",
+    "deployed_sha `4567def`",
+    "started_at `2027-01-10T22:00:00Z`",
+    "finish_at `2027-01-10T23:00:00Z`",
+    "deployed_at `2027-01-10T21:00:00Z`",
+];
+
+fn sampled(schedule: &Value) -> Value {
+    let mut result = passed(schedule);
+    result["sample"] = json!({
+        "sampled_at": "2027-01-10T23:59:00Z", "data_day": "2027-01-10",
+        "deployed_sha": "4567def", "started_at": "2027-01-10T22:00:00Z",
+        "finish_at": "2027-01-10T23:00:00Z", "deployed_at": "2027-01-10T21:00:00Z",
+    });
+    result
+}
+
+fn assert_lacks(body: &str, unexpected: &[&str]) {
+    for text in unexpected {
+        assert!(!body.contains(text), "{text} is in:\n{body}");
+    }
 }
 
 fn assert_contains(body: &str, expected: &[&str]) {
@@ -618,6 +657,9 @@ async fn a_schedule_comment_shows_its_signed_terms_and_folds_cleanly() {
         assert_contains(details, &window);
         assert_contains(details, &["`comment_issue`", "</details>"]);
         assert_contains(details, expected);
+        if schedule.get("summary").is_some() {
+            assert_contains(details, &CONTEXT);
+        }
         let list = CheckListParams { repo: REPO.into() };
         let listed = handle_check_list(&fixture.core, list).await.unwrap();
         assert_eq!(listed.checks[0].state, CheckState::Scheduled);
@@ -628,7 +670,7 @@ async fn a_schedule_comment_shows_its_signed_terms_and_folds_cleanly() {
 #[tokio::test]
 async fn an_outcome_shows_its_evidence_and_links_its_schedule() {
     let schedule = telemetry_schedule();
-    let stage = format!("| `stage` | `eq` | `\"{ESCAPED}\"` | not recorded |");
+    let stage = format!("| `stage` | `eq` | `\"{ESCAPED}\"` | `\"evil.example\"` |");
     let evidence = [
         "https://github.com/acme/app/issues/2#issuecomment-1",
         "`2027-01-11T00:00:00Z`",
@@ -642,7 +684,8 @@ async fn an_outcome_shows_its_evidence_and_links_its_schedule() {
         let fixture = Fixture::new().await;
         let marker = fixture.sign(&schedule);
         fixture.seed_comment(&marker);
-        let mut result = with(&passed(&schedule), "/verdict", json!(verdict));
+        let mut result = with(&sampled(&schedule), "/verdict", json!(verdict));
+        result["observed"]["stage"] = json!("evil.example");
         if let Some(key) = issue {
             result[key] = json!(9);
         }
@@ -663,6 +706,9 @@ async fn an_outcome_shows_its_evidence_and_links_its_schedule() {
         assert_contains(details, &evidence);
         let latency = "| `p95_ms` | `lte` | `50` | `40` |";
         assert_contains(details, &[latency, &stage, reference]);
+        assert_contains(details, &CONTEXT);
+        assert_contains(details, &SAMPLE);
+        assert_contains(details, &["stage `evil.example`"]);
 
         let summaries = fixture.bodies(7);
         assert_eq!(summaries.len(), usize::from(verdict == "passed"));
@@ -670,6 +716,10 @@ async fn an_outcome_shows_its_evidence_and_links_its_schedule() {
             assert_eq!(ledger_markers(&summary), 0, "{summary}");
             assert_contains(&summary, &evidence);
             assert_contains(&summary, &["passed", "p95_ms `40`", &result_url]);
+            assert_contains(&summary, &["stage `evil.example`"]);
+            assert_contains(&summary, &SAMPLE[..3]);
+            assert_lacks(&summary, &SAMPLE[3..]);
+            assert_lacks(&summary, &CONTEXT);
         }
     }
 }
@@ -684,7 +734,7 @@ async fn a_filed_bug_shows_its_evidence_and_keeps_its_markers() {
     let params = CheckRecordOutcomeParams {
         repo: REPO.into(),
         signed_schedule_marker: marker,
-        result: with(&passed(&schedule), "/verdict", json!("failed")),
+        result: with(&sampled(&schedule), "/verdict", json!("failed")),
         delivery: CheckDeliveryTarget::FileFailure,
         filing: Some(CheckFilingOptions {
             area: "app".into(),
@@ -718,6 +768,8 @@ async fn a_filed_bug_shows_its_evidence_and_keeps_its_markers() {
     let schedule_url = "https://github.com/acme/app/issues/2#issuecomment-1";
     let latency = "| `p95_ms` | `lte` | `50` | `40` |";
     assert_contains(body, &[schedule_url, latency, &stage]);
+    assert_contains(body, &CONTEXT);
+    assert_contains(body, &SAMPLE);
 }
 
 #[tokio::test]

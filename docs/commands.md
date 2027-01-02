@@ -1232,7 +1232,7 @@ Signs [scheduled observation checks](../contract/CONTRACT.md#2-repository-config
 - `validate` checks a draft offline against the check schema and `--config` (default `.github/foreman.yml`). It exits `1` for an invalid draft.
 - `schedule` and `cancel` sign a record and print its comment marker. Only `--publish` sends it to `foremand`, which verifies the signature against its own pinned key and posts the comment once.
 - `list` and `show` fold every comment on the issue. They fail if any page or comment cannot be read.
-- `show` prints the probe, `ready_when`, the outcomes, the assertions and, after a result, `evaluated_at` and the `observed` values. It escapes control characters. `--json` returns the signed schedule and the recorded result unchanged.
+- `show` prints any `summary` and `refs`, the probe, `ready_when`, the outcomes, the assertions and, after a result, `evaluated_at`, any `sample` and the `observed` values. It escapes control characters. `--json` returns the signed schedule and the recorded result unchanged.
 
 A draft is YAML or JSON. The command fills in `version`, `op`, `repo` and `issue`:
 
@@ -1241,6 +1241,8 @@ check_id: nightly-step-latency
 not_before: "2027-01-10T00:00:00Z"
 deadline: "2027-01-12T00:00:00Z"
 target_issue: 7
+summary: Confirm that the cached plan keeps the nightly step under its budget.
+refs: { pr: 3, doc: docs/latency.md }
 spec:
   probe: telemetry
   view: step.latency
@@ -1250,6 +1252,8 @@ spec:
   assertions:
     - { metric: p95_ms, op: lte, value: 50 }
 ```
+
+The optional `summary` and `refs` (`pr`, `issue`, `commit`, `doc`) say why the check exists and grant no authority. [Upgrade every reader](setup.md#scheduled-observation-checks) before you publish them.
 
 `--publish` exits `1` unless the comment was delivered. `delivery.status` is one of:
 
@@ -1263,9 +1267,9 @@ The founder socket also serves `check.record_outcome` for the coordinator host. 
 
 `foremand` renders every text about a check from its signed schedule and recorded result alone:
 
-- A schedule comment holds the signed marker on its first line, a headline, and a collapsed `Deterministic check specification`: the window, probe, `ready_when`, `target_issue`, `on_pass`, `on_fail`, `judge_mode`, any `failure_key`, and the signed assertions.
-- A result comment holds the result marker on its first line, a headline, and collapsed `Deterministic verification details`: the verdict, `evaluated_at`, the URL of the schedule comment, the probe, the observed values, any filed or linked Bug, and each signed assertion beside its observed value or `not recorded`. It does not say which assertion failed.
-- The summary on `target_issue` lists the verdict, `evaluated_at`, the probe, the observed values, and the URLs of the schedule and result comments.
+- A schedule comment holds the signed marker on its first line, a headline, and a collapsed `Deterministic check specification`: any `summary` and `refs`, the window, probe, `ready_when`, `target_issue`, `on_pass`, `on_fail`, `judge_mode`, any `failure_key`, and the signed assertions.
+- A result comment holds the result marker on its first line, a headline, and collapsed `Deterministic verification details`: any `summary` and `refs`, the verdict, `evaluated_at`, any `sample`, the URL of the schedule comment, the probe, the observed values, any filed or linked Bug, and each signed assertion beside its observed value or `not recorded`. It does not say which assertion failed.
+- The summary on `target_issue` lists the verdict, `evaluated_at`, the `sampled_at`, `data_day`, `run_id` and `deployed_sha` of any `sample`, the probe, the observed values, and the URLs of the schedule and result comments. It leaves out `summary` and `refs`.
 - A filed Bug lists the same evidence and assertions under `## Choices made`.
 
 Literals appear in code spans. Control characters, backticks, `|`, `<` and `>` in them are escaped, for example as `\u0060`. `foremand` refuses to post a schedule, cancellation or result comment without exactly one `foreman-check:v1` or `foreman-check-result:v1` marker line, and a summary or Bug with any.

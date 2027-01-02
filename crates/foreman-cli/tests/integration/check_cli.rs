@@ -161,7 +161,8 @@ fn show_prints_the_evidence_of_a_check_without_control_characters() {
             "check_id": "slow-step", "state": "completed", "verdict": "failed",
             "not_before": "2027-01-10T00:00:00Z", "deadline": "2027-01-12T00:00:00Z",
             "schedule_digest": "a", "schedule_comment_id": 5, "result_comment_id": 6,
-            "schedule": {"spec": {
+            "schedule": {"summary": "Watch\u{1b}[2J the run",
+                "refs": {"issue": 4, "pr": 3, "doc": "docs/latency.md"}, "spec": {
                 "probe": "github", "judge_mode": "never",
                 "on_pass": "record_only", "on_fail": "notify_only",
                 "target": {"kind": "check_run", "name": "e2e\u{1b}[31m\u{9b}\nforged"},
@@ -171,7 +172,8 @@ fn show_prints_the_evidence_of_a_check_without_control_characters() {
                     {"metric": "stage", "op": "eq", "value": "done\u{7f}"}
                 ]
             }},
-            "result": {"evaluated_at": "2027-01-11T00:00:00Z", "observed": {"p95_ms": 90}}
+            "result": {"evaluated_at": "2027-01-11T00:00:00Z", "observed": {"p95_ms": 90, "stage": "done"},
+                "sample": {"run_id": 91, "sampled_at": "2027-01-10T23:59:00Z"}}
         }
     });
     let served = reply.clone();
@@ -193,7 +195,10 @@ fn show_prints_the_evidence_of_a_check_without_control_characters() {
         "ready_when: max_sample_age_secs 600",
         "assertion: p95_ms lte 50",
         r#"assertion: stage eq "done\u{7f}""#,
-        "observed: p95_ms 90",
+        "observed: p95_ms 90, stage done",
+        r"summary: Watch\u{1b}[2J the run",
+        "refs: doc docs/latency.md, issue 4, pr 3",
+        "sample: run_id 91, sampled_at 2027-01-10T23:59:00Z",
     ] {
         assert!(lines.contains(&expected), "{expected} is missing: {text}");
     }

@@ -353,6 +353,25 @@ fn assertion_table(spec: &Value, observed: Option<&Value>) -> String {
     table
 }
 
+/// Why the check exists, as one list item each for its `summary` and its `refs`.
+fn context(schedule: &CheckSchedule) -> String {
+    let mut lines = String::new();
+    if let Some(summary) = &schedule.summary {
+        lines.push_str(&format!("- Summary: {}\n", code(summary)));
+    }
+    if let Some(refs) = &schedule.refs {
+        let named = [
+            refs.pr.map(|pr| format!("PR #{pr}")),
+            refs.issue.map(|issue| format!("Issue #{issue}")),
+            refs.commit.as_ref().map(|c| format!("commit {}", code(c))),
+            refs.doc.as_ref().map(|doc| format!("doc {}", code(doc))),
+        ];
+        let named: Vec<_> = named.into_iter().flatten().collect();
+        lines.push_str(&format!("- Refs: {}\n", named.join(", ")));
+    }
+    lines
+}
+
 fn published_body(marker: &str, record: &CheckRecord) -> String {
     let check = match record {
         CheckRecord::Schedule(check) => check,
@@ -371,8 +390,9 @@ fn published_body(marker: &str, record: &CheckRecord) -> String {
     format!(
         "{marker}\n\nForeman check {id} scheduled from {from} until {until}.\n\n\
          <details><summary>Deterministic check specification</summary>\n\n\
-         - Window: {from} to {until}\n- Probe: {}\n- Ready when: {}\n- Target issue: {target}\n\
+         {}- Window: {from} to {until}\n- Probe: {}\n- Ready when: {}\n- Target issue: {target}\n\
          - On pass: {}\n- On fail: {}\n- Judge mode: {}\n{failure_key}\n{}\n\n</details>",
+        context(check),
         probe(spec),
         fields(&spec["ready_when"]),
         field(&spec["on_pass"]),
@@ -382,10 +402,30 @@ fn published_body(marker: &str, record: &CheckRecord) -> String {
     )
 }
 
+/// The `sample` fields of a target summary.
+const SUMMARY_SAMPLE: &[&str] = &["sampled_at", "data_day", "run_id", "deployed_sha"];
+/// The `sample` fields of a result comment and of a Bug.
+const FULL_SAMPLE: &[&str] = &[
+    "sampled_at",
+    "data_day",
+    "started_at",
+    "finish_at",
+    "run_id",
+    "deployed_sha",
+    "deployed_at",
+];
+
 /// The facts of a result that every comment and Bug about it lists.
-fn evidence(spec: &Value, result: &Value, schedule_url: &str) -> String {
+fn evidence(spec: &Value, result: &Value, schedule_url: &str, sample_fields: &[&str]) -> String {
+    let sample = result.get("sample").map_or_else(String::new, |sample| {
+        let named = sample_fields.iter().filter_map(|name| {
+            let value = sample.get(name)?;
+            Some(format!("{name} {}", field(value)))
+        });
+        format!("- Sample: {}\n", named.collect::<Vec<_>>().join(", "))
+    });
     format!(
-        "- Verdict: {}\n- Evaluated at: {}\n- Schedule: {schedule_url}\n- Probe: {}\n\
+        "- Verdict: {}\n- Evaluated at: {}\n{sample}- Schedule: {schedule_url}\n- Probe: {}\n\
          - Observed: {}",
         field(&result["verdict"]),
         field(&result["evaluated_at"]),
@@ -506,7 +546,12 @@ async fn post_summary(
     let body = format!(
         "Foreman check {} passed.\n\n{}\n- Result: {}",
         code(&check.summary.check_id),
-        evidence(&check.schedule["spec"], &p.result, &schedule_url),
+        evidence(
+            &check.schedule["spec"],
+            &p.result,
+            &schedule_url,
+            SUMMARY_SAMPLE
+        ),
         ledger.result_url(comment_id),
     );
     post(github, target, &body, 0).await
@@ -594,8 +639,9 @@ fn failure_text(schedule: &CheckSchedule, result: &Value, schedule_url: &str) ->
          ## Done when\n\n- [ ] The conditions of the check `{id}` hold again.\n\n\
          ## Out of scope\n\n- Changes to the signed check.\n\n\
          ## Choices made\n\n- Filed under the founder-signed `on_fail: file_issue` of the check.\n\
-         {}\n\n{}\n",
-        evidence(spec, result, schedule_url),
+         {}{}\n\n{}\n",
+        context(schedule),
+        evidence(spec, result, schedule_url, FULL_SAMPLE),
         assertion_table(spec, Some(&result["observed"])),
     );
     (format!("Observation check failed: {id}"), body)
@@ -755,9 +801,10 @@ fn result_body(
     format!(
         "{marker}\n\nForeman check {}: {verdict}.{headline}\n\n\
          <details><summary>Deterministic verification details</summary>\n\n\
-         {}{detail}\n\n{}\n\n</details>",
+         {}{}{detail}\n\n{}\n\n</details>",
         code(&schedule.check_id),
-        evidence(&schedule.spec, result, schedule_url),
+        context(schedule),
+        evidence(&schedule.spec, result, schedule_url, FULL_SAMPLE),
         assertion_table(&schedule.spec, Some(&result["observed"])),
     )
 }

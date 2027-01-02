@@ -377,11 +377,17 @@ fn detail_lines(check: &CheckDetail) -> Vec<String> {
         (Value::Null, target) => format!(", {}", fields(target)),
         (view, _) => format!(", view {}", field(view)),
     };
-    let mut lines = vec![
-        summary_line(&check.summary),
+    let mut lines = vec![summary_line(&check.summary)];
+    if let Some(summary) = check.schedule["summary"].as_str() {
+        lines.push(format!("summary: {summary}"));
+    }
+    if let Some(refs) = check.schedule.get("refs") {
+        lines.push(format!("refs: {}", fields(refs)));
+    }
+    lines.extend([
         format!("probe: {}{probe}", field(&spec["probe"])),
         format!("ready_when: {}", fields(&spec["ready_when"])),
-    ];
+    ]);
     for name in ["on_pass", "on_fail", "judge_mode", "failure_key"] {
         if let Some(value) = spec[name].as_str() {
             lines.push(format!("{name}: {value}"));
@@ -394,6 +400,9 @@ fn detail_lines(check: &CheckDetail) -> Vec<String> {
     }));
     if let Some(result) = &check.result {
         lines.push(format!("evaluated_at: {}", field(&result["evaluated_at"])));
+        if let Some(sample) = result.get("sample") {
+            lines.push(format!("sample: {}", fields(sample)));
+        }
         lines.push(format!("observed: {}", fields(&result["observed"])));
     }
     lines

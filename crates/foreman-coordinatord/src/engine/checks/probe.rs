@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, TimeDelta, Utc};
+use foreman_contract::check::is_observed_token;
+use foreman_contract::schema::is_valid_calendar_date;
 use foreman_protocol::CheckVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
@@ -127,6 +129,9 @@ pub(super) struct Sample {
     started_at: Option<DateTime<Utc>>,
     #[serde(default)]
     deployed_at: Option<DateTime<Utc>>,
+    /// The GitHub check run, which no telemetry endpoint may name.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    run_id: Option<u64>,
     metrics: BTreeMap<String, Value>,
 }
 
@@ -136,7 +141,47 @@ pub(super) enum Assessment {
     Settled(CheckVerdict),
 }
 
+/// `at` in whole seconds, unless RFC 3339 cannot express its year.
+fn stamp(at: DateTime<Utc>) -> Option<String> {
+    let whole = DateTime::from_timestamp(at.timestamp(), 0)?;
+    (0..=9999)
+        .contains(&whole.year())
+        .then(|| whole.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    let is_hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    (7..=40).contains(&value.len()) && value.bytes().all(is_hex)
+}
+
 impl Sample {
+    /// Where the sample came from: the valid fields that a result of `probe` may publish.
+    pub fn provenance(&self, probe: &Probe) -> Value {
+        let telemetry = matches!(probe, Probe::Telemetry { .. }).then_some(self);
+        let data_day = self.data_day.as_deref();
+        let deployed_sha = telemetry.and_then(|sample| sample.deployed_sha.as_deref());
+        let deployed_at = telemetry.and_then(|sample| sample.deployed_at);
+        let fields = [
+            ("sampled_at", json!(stamp(self.sampled_at))),
+            ("started_at", json!(self.started_at.and_then(stamp))),
+            ("finish_at", json!(self.finish_at.and_then(stamp))),
+            (
+                "data_day",
+                json!(data_day.filter(|day| is_valid_calendar_date(day))),
+            ),
+            ("run_id", json!(self.run_id)),
+            (
+                "deployed_sha",
+                json!(deployed_sha.filter(|sha| is_commit_sha(sha))),
+            ),
+            ("deployed_at", json!(deployed_at.and_then(stamp))),
+        ];
+        let known = fields.into_iter().filter(|(_, value)| !value.is_null());
+        known
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+    }
+
     fn is_bounded(&self) -> bool {
         let is_scalar = |value: &Value| match value {
             Value::String(text) => text.len() <= MAX_TEXT_BYTES,
@@ -160,6 +205,7 @@ impl Sample {
             deployed_sha: None,
             started_at: None,
             deployed_at: None,
+            run_id: None,
             metrics: metrics.into_iter().filter(|(_, v)| !v.is_null()).collect(),
         }
     }
@@ -292,14 +338,16 @@ impl Spec {
         Assessment::Settled(verdict)
     }
 
-    /// The asserted numbers and booleans, which a result may publish.
+    /// The asserted numbers, booleans and tokens, which a result may publish.
     pub fn observed(&self, sample: &Sample) -> Value {
         let is_exact = |value: &Value| {
             serde_json::from_str::<Value>(&value.to_string()).is_ok_and(|reread| reread == *value)
         };
         let asserted = self.assertions.iter().filter_map(|assertion| {
             let value = sample.metrics.get(&assertion.metric)?;
-            let is_published = !value.is_string() && is_exact(value);
+            let is_published = value
+                .as_str()
+                .map_or_else(|| is_exact(value), is_observed_token);
             is_published.then(|| (assertion.metric.clone(), value.clone()))
         });
         Value::Object(asserted.collect())
@@ -386,6 +434,7 @@ pub(super) async fn read_github(
                 finish_at: time_of(run, "completed_at")?,
                 started_at: time_of(run, "started_at")?,
                 deployed_sha: text_of(run, "head_sha"),
+                run_id: run["id"].as_u64().filter(|id| *id > 0),
                 ..Sample::of_github(now, metrics)
             })
         }
@@ -425,6 +474,9 @@ pub(super) async fn read_telemetry(
     let sample: Sample = serde_json::from_slice(&body).map_err(unusable)?;
     if sample.view != view {
         return Err(unusable("another view"));
+    }
+    if stamp(sample.sampled_at).is_none() {
+        return Err(unusable("a sampled_at that RFC 3339 cannot express"));
     }
     if !sample.is_bounded() {
         return Err(unusable("metrics that are not short scalars"));

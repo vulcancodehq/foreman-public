@@ -49,7 +49,7 @@ fn sample(fields: &Value) -> Value {
     let sample = json!({
         "view": "step", "sampled_at": "2027-01-15T07:59:00Z",
         "finish_at": "2027-01-15T07:50:00Z",
-        "metrics": {"p95_ms": 35.5, "skipped": true, "host": "prose"},
+        "metrics": {"p95_ms": 35.5, "skipped": true, "host": "free prose"},
     });
     merge(sample, fields)
 }
@@ -216,6 +216,7 @@ fn a_reminder_fires_once_and_an_unchanged_anchor_costs_one_conditional_read() {
         &row["anchor_delivery_state"],
     ];
     assert_eq!(ended, ["completed", "passed", "delivered"]);
+    assert_eq!(row["sample"], Value::Null);
     let reads = host.world.facts().comment_reads.clone();
     assert!(
         reads[1].contains("since=2027-01-15T06%3A59%3A00Z"),
@@ -514,7 +515,7 @@ fn telemetry_counts_only_when_it_is_ready_and_fresh() {
         ),
         (
             "a string",
-            &asserts("host", "ne", json!("prose")),
+            &asserts("host", "ne", json!("free prose")),
             &none,
             failed,
         ),
@@ -527,6 +528,7 @@ fn telemetry_counts_only_when_it_is_ready_and_fresh() {
         ("no metric", &asserts("absent", "eq", json!(1)), &none, None),
         ("another view", &none, &json!({"view": "other"}), None),
         ("an unknown field", &none, &json!({"query": "up"}), None),
+        ("a run id", &none, &json!({"run_id": 5}), None),
         ("a future sample", &none, &at(CLOSES), None),
         (
             "a sample of this second",
@@ -585,6 +587,12 @@ fn telemetry_counts_only_when_it_is_ready_and_fresh() {
         ("a day-old sample", &none, &at("2027-01-14T07:59:59Z"), None),
         ("a stale sample", &within(59), &none, None),
         ("a fresh sample", &within(60), &none, passed),
+        (
+            "a sample of an inexpressible year",
+            &within(100_000_000_000),
+            &at("-0001-01-01T00:00:00Z"),
+            None,
+        ),
         ("a run before the window", &none, &early, None),
         ("a run without an end", &none, &unfinished, None),
         ("an unfinished run", &after_opening, &unfinished, None),
@@ -630,6 +638,8 @@ fn telemetry_counts_only_when_it_is_ready_and_fresh() {
         host.poll(&engine);
         let row = host.row(&engine, "step");
         assert_eq!(row["verdict"], json!(verdict), "{case}: {row}");
+        let waits = row["last_error"].is_string();
+        assert_eq!(waits, verdict.is_none(), "{case}: {row}");
         assert_eq!(host.world.facts().telemetry_reads, ["view=step"], "{case}");
         let alerts: &[&str] = match verdict {
             Some("failed") => &["check_needs_founder"],
@@ -638,6 +648,104 @@ fn telemetry_counts_only_when_it_is_ready_and_fresh() {
         };
         assert_eq!(host.world.alerts(), alerts, "{case}");
         assert!(!row["observed"].to_string().contains("prose"), "{case}");
+    }
+}
+
+#[test]
+fn a_telemetry_result_keeps_asserted_tokens_and_valid_provenance() {
+    let asserts = |metrics: &[&str]| {
+        let assertions = metrics
+            .iter()
+            .map(|metric| json!({"metric": metric, "op": "ne", "value": "x"}));
+        json!({"assertions": assertions.collect::<Vec<_>>()})
+    };
+    let metrics = json!({
+        "stage": "blue-green", "host": "free prose", "link": "https://evil.example",
+        "long": "a".repeat(65), "longest": "a".repeat(64), "other": "unasserted", "p95_ms": 35.5,
+    });
+    let bare = json!({
+        "sampled_at": "2027-01-15T07:59:00Z", "finish_at": "2027-01-15T07:50:00Z",
+    });
+    let run = json!({
+        "started_at": "2027-01-15T07:40:00Z", "deployed_at": "2027-01-15T07:31:00Z",
+        "data_day": "2027-01-14", "deployed_sha": HEAD,
+    });
+    let full = merge(bare.clone(), &run);
+    let fractional = merge(run, &json!({"sampled_at": "2027-01-15T07:59:00.250Z"}));
+    let malformed = json!({
+        "started_at": "+12027-01-15T07:40:00Z", "data_day": "2027-02-30",
+        "deployed_sha": "ABCDEF0",
+    });
+    for (case, asserted, fields, observed, provenance) in [
+        (
+            "tokens",
+            &["stage", "stage", "longest", "p95_ms"][..],
+            &fractional,
+            json!({"stage": "blue-green", "longest": "a".repeat(64), "p95_ms": 35.5}),
+            &full,
+        ),
+        (
+            "strings that are not tokens",
+            &["host", "link", "long"],
+            &json!({}),
+            json!({}),
+            &bare,
+        ),
+        (
+            "malformed provenance",
+            &["stage"],
+            &malformed,
+            json!({"stage": "blue-green"}),
+            &bare,
+        ),
+    ] {
+        let host = Host::with(&[schedule("step", telemetry(&asserts(asserted)))]);
+        let snapshot = merge(sample(fields), &json!({"metrics": metrics.clone()}));
+        host.world.facts().telemetry = snapshot;
+        let engine = host.world.started();
+        host.poll(&engine);
+        let row = host.row(&engine, "step");
+        assert_eq!(row["state"], "completed", "{case}: {row}");
+        assert_eq!(row["observed"], observed, "{case}");
+        assert_eq!(&row["sample"], provenance, "{case}");
+    }
+}
+
+#[test]
+fn a_github_result_names_its_check_run_but_no_deployment() {
+    let run = json!({"kind": "check_run", "name": "nightly"});
+    let pull = json!({"kind": "pr", "number": PR});
+    let ticket = json!({"kind": "issue", "number": TARGET});
+    let none = json!({});
+    let ended = json!({"started_at": OPENS, "finish_at": LATER});
+    let numbered = merge(ended.clone(), &json!({"run_id": 91}));
+    for (target, run_id, metric, token, provenance) in [
+        (&run, 91, "conclusion", "success", &numbered),
+        (&run, 0, "conclusion", "success", &ended),
+        (&pull, 91, "state", "open", &none),
+        (&ticket, 91, "state", "open", &none),
+    ] {
+        let spec = json!({
+            "probe": "github", "judge_mode": "never", "on_pass": "notify", "target": target,
+            "on_fail": "notify_only",
+            "assertions": [{"metric": metric, "op": "eq", "value": token}],
+        });
+        let host = Host::with(&[schedule("state", spec)]);
+        {
+            let mut facts = host.world.facts();
+            facts.open_pull();
+            let fields = json!({
+                "id": run_id, "started_at": OPENS, "completed_at": LATER, "head_sha": HEAD,
+            });
+            facts.checks = vec![merge(check("nightly", 5, "success"), &fields)];
+        }
+        let engine = host.world.started();
+        host.poll(&engine);
+        let row = host.row(&engine, "state");
+        assert_eq!(row["observed"], json!({metric: token}), "{target}: {row}");
+        let sampled_at = json!({"sampled_at": "2027-01-15T08:00:00Z"});
+        let provenance = merge(provenance.clone(), &sampled_at);
+        assert_eq!(row["sample"], provenance, "{target} {run_id}");
     }
 }
 

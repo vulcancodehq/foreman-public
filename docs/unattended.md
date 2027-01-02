@@ -258,7 +258,20 @@ A `telemetry` check sends `GET <telemetry_snapshot_url>?view=<view>`. The answer
 }
 ```
 
-Only `view`, `sampled_at` and `metrics` are always required, and `view` repeats the one that was asked for. Without the times that [readiness](#scheduled-checks) needs, the check waits. `metrics` holds at most 256 numbers, booleans or strings of at most 200 bytes. A sample from the future does not count. Otherwise it counts for a day, or for `max_sample_age_secs` if the check sets it. Results and alerts never hold a string from the endpoint.
+Only `view`, `sampled_at` and `metrics` are always required, and `view` repeats the one that was asked for. Without the times that [readiness](#scheduled-checks) needs, the check waits. `metrics` holds at most 256 numbers, booleans or strings of at most 200 bytes. A sample from the future does not count. Otherwise it counts for a day, or for `max_sample_age_secs` if the check sets it. Alerts never hold a string from the endpoint.
+
+A result holds no metric that the check does not assert. It records an asserted number or boolean exactly, and an asserted string only if it is a token: at most 64 characters that match `^[a-z0-9]+(?:[._-][a-z0-9]+)*$`. Any other string is left out. A compromised endpoint can still publish such a token, also one shaped like a domain, so Foreman shows tokens only in code spans, which GitHub does not link.
+
+The result of a `github` or `telemetry` check also has a `sample`, which tells where the evidence came from. A reminder has none, nor has a check that expired.
+
+| Field                                 | Recorded for                                              |
+| ------------------------------------- | --------------------------------------------------------- |
+| `sampled_at`                          | Every sample                                              |
+| `started_at`, `finish_at`, `data_day` | Every sample that has them                                |
+| `run_id`                              | A `check_run` target only: the ID of the GitHub check run |
+| `deployed_sha`, `deployed_at`         | Telemetry only                                            |
+
+Times have whole seconds. A `data_day` that is not a calendar date, a `deployed_sha` that is not 7 to 40 lowercase hexadecimal characters and an optional time outside the years 0 to 9999 are left out. The check waits if a time is not RFC 3339, `sampled_at` is outside those years, or the answer has an unknown key, which includes `run_id`.
 
 ## Alerts
 
@@ -299,7 +312,7 @@ Each command needs `--config <file>`.
 - `terminal_work`: refinements that the daemon gave up on and wakes that ended. `details` has the reason and at most 5 founder questions and 5 refusals of at most 300 bytes each; `truncated` tells if more was cut. Records of earlier releases have `details_available: false`.
 - `recent_job_reservations`, `recent_handoffs`, `recent_alerts` and `no_pr_exits`, which are lanes that ended without a pull request. The `hold_reason` of a held handoff is the latest one, also if its only alert named another. It is `null` after a restart until the next pass.
 
-- `checks`: the state of the [scheduled checks](#scheduled-checks). `anchor` tells if they are suspended and why, `daily_check_wakes` has the used wakes and the cap, `scheduled` has each check with its verdict, its deliveries, the state of its `filing` and its `filed_issue` or `linked_issue`, and `anomalies` has the comments that were ignored. With `--issue`, `scheduled` has only the checks on or about that issue.
+- `checks`: the state of the [scheduled checks](#scheduled-checks). `anchor` tells if they are suspended and why, `daily_check_wakes` has the used wakes and the cap, `scheduled` has each check with its verdict, its `observed` values, its `sample`, its deliveries, the state of its `filing` and its `filed_issue` or `linked_issue`, and `anomalies` has the comments that were ignored. With `--issue`, `scheduled` has only the checks on or about that issue.
 
 Lists of open work, issues and armed pull requests hold at most 100 rows, all others the newest 20.
 

@@ -891,7 +891,13 @@ Optional. A check is a signed comment on one permanent issue that asks for one o
 4. Run `foreman check keygen` on your workstation. It creates a private Ed25519 key. Keep `~/.config/foreman/check-signing.key` there; no other host needs it.
 5. Set the printed `check_founder_public_key` in `foremand.yml` on every host that publishes, reads or records checks, and restart `foremand`. `foremand` refuses every check operation without this key, and also needs [Foreman App credentials](#4-create-and-install-the-github-app-identity), because it accepts results only from that App.
 
-Checks signed with another key no longer verify once you change the setting. To write and publish checks from follow-up notes, use [`/foreman-schedule`](skills.md#skills-and-coordinator-sessions). See [foreman check](commands.md#foreman-check) for the commands.
+Checks signed with another key no longer verify once you change the setting. Results can hold string tokens and a `sample`, and schedules a `summary` and `refs`. Releases that do not know these fields refuse the records, so upgrade the readers first:
+
+1. Upgrade every `foremand` and every `foreman-coordinatord` that reads the repository to a release that [accepts the fields](../contract/CONTRACT.md#2-repository-configuration).
+2. Only then run a coordinator that records tokens and `sample`, which it does without a setting.
+3. Upgrade every signing workstation too before anyone publishes a schedule with `summary` or `refs`.
+
+To write and publish checks from follow-up notes, use [`/foreman-schedule`](skills.md#skills-and-coordinator-sessions). See [foreman check](commands.md#foreman-check) for the commands.
 
 ## 13. Delegated authority
 

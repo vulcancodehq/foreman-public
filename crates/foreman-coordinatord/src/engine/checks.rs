@@ -7,7 +7,7 @@ mod probe;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use foreman_contract::check::{render_result_marker, verify_check_result};
+use foreman_contract::check::{render_result_marker, verify_check_result_for_schedule};
 use foreman_protocol::{
     CheckDelivery, CheckDeliveryTarget, CheckIssueDelivery, CheckRecordOutcomeParams, CheckVerdict,
 };
@@ -551,7 +551,7 @@ impl Engine {
     ) -> CoordResult<()> {
         let now = self.now();
         let observed = sample.as_ref().map(|sample| spec.observed(sample));
-        let result = json!({
+        let mut result = json!({
             "version": 1,
             "repo": self.config.repo,
             "issue": authority.anchor,
@@ -561,8 +561,13 @@ impl Engine {
             "evaluated_at": time(now).to_rfc3339_opts(SecondsFormat::Secs, true),
             "observed": observed.unwrap_or_else(|| Value::Object(serde_json::Map::new())),
         });
+        if let Some(sample) = &sample {
+            result["sample"] = sample.provenance(&spec.probe);
+        }
         let bound = (check.check_id.as_str(), check.digest.as_str());
-        verify_check_result(authority.repo(), authority.anchor, bound, &result)
+        let schedule = json!({ "spec": check.spec });
+        let (repo, anchor) = (authority.repo(), authority.anchor);
+        verify_check_result_for_schedule(repo, anchor, bound, &schedule, &result)
             .and_then(|_| render_result_marker(&result))
             .map_err(|error| CoordError::answer("the check result", error))?;
         let issue = check.target_issue.unwrap_or(authority.anchor);

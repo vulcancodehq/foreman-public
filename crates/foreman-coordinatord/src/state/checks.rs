@@ -1006,6 +1006,7 @@ impl CheckRecords {
                      'filed_issue', json_extract(result_json, '$.filed_issue'),
                      'linked_issue', json_extract(result_json, '$.linked_issue'),
                      'observed', json_extract(result_json, '$.observed'),
+                     'sample', json_extract(result_json, '$.sample'),
                      'anchor_delivery_state', anchor_delivery_state,
                      'anchor_comment_id', anchor_comment_id,
                      'target_delivery_state', target_delivery_state,
